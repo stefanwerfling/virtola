@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "synaipse": {
+      "type": "http",
+      "url": "http://localhost:5200/synaipse/mcp",
+      "headers": {"X-Synaipse-Project": "virtola"}
+    },
+    "vtseditor": {
+      "type": "http",
+      "url": "http://localhost:5200/vtseditor/virtola/mcp"
+    }
+  }
+}
