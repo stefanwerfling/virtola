@@ -24,13 +24,20 @@ class ContainerRuntime(private val context: Context) {
      * Extracts a .tar.xz root filesystem. XZ is decoded here and streamed into
      * tar; proot fakes root so ownership and hardlinks work.
      */
-    fun installRootfs(machineId: String, archive: File): Result {
+    fun installRootfs(
+        machineId: String,
+        archive: File,
+        onCompressedBytesRead: (Long) -> Unit = {},
+    ): Result {
         val target = rootfsDir(machineId)
         target.mkdirs()
         return run(
             listOf(proot.path, "--link2symlink", "-0", "/system/bin/tar", "-C", target.path, "-xf", "-"),
             timeoutMinutes = 30,
-            stdin = { out -> XZInputStream(archive.inputStream().buffered()).use { it.copyTo(out) } },
+            stdin = { out ->
+                val counted = CountingInputStream(archive.inputStream(), onCompressedBytesRead)
+                XZInputStream(counted.buffered()).use { it.copyTo(out) }
+            },
         )
     }
 

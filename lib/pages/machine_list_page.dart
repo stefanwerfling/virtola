@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../models/machine.dart';
+import '../services/host_platform.dart';
 import '../services/machine_controller.dart';
 import 'machine_edit_page.dart';
 
@@ -39,7 +40,16 @@ class MachineListPage extends StatelessWidget {
         ],
       ),
     );
-    if (ok == true) await controller.delete(m);
+    if (ok != true || !context.mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    final error = await controller.delete(m);
+    if (error != null) messenger.showSnackBar(SnackBar(content: Text(error)));
+  }
+
+  Future<void> _install(BuildContext context, Machine m) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final error = await controller.install(m);
+    if (error != null) messenger.showSnackBar(SnackBar(content: Text(error)));
   }
 
   Future<void> _toggle(BuildContext context, Machine m) async {
@@ -85,6 +95,9 @@ class MachineListPage extends StatelessWidget {
                 _MachineCard(
                   machine: m,
                   status: controller.statusOf(m),
+                  installed: controller.isInstalled(m),
+                  install: controller.installProgressOf(m),
+                  onInstall: () => _install(context, m),
                   onToggle: () => _toggle(context, m),
                   onEdit: () => _edit(context, m),
                   onDelete: () => _delete(context, m),
@@ -101,6 +114,9 @@ class _MachineCard extends StatelessWidget {
   const _MachineCard({
     required this.machine,
     required this.status,
+    required this.installed,
+    required this.install,
+    required this.onInstall,
     required this.onToggle,
     required this.onEdit,
     required this.onDelete,
@@ -108,6 +124,9 @@ class _MachineCard extends StatelessWidget {
 
   final Machine machine;
   final MachineStatus status;
+  final bool installed;
+  final InstallProgress? install;
+  final VoidCallback onInstall;
   final VoidCallback onToggle;
   final VoidCallback onEdit;
   final VoidCallback onDelete;
@@ -115,10 +134,20 @@ class _MachineCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final installing = install?.phase.active ?? false;
+    final installFailed = install?.phase == InstallPhase.error;
     final busy =
-        status == MachineStatus.starting || status == MachineStatus.stopping;
+        installing ||
+        status == MachineStatus.starting ||
+        status == MachineStatus.stopping;
     final running = status == MachineStatus.running;
     final (statusText, statusColor) = switch (status) {
+      _ when installing => (_installText(install!), theme.colorScheme.tertiary),
+      _ when installFailed => (
+        'Setup failed: ${install!.message ?? 'unknown error'}',
+        theme.colorScheme.error,
+      ),
+      _ when !installed => ('Not set up', theme.colorScheme.outline),
       MachineStatus.stopped => ('Stopped', theme.colorScheme.outline),
       MachineStatus.starting => ('Starting ...', theme.colorScheme.tertiary),
       MachineStatus.running => ('Running', Colors.green),
@@ -142,9 +171,13 @@ class _MachineCard extends StatelessWidget {
           children: [
             Icon(Icons.circle, size: 10, color: statusColor),
             const SizedBox(width: 6),
-            Text(statusText, style: theme.textTheme.bodySmall),
+            Flexible(child: Text(statusText, style: theme.textTheme.bodySmall)),
           ],
         ),
+        if (installing) ...[
+          const SizedBox(height: 8),
+          LinearProgressIndicator(value: install!.fraction),
+        ],
       ],
     );
     final actions = Row(
@@ -161,11 +194,18 @@ class _MachineCard extends StatelessWidget {
           icon: const Icon(Icons.delete_outline),
         ),
         const SizedBox(width: 8),
-        FilledButton.icon(
-          onPressed: busy ? null : onToggle,
-          icon: Icon(running ? Icons.stop : Icons.play_arrow),
-          label: Text(running ? 'Stop' : 'Start'),
-        ),
+        if (installed)
+          FilledButton.icon(
+            onPressed: busy ? null : onToggle,
+            icon: Icon(running ? Icons.stop : Icons.play_arrow),
+            label: Text(running ? 'Stop' : 'Start'),
+          )
+        else
+          FilledButton.icon(
+            onPressed: busy ? null : onInstall,
+            icon: const Icon(Icons.download),
+            label: const Text('Set up'),
+          ),
       ],
     );
     final icon = Icon(
@@ -208,4 +248,19 @@ class _MachineCard extends StatelessWidget {
       ),
     );
   }
+}
+
+String _installText(InstallProgress p) {
+  final percent = p.fraction == null
+      ? ''
+      : ' ${(p.fraction! * 100).clamp(0, 100).toStringAsFixed(0)} %';
+  return switch (p.phase) {
+    InstallPhase.queued => 'Preparing setup ...',
+    InstallPhase.downloading => 'Downloading Debian$percent',
+    InstallPhase.verifying => 'Verifying download ...',
+    InstallPhase.extracting => 'Extracting$percent',
+    InstallPhase.configuring => 'Configuring ...',
+    InstallPhase.done => 'Done',
+    InstallPhase.error => 'Setup failed',
+  };
 }

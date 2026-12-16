@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
@@ -16,6 +17,9 @@ class MachineController extends ChangeNotifier {
 
   List<Machine> _machines = [];
   final Map<String, MachineStatus> _status = {};
+  Set<String> _installed = {};
+  final Map<String, InstallProgress> _install = {};
+  StreamSubscription<(String, InstallProgress)>? _events;
   HostInfo hostInfo = HostInfo.fallback;
   bool loaded = false;
 
@@ -23,13 +27,34 @@ class MachineController extends ChangeNotifier {
 
   MachineStatus statusOf(Machine m) => _status[m.id] ?? MachineStatus.stopped;
 
+  bool isInstalled(Machine m) => _installed.contains(m.id);
+
+  /// Current or last failed install of [m], or null if none.
+  InstallProgress? installProgressOf(Machine m) => _install[m.id];
+
+  bool isInstalling(Machine m) => _install[m.id]?.phase.active ?? false;
+
   Future<void> load() async {
     hostInfo = await _host.hostInfo();
     _machines = await _repository.loadAll();
+    _installed = await _host.installedIds();
+    _events ??= _host.installEvents().listen(_onInstallEvent);
     loaded = true;
     notifyListeners();
   }
 
+  void _onInstallEvent((String, InstallProgress) event) {
+    final (id, progress) = event;
+    if (progress.phase == InstallPhase.done) {
+      _install.remove(id);
+      _installed.add(id);
+    } else {
+      _install[id] = progress;
+    }
+    notifyListeners();
+  }
+
+  /// Saves [machine]; a new container machine is set up right away.
   Future<void> save(Machine machine) async {
     final i = _machines.indexWhere((m) => m.id == machine.id);
     if (i >= 0) {
@@ -39,22 +64,64 @@ class MachineController extends ChangeNotifier {
     }
     await _repository.saveAll(_machines);
     notifyListeners();
+    if (i < 0 && machine.backend == MachineBackend.container) {
+      await install(machine);
+    }
   }
 
-  Future<void> delete(Machine machine) async {
+  /// Downloads and sets up the machine. Returns an error message or null.
+  Future<String?> install(Machine machine) async {
+    if (machine.backend != MachineBackend.container) {
+      return 'Virtual machines are not supported yet.';
+    }
+    if (isInstalling(machine) || isInstalled(machine)) return null;
+    _install[machine.id] = const InstallProgress(InstallPhase.queued);
+    notifyListeners();
+    try {
+      await _host.install(machine);
+      return null;
+    } on PlatformException catch (e) {
+      return _failInstall(machine, e.message ?? e.code);
+    } on MissingPluginException {
+      return _failInstall(machine, 'Native runtime not available.');
+    }
+  }
+
+  String _failInstall(Machine m, String message) {
+    _install[m.id] = InstallProgress(InstallPhase.error, message: message);
+    notifyListeners();
+    return message;
+  }
+
+  /// Deletes the machine and its files. Returns an error message or null.
+  Future<String?> delete(Machine machine) async {
+    if (isInstalling(machine)) return 'Wait until the setup has finished.';
+    try {
+      await _host.deleteFiles(machine);
+    } on PlatformException catch (e) {
+      return e.message ?? e.code;
+    } on MissingPluginException {
+      // No native side (tests): nothing on disk to remove.
+    }
     _machines.removeWhere((m) => m.id == machine.id);
     _status.remove(machine.id);
+    _install.remove(machine.id);
+    _installed.remove(machine.id);
     await _repository.saveAll(_machines);
     notifyListeners();
+    return null;
   }
 
   /// Starts the machine. Returns an error message or null.
-  Future<String?> start(Machine machine) => _transition(
-    machine,
-    MachineStatus.starting,
-    MachineStatus.running,
-    () => _host.start(machine),
-  );
+  Future<String?> start(Machine machine) async {
+    if (!isInstalled(machine)) return 'The machine is not set up yet.';
+    return _transition(
+      machine,
+      MachineStatus.starting,
+      MachineStatus.running,
+      () => _host.start(machine),
+    );
+  }
 
   Future<String?> stop(Machine machine) => _transition(
     machine,
@@ -85,6 +152,12 @@ class MachineController extends ChangeNotifier {
     } finally {
       notifyListeners();
     }
+  }
+
+  @override
+  void dispose() {
+    _events?.cancel();
+    super.dispose();
   }
 
   static String newId() {

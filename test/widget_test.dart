@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -45,9 +46,10 @@ void main() {
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
 
+    final host = _FakeHost();
     final controller = MachineController(
       repository: _MemoryRepository(),
-      host: _FakeHost(),
+      host: host,
     );
     await controller.load();
     await tester.pumpWidget(VirtolaApp(controller: controller));
@@ -59,11 +61,71 @@ void main() {
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextFormField), 'Dev-Mint');
     await tester.tap(find.text('Save'));
-    await tester.pumpAndSettle();
+    // The setup progress bar animates forever, so pumpAndSettle would time out.
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
 
     expect(find.text('Dev-Mint'), findsOneWidget);
     expect(controller.machines.single.name, 'Dev-Mint');
-    expect(controller.machines.single.backend, MachineBackend.container);
+    final machine = controller.machines.single;
+    expect(machine.backend, MachineBackend.container);
+
+    // A new container machine is set up right away.
+    expect(host.installCalls, [machine.id]);
+    expect(find.text('Preparing setup ...'), findsOneWidget);
+
+    host.events.add((
+      machine.id,
+      const InstallProgress(InstallPhase.downloading, fraction: 0.42),
+    ));
+    await tester.pump();
+    expect(find.text('Downloading Debian 42 %'), findsOneWidget);
+    expect(find.byType(LinearProgressIndicator), findsOneWidget);
+
+    host.events.add((machine.id, const InstallProgress(InstallPhase.done)));
+    await tester.pump();
+    expect(controller.isInstalled(machine), isTrue);
+    expect(find.text('Start'), findsOneWidget);
+    expect(find.byType(LinearProgressIndicator), findsNothing);
+
+    controller.dispose();
+  });
+
+  test('Failed setup can be retried', () async {
+    final host = _FakeHost();
+    final controller = MachineController(
+      repository: _MemoryRepository(),
+      host: host,
+    );
+    await controller.load();
+    await controller.save(sample.copyWith(backend: MachineBackend.container));
+    final m = controller.machines.single;
+
+    host.events.add((
+      m.id,
+      const InstallProgress(InstallPhase.error, message: 'offline'),
+    ));
+    await Future<void>.delayed(Duration.zero);
+    expect(controller.isInstalling(m), isFalse);
+    expect(controller.installProgressOf(m)?.message, 'offline');
+
+    expect(await controller.install(m), isNull);
+    expect(host.installCalls, [m.id, m.id]);
+    expect(controller.isInstalling(m), isTrue);
+    controller.dispose();
+  });
+
+  test('VM machines are not set up automatically', () async {
+    final host = _FakeHost();
+    final controller = MachineController(
+      repository: _MemoryRepository(),
+      host: host,
+    );
+    await controller.load();
+    await controller.save(sample);
+    expect(host.installCalls, isEmpty);
+    expect(await controller.install(sample), isNotNull);
+    controller.dispose();
   });
 }
 
@@ -81,6 +143,21 @@ class _MemoryRepository extends MachineRepository {
 /// No MethodChannel: in the widget test's fake-async zone an unanswered
 /// platform call would block the test forever.
 class _FakeHost extends HostPlatform {
+  final events = StreamController<(String, InstallProgress)>.broadcast();
+  final installCalls = <String>[];
+
   @override
   Future<HostInfo> hostInfo() async => HostInfo.fallback;
+
+  @override
+  Stream<(String, InstallProgress)> installEvents() => events.stream;
+
+  @override
+  Future<Set<String>> installedIds() async => {};
+
+  @override
+  Future<void> install(Machine machine) async => installCalls.add(machine.id);
+
+  @override
+  Future<void> deleteFiles(Machine machine) async {}
 }

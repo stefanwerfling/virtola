@@ -25,9 +25,67 @@ class HostInfo {
   );
 }
 
+enum InstallPhase {
+  queued,
+  downloading,
+  verifying,
+  extracting,
+  configuring,
+  done,
+  error;
+
+  bool get active => this != done && this != error;
+}
+
+/// Progress of setting up a machine's root filesystem.
+class InstallProgress {
+  const InstallProgress(this.phase, {this.fraction, this.message});
+
+  final InstallPhase phase;
+
+  /// 0..1 within [phase], or null if unknown.
+  final double? fraction;
+  final String? message;
+}
+
 /// Bridge to the native Android side (MainActivity.kt).
 class HostPlatform {
   static const _channel = MethodChannel('app.virtola/host');
+  static const _events = EventChannel('app.virtola/events');
+
+  /// Install progress events, keyed by machine id.
+  Stream<(String, InstallProgress)> installEvents() => _events
+      .receiveBroadcastStream()
+      .map((e) => (e as Map).cast<String, Object?>())
+      .where((e) => e['type'] == 'install')
+      .map(
+        (e) => (
+          e['id'] as String,
+          InstallProgress(
+            InstallPhase.values.byName(e['phase'] as String),
+            fraction: (e['fraction'] as num?)?.toDouble(),
+            message: e['message'] as String?,
+          ),
+        ),
+      );
+
+  /// Ids of machines whose root filesystem is fully set up.
+  Future<Set<String>> installedIds() async {
+    try {
+      final ids = await _channel.invokeListMethod<String>('installedIds');
+      return {...?ids};
+    } on MissingPluginException {
+      return {};
+    }
+  }
+
+  /// Starts downloading and setting up the machine in the background.
+  Future<void> install(Machine machine) =>
+      _channel.invokeMethod('install', {'id': machine.id});
+
+  /// Removes all files of the machine.
+  Future<void> deleteFiles(Machine machine) =>
+      _channel.invokeMethod('delete', {'id': machine.id});
 
   Future<HostInfo> hostInfo() async {
     try {
