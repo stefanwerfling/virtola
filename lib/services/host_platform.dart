@@ -53,10 +53,15 @@ class HostPlatform {
   static const _channel = MethodChannel('app.virtola/host');
   static const _events = EventChannel('app.virtola/events');
 
-  /// Install progress events, keyed by machine id.
-  Stream<(String, InstallProgress)> installEvents() => _events
+  // One shared stream: a second receiveBroadcastStream() would replace the
+  // native listener of the first.
+  static final Stream<Map<String, Object?>> _eventStream = _events
       .receiveBroadcastStream()
       .map((e) => (e as Map).cast<String, Object?>())
+      .asBroadcastStream();
+
+  /// Install progress events, keyed by machine id.
+  Stream<(String, InstallProgress)> installEvents() => _eventStream
       .where((e) => e['type'] == 'install')
       .map(
         (e) => (
@@ -68,6 +73,24 @@ class HostPlatform {
           ),
         ),
       );
+
+  /// Status changes of machines: (id, running, error message).
+  Stream<(String, bool, String?)> statusEvents() => _eventStream
+      .where((e) => e['type'] == 'status')
+      .map(
+        (e) =>
+            (e['id'] as String, e['running'] as bool, e['message'] as String?),
+      );
+
+  /// Ids of machines that are currently running.
+  Future<Set<String>> runningIds() async {
+    try {
+      final ids = await _channel.invokeListMethod<String>('runningIds');
+      return {...?ids};
+    } on MissingPluginException {
+      return {};
+    }
+  }
 
   /// Ids of machines whose root filesystem is fully set up.
   Future<Set<String>> installedIds() async {
@@ -102,8 +125,7 @@ class HostPlatform {
     }
   }
 
-  /// Starts a machine. Throws [PlatformException] while the backend is not
-  /// implemented yet.
+  /// Starts a machine. Throws [PlatformException] if it cannot be started.
   Future<void> start(Machine machine) =>
       _channel.invokeMethod('start', machine.toJson());
 

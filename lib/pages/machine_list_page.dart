@@ -96,6 +96,7 @@ class MachineListPage extends StatelessWidget {
                   machine: m,
                   status: controller.statusOf(m),
                   installed: controller.isInstalled(m),
+                  error: controller.errorOf(m),
                   install: controller.installProgressOf(m),
                   onInstall: () => _install(context, m),
                   onToggle: () => _toggle(context, m),
@@ -115,6 +116,7 @@ class _MachineCard extends StatelessWidget {
     required this.machine,
     required this.status,
     required this.installed,
+    required this.error,
     required this.install,
     required this.onInstall,
     required this.onToggle,
@@ -125,6 +127,7 @@ class _MachineCard extends StatelessWidget {
   final Machine machine;
   final MachineStatus status;
   final bool installed;
+  final String? error;
   final InstallProgress? install;
   final VoidCallback onInstall;
   final VoidCallback onToggle;
@@ -152,7 +155,7 @@ class _MachineCard extends StatelessWidget {
       MachineStatus.starting => ('Starting ...', theme.colorScheme.tertiary),
       MachineStatus.running => ('Running', Colors.green),
       MachineStatus.stopping => ('Stopping ...', theme.colorScheme.tertiary),
-      MachineStatus.error => ('Error', theme.colorScheme.error),
+      MachineStatus.error => (error ?? 'Error', theme.colorScheme.error),
     };
 
     final info = Column(

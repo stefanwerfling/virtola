@@ -19,7 +19,9 @@ class MachineController extends ChangeNotifier {
   final Map<String, MachineStatus> _status = {};
   Set<String> _installed = {};
   final Map<String, InstallProgress> _install = {};
+  final Map<String, String> _errors = {};
   StreamSubscription<(String, InstallProgress)>? _events;
+  StreamSubscription<(String, bool, String?)>? _statusEvents;
   HostInfo hostInfo = HostInfo.fallback;
   bool loaded = false;
 
@@ -28,6 +30,9 @@ class MachineController extends ChangeNotifier {
   MachineStatus statusOf(Machine m) => _status[m.id] ?? MachineStatus.stopped;
 
   bool isInstalled(Machine m) => _installed.contains(m.id);
+
+  /// Why the machine last stopped unexpectedly, if it did.
+  String? errorOf(Machine m) => _errors[m.id];
 
   /// Current or last failed install of [m], or null if none.
   InstallProgress? installProgressOf(Machine m) => _install[m.id];
@@ -38,7 +43,11 @@ class MachineController extends ChangeNotifier {
     hostInfo = await _host.hostInfo();
     _machines = await _repository.loadAll();
     _installed = await _host.installedIds();
+    for (final id in await _host.runningIds()) {
+      _status[id] = MachineStatus.running;
+    }
     _events ??= _host.installEvents().listen(_onInstallEvent);
+    _statusEvents ??= _host.statusEvents().listen(_onStatusEvent);
     loaded = true;
     notifyListeners();
   }
@@ -50,6 +59,22 @@ class MachineController extends ChangeNotifier {
       _installed.add(id);
     } else {
       _install[id] = progress;
+    }
+    notifyListeners();
+  }
+
+  void _onStatusEvent((String, bool, String?) event) {
+    final (id, running, message) = event;
+    final current = _status[id];
+    // Ignore the "running" echo while start() is still waiting, and the
+    // "stopped" echo while stop() is; _transition sets the final state.
+    if (running && current == MachineStatus.starting) return;
+    if (!running && current == MachineStatus.stopping) return;
+    if (message != null) {
+      _errors[id] = message;
+      _status[id] = MachineStatus.error;
+    } else {
+      _status[id] = running ? MachineStatus.running : MachineStatus.stopped;
     }
     notifyListeners();
   }
@@ -115,6 +140,7 @@ class MachineController extends ChangeNotifier {
   /// Starts the machine. Returns an error message or null.
   Future<String?> start(Machine machine) async {
     if (!isInstalled(machine)) return 'The machine is not set up yet.';
+    _errors.remove(machine.id);
     return _transition(
       machine,
       MachineStatus.starting,
@@ -141,7 +167,8 @@ class MachineController extends ChangeNotifier {
     notifyListeners();
     try {
       await action();
-      _status[m.id] = after;
+      // A status event (e.g. an immediate crash) may have arrived meanwhile.
+      if (_status[m.id] == during) _status[m.id] = after;
       return null;
     } on PlatformException catch (e) {
       _status[m.id] = before;
@@ -157,6 +184,7 @@ class MachineController extends ChangeNotifier {
   @override
   void dispose() {
     _events?.cancel();
+    _statusEvents?.cancel();
     super.dispose();
   }
 

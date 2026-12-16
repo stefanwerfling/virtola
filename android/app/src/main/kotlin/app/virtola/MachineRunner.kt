@@ -1,0 +1,162 @@
+package app.virtola
+
+import android.content.Context
+import android.system.Os
+import android.system.OsConstants
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+
+/**
+ * Starts and stops machines. A running container is one long-lived proot
+ * process executing the machine's boot script.
+ */
+class MachineRunner(
+    private val context: Context,
+    private val runtime: ContainerRuntime,
+) {
+    private class Running(val process: Process, @Volatile var stopRequested: Boolean = false)
+
+    private val running = ConcurrentHashMap<String, Running>()
+
+    fun runningIds(): List<String> = running.keys.toList()
+    fun activeCount() = running.size
+    fun isRunning(id: String) = running.containsKey(id)
+
+    private fun machineDir(id: String) = File(context.filesDir, "machines/$id")
+    fun consoleLog(id: String) = File(machineDir(id), "console.log")
+
+    /** Starts the machine; throws if it cannot be started. */
+    @Synchronized
+    fun start(id: String) {
+        MachineInstaller.validateId(id)
+        if (running.containsKey(id)) return
+        val installer = Virtola.installer(context)
+        check(installer.isInstalled(id)) { "The machine is not set up yet." }
+        check(!installer.isInstalling(id)) { "The machine is being set up." }
+
+        ensureBootScript(runtime.rootfsDir(id))
+        val log = consoleLog(id)
+        trimLog(log)
+        log.appendText("\n$START_MARKER ${java.util.Date()} ---\n")
+
+        val process = runtime.startProcess(id, "exec /bin/sh $BOOT_SCRIPT", log)
+        val entry = Running(process)
+        running[id] = entry
+        emitStatus(id, running = true)
+        ContainerService.update(context)
+
+        Thread {
+            val code = process.waitFor()
+            running.remove(id, entry)
+            val message = if (entry.stopRequested || code == 0) {
+                null
+            } else {
+                "Stopped unexpectedly (exit $code). ${lastLines(log)}".trim()
+            }
+            emitStatus(id, running = false, message = message)
+            ContainerService.update(context)
+        }.apply { name = "machine-$id" }.start()
+    }
+
+    /**
+     * Stops the machine: SIGTERM to all guest processes so services can shut
+     * down cleanly (proot exits once its tracees are gone), then SIGKILL for
+     * whatever is left. proot itself ignores SIGTERM, and on Android
+     * Process.destroyForcibly() does not send SIGKILL.
+     */
+    fun stop(id: String) {
+        val entry = running[id] ?: return
+        entry.stopRequested = true
+        val root = pidOf(entry.process)
+        if (root == null) {
+            entry.process.destroy()
+            entry.process.waitFor(5, TimeUnit.SECONDS)
+            return
+        }
+        descendants(root).forEach { signal(it, OsConstants.SIGTERM) }
+        if (entry.process.waitFor(5, TimeUnit.SECONDS)) return
+        (descendants(root) + root).forEach { signal(it, OsConstants.SIGKILL) }
+        entry.process.waitFor(5, TimeUnit.SECONDS)
+    }
+
+    fun stopAll() = runningIds().forEach { stop(it) }
+
+    private fun signal(pid: Int, sig: Int) {
+        runCatching { Os.kill(pid, sig) }
+    }
+
+    /** All processes below [root], found via the parent pid in /proc/<pid>/stat. */
+    private fun descendants(root: Int): List<Int> {
+        val parentOf = File("/proc").listFiles().orEmpty().mapNotNull { dir ->
+            val pid = dir.name.toIntOrNull() ?: return@mapNotNull null
+            val stat = runCatching { File(dir, "stat").readText() }.getOrNull()
+                ?: return@mapNotNull null
+            // Format: pid (comm) state ppid ...; comm may contain spaces or ')'.
+            val ppid = stat.substringAfterLast(')').trim().split(' ').getOrNull(1)?.toIntOrNull()
+            ppid?.let { pid to it }
+        }
+        val children = parentOf.groupBy({ it.second }, { it.first })
+        val result = mutableListOf<Int>()
+        val queue = ArrayDeque(listOf(root))
+        while (queue.isNotEmpty()) {
+            children[queue.removeFirst()].orEmpty().forEach {
+                result += it
+                queue += it
+            }
+        }
+        return result
+    }
+
+    private fun pidOf(process: Process): Int? = runCatching {
+        process.javaClass.getDeclaredField("pid").apply { isAccessible = true }.getInt(process)
+    }.getOrNull()
+
+    private fun emitStatus(id: String, running: Boolean, message: String? = null) {
+        EventBus.emit(
+            mapOf("type" to "status", "id" to id, "running" to running, "message" to message),
+        )
+    }
+
+    /**
+     * The boot script runs for as long as the machine is "running". Users may
+     * edit it, so an existing one is never overwritten.
+     */
+    private fun ensureBootScript(rootfs: File) {
+        val script = File(rootfs, BOOT_SCRIPT.removePrefix("/"))
+        if (script.exists()) return
+        script.parentFile?.mkdirs()
+        script.writeText(
+            """
+            |#!/bin/sh
+            |# Virtola boot script: runs while the machine is running.
+            |# Start services here; the machine stops when this script exits.
+            |echo "Virtola machine started"
+            |exec sleep infinity
+            |
+            """.trimMargin(),
+        )
+    }
+
+    private fun trimLog(log: File) {
+        if (log.length() > MAX_LOG_BYTES) {
+            val tail = log.readBytes().takeLast(MAX_LOG_BYTES / 2).toByteArray()
+            log.writeBytes(tail)
+        }
+    }
+
+    /** Last output lines of the current run (after the latest start marker). */
+    private fun lastLines(log: File): String = runCatching {
+        log.readLines()
+            .takeLastWhile { !it.startsWith(START_MARKER) }
+            .filter { it.isNotBlank() }
+            .takeLast(3)
+            .joinToString(" | ")
+    }.getOrDefault("")
+
+    companion object {
+        const val BOOT_SCRIPT = "/usr/local/lib/virtola/boot.sh"
+        private const val START_MARKER = "--- start"
+        private const val MAX_LOG_BYTES = 256 * 1024
+    }
+}

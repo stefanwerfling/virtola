@@ -34,8 +34,6 @@ class MachineInstaller(
         val message: String? = null,
     )
 
-    var listener: ((Progress) -> Unit)? = null
-
     private val running = ConcurrentHashMap.newKeySet<String>()
 
     fun machineDir(id: String) = File(context.filesDir, "machines/$id")
@@ -53,6 +51,7 @@ class MachineInstaller(
     /** Starts installing in the background. Returns false if already running. */
     fun install(id: String): Boolean {
         if (!running.add(id)) return false
+        ContainerService.update(context)
         Thread {
             try {
                 installBlocking(id)
@@ -61,6 +60,7 @@ class MachineInstaller(
                 emit(Progress(id, Phase.ERROR, null, e.message ?: e.javaClass.simpleName))
             } finally {
                 running.remove(id)
+                ContainerService.update(context)
             }
         }.apply { name = "install-$id" }.start()
         return true
@@ -159,8 +159,18 @@ class MachineInstaller(
     }
 
     private fun emit(p: Progress) {
-        listener?.invoke(p)
+        EventBus.emit(
+            mapOf(
+                "type" to "install",
+                "id" to p.machineId,
+                "phase" to p.phase.name.lowercase(),
+                "fraction" to p.fraction,
+                "message" to p.message,
+            ),
+        )
     }
+
+    fun activeCount() = running.size
 
     companion object {
         private val ID_PATTERN = Regex("^[A-Za-z0-9_-]{1,64}$")

@@ -12,18 +12,6 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 
-/** Process-wide runtime objects, so background work survives activity recreation. */
-object Virtola {
-    @Volatile private var installer: MachineInstaller? = null
-
-    fun installer(context: Context): MachineInstaller = installer ?: synchronized(this) {
-        installer ?: MachineInstaller(
-            context.applicationContext,
-            ContainerRuntime(context.applicationContext),
-        ).also { installer = it }
-    }
-}
-
 class MainActivity : FlutterActivity() {
 
     private val main = Handler(Looper.getMainLooper())
@@ -32,6 +20,7 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         val installer = Virtola.installer(this)
+        val runner = Virtola.runner(this)
 
         MethodChannel(messenger, CHANNEL).setMethodCallHandler { call, result ->
             when (call.method) {
@@ -49,6 +38,7 @@ class MainActivity : FlutterActivity() {
                     Thread {
                         val r = runCatching {
                             MachineInstaller.validateId(id)
+                            check(!runner.isRunning(id)) { "Stop the machine first." }
                             installer.delete(id)
                         }
                         main.post {
@@ -57,37 +47,65 @@ class MainActivity : FlutterActivity() {
                         }
                     }.start()
                 }
-                // Starting containers follows in the next step.
-                "start", "stop" -> result.error(
-                    "NOT_IMPLEMENTED",
-                    "Starting machines is not implemented yet.",
-                    null,
-                )
+                "runningIds" -> result.success(runner.runningIds())
+                "start" -> {
+                    val id = call.argument<String>("id")!!
+                    if (call.argument<String>("backend") != "container") {
+                        result.error("NOT_SUPPORTED", "Virtual machines are not supported yet.", null)
+                    } else {
+                        requestNotificationPermission()
+                        background(result) { runner.start(id) }
+                    }
+                }
+                "stop" -> {
+                    val id = call.argument<String>("id")!!
+                    background(result) { runner.stop(id) }
+                }
                 else -> result.notImplemented()
             }
         }
 
         EventChannel(messenger, EVENTS).setStreamHandler(object : EventChannel.StreamHandler {
+            private var unsubscribe: (() -> Unit)? = null
+
             override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
-                installer.listener = { p ->
-                    main.post {
-                        events.success(
-                            mapOf(
-                                "type" to "install",
-                                "id" to p.machineId,
-                                "phase" to p.phase.name.lowercase(),
-                                "fraction" to p.fraction,
-                                "message" to p.message,
-                            ),
-                        )
-                    }
-                }
+                unsubscribe = EventBus.listen { events.success(it) }
             }
 
             override fun onCancel(arguments: Any?) {
-                installer.listener = null
+                unsubscribe?.invoke()
+                unsubscribe = null
             }
         })
+    }
+
+    /** Runs [work] off the UI thread and answers [result] on it. */
+    private fun background(result: MethodChannel.Result, work: () -> Unit) = Thread {
+        val r = runCatching(work)
+        main.post {
+            r.onSuccess { result.success(null) }
+                .onFailure { result.error("FAILED", it.message ?: it.javaClass.simpleName, null) }
+        }
+    }.start()
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        // A notification posted before the grant stays hidden; post it again.
+        ContainerService.update(this)
+    }
+
+    /** The service notification (with "Stop all") needs this on Android 13+. */
+    private fun requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
     }
 
     override fun onCreate(savedInstanceState: android.os.Bundle?) {

@@ -115,6 +115,56 @@ void main() {
     controller.dispose();
   });
 
+  group('Start and stop', () {
+    late _FakeHost host;
+    late MachineController controller;
+    final m = sample.copyWith(backend: MachineBackend.container);
+
+    setUp(() async {
+      host = _FakeHost()..installed = {m.id};
+      final repo = _MemoryRepository();
+      await repo.saveAll([m]);
+      controller = MachineController(repository: repo, host: host);
+      await controller.load();
+    });
+    tearDown(() => controller.dispose());
+
+    test('start and stop change the status', () async {
+      expect(await controller.start(m), isNull);
+      expect(controller.statusOf(m), MachineStatus.running);
+      expect(await controller.stop(m), isNull);
+      expect(controller.statusOf(m), MachineStatus.stopped);
+    });
+
+    test('a crash right after start is not overwritten', () async {
+      host.onStart = (m) => host.status.add((m.id, false, 'exit 1'));
+      await controller.start(m);
+      expect(controller.statusOf(m), MachineStatus.error);
+      expect(controller.errorOf(m), 'exit 1');
+    });
+
+    test('a crash while running shows the error', () async {
+      await controller.start(m);
+      host.status.add((m.id, false, 'killed'));
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.statusOf(m), MachineStatus.error);
+      expect(controller.errorOf(m), 'killed');
+
+      // Starting again clears the error.
+      await controller.start(m);
+      expect(controller.errorOf(m), isNull);
+      expect(controller.statusOf(m), MachineStatus.running);
+    });
+
+    test('machines that are not set up cannot start', () async {
+      host.installed.clear();
+      final c = MachineController(repository: _MemoryRepository(), host: host);
+      await c.load();
+      expect(await c.start(m), isNotNull);
+      c.dispose();
+    });
+  });
+
   test('VM machines are not set up automatically', () async {
     final host = _FakeHost();
     final controller = MachineController(
@@ -144,7 +194,12 @@ class _MemoryRepository extends MachineRepository {
 /// platform call would block the test forever.
 class _FakeHost extends HostPlatform {
   final events = StreamController<(String, InstallProgress)>.broadcast();
+  final status = StreamController<(String, bool, String?)>.broadcast();
   final installCalls = <String>[];
+  Set<String> installed = {};
+
+  /// Called inside start(), e.g. to emit a crash before start() returns.
+  void Function(Machine)? onStart;
 
   @override
   Future<HostInfo> hostInfo() async => HostInfo.fallback;
@@ -153,7 +208,22 @@ class _FakeHost extends HostPlatform {
   Stream<(String, InstallProgress)> installEvents() => events.stream;
 
   @override
-  Future<Set<String>> installedIds() async => {};
+  Stream<(String, bool, String?)> statusEvents() => status.stream;
+
+  @override
+  Future<Set<String>> installedIds() async => installed;
+
+  @override
+  Future<Set<String>> runningIds() async => {};
+
+  @override
+  Future<void> start(Machine machine) async {
+    onStart?.call(machine);
+    await Future<void>.delayed(Duration.zero);
+  }
+
+  @override
+  Future<void> stop(Machine machine) async {}
 
   @override
   Future<void> install(Machine machine) async => installCalls.add(machine.id);

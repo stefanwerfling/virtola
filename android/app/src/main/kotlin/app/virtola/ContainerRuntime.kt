@@ -42,37 +42,45 @@ class ContainerRuntime(private val context: Context) {
     }
 
     /** Runs [command] with /bin/sh -c inside the machine's root filesystem. */
-    fun exec(machineId: String, command: String, timeoutMinutes: Long = 5): Result {
-        val rootfs = rootfsDir(machineId)
-        return run(
-            listOf(
-                proot.path,
-                "--kill-on-exit",
-                "--link2symlink",
-                "-0",
-                "-r", rootfs.path,
-                "-b", "/dev",
-                "-b", "/proc",
-                "-b", "/sys",
-                "-w", "/root",
-                "/usr/bin/env", "-i",
-                "HOME=/root",
-                "LANG=C.UTF-8",
-                "TERM=xterm-256color",
-                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                "/bin/sh", "-c", command,
-            ),
-            timeoutMinutes,
+    fun exec(machineId: String, command: String, timeoutMinutes: Long = 5): Result =
+        run(containerCommand(machineId, command), timeoutMinutes)
+
+    /**
+     * Starts a long-running [command] inside the machine. Output goes to
+     * [log]; the caller owns the returned process.
+     */
+    fun startProcess(machineId: String, command: String, log: File): Process {
+        log.parentFile?.mkdirs()
+        return processBuilder(containerCommand(machineId, command))
+            .redirectOutput(ProcessBuilder.Redirect.appendTo(log))
+            .start()
+            .also { it.outputStream.close() }
+    }
+
+    private fun containerCommand(machineId: String, command: String): List<String> {
+        MachineInstaller.validateId(machineId)
+        return listOf(
+            proot.path,
+            "--kill-on-exit",
+            "--link2symlink",
+            "-0",
+            "-r", rootfsDir(machineId).path,
+            "-b", "/dev",
+            "-b", "/proc",
+            "-b", "/sys",
+            "-w", "/root",
+            "/usr/bin/env", "-i",
+            "HOME=/root",
+            "LANG=C.UTF-8",
+            "TERM=xterm-256color",
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "/bin/sh", "-c", command,
         )
     }
 
-    private fun run(
-        cmd: List<String>,
-        timeoutMinutes: Long,
-        stdin: ((java.io.OutputStream) -> Unit)? = null,
-    ): Result {
+    private fun processBuilder(cmd: List<String>): ProcessBuilder {
         tmpDir.mkdirs()
-        val process = ProcessBuilder(cmd)
+        return ProcessBuilder(cmd)
             .redirectErrorStream(true)
             .apply {
                 environment().apply {
@@ -81,6 +89,14 @@ class ContainerRuntime(private val context: Context) {
                     put("LD_LIBRARY_PATH", libDir.path)
                 }
             }
+    }
+
+    private fun run(
+        cmd: List<String>,
+        timeoutMinutes: Long,
+        stdin: ((java.io.OutputStream) -> Unit)? = null,
+    ): Result {
+        val process = processBuilder(cmd)
             .start()
         val output = StringBuilder()
         val reader = Thread {
