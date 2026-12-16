@@ -29,6 +29,14 @@ android {
         versionName = flutter.versionName
     }
 
+    // proot and its loader ship as lib*.so so Android extracts them to
+    // nativeLibraryDir, the only app location it allows executing from.
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+
     buildTypes {
         release {
             // TODO: Add your own signing config for the release build.
@@ -46,4 +54,9 @@ kotlin {
 
 flutter {
     source = "../.."
+}
+
+dependencies {
+    // XZ decompression for root filesystem archives (Android's tar has no xz).
+    implementation("org.tukaani:xz:1.13")
 }

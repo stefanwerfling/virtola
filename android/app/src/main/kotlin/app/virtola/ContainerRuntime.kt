@@ -1,0 +1,95 @@
+package app.virtola
+
+import android.content.Context
+import java.io.File
+import org.tukaani.xz.XZInputStream
+import java.util.concurrent.TimeUnit
+
+/**
+ * Runs a Linux root filesystem with proot, bundled as lib*.so in the APK so
+ * Android extracts it to nativeLibraryDir (the only executable app location).
+ */
+class ContainerRuntime(private val context: Context) {
+
+    data class Result(val exitCode: Int, val output: String)
+
+    private val libDir = File(context.applicationInfo.nativeLibraryDir)
+    private val proot = File(libDir, "libproot.so")
+    private val loader = File(libDir, "libproot-loader.so")
+    private val tmpDir = File(context.cacheDir, "proot-tmp")
+
+    fun rootfsDir(machineId: String) = File(context.filesDir, "machines/$machineId/rootfs")
+
+    /**
+     * Extracts a .tar.xz root filesystem. XZ is decoded here and streamed into
+     * tar; proot fakes root so ownership and hardlinks work.
+     */
+    fun installRootfs(machineId: String, archive: File): Result {
+        val target = rootfsDir(machineId)
+        target.mkdirs()
+        return run(
+            listOf(proot.path, "--link2symlink", "-0", "/system/bin/tar", "-C", target.path, "-xf", "-"),
+            timeoutMinutes = 30,
+            stdin = { out -> XZInputStream(archive.inputStream().buffered()).use { it.copyTo(out) } },
+        )
+    }
+
+    /** Runs [command] with /bin/sh -c inside the machine's root filesystem. */
+    fun exec(machineId: String, command: String, timeoutMinutes: Long = 5): Result {
+        val rootfs = rootfsDir(machineId)
+        return run(
+            listOf(
+                proot.path,
+                "--kill-on-exit",
+                "--link2symlink",
+                "-0",
+                "-r", rootfs.path,
+                "-b", "/dev",
+                "-b", "/proc",
+                "-b", "/sys",
+                "-w", "/root",
+                "/usr/bin/env", "-i",
+                "HOME=/root",
+                "LANG=C.UTF-8",
+                "TERM=xterm-256color",
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "/bin/sh", "-c", command,
+            ),
+            timeoutMinutes,
+        )
+    }
+
+    private fun run(
+        cmd: List<String>,
+        timeoutMinutes: Long,
+        stdin: ((java.io.OutputStream) -> Unit)? = null,
+    ): Result {
+        tmpDir.mkdirs()
+        val process = ProcessBuilder(cmd)
+            .redirectErrorStream(true)
+            .apply {
+                environment().apply {
+                    put("PROOT_LOADER", loader.path)
+                    put("PROOT_TMP_DIR", tmpDir.path)
+                    put("LD_LIBRARY_PATH", libDir.path)
+                }
+            }
+            .start()
+        val output = StringBuilder()
+        val reader = Thread {
+            process.inputStream.bufferedReader().useLines { lines ->
+                lines.forEach { synchronized(output) { output.appendLine(it) } }
+            }
+        }.apply { start() }
+        val writer = Thread {
+            runCatching { process.outputStream.use { out -> stdin?.invoke(out) } }
+        }.apply { start() }
+        if (!process.waitFor(timeoutMinutes, TimeUnit.MINUTES)) {
+            process.destroyForcibly()
+        }
+        writer.join(5000)
+        reader.join(5000)
+        val code = runCatching { process.exitValue() }.getOrDefault(-1)
+        return Result(code, synchronized(output) { output.toString() })
+    }
+}
