@@ -21,7 +21,7 @@ class VirtolaApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // Gruen in Anlehnung an den Mint-Look.
+    // Green, inspired by the Mint look.
     const seed = Color(0xFF35A854);
     return MaterialApp(
       title: 'Virtola',

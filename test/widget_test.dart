@@ -33,14 +33,14 @@ void main() {
     expect(copy.toJson(), sample.toJson());
   });
 
-  test('Repository speichert und laedt', () async {
+  test('Repository saves and loads', () async {
     expect(await repo.loadAll(), isEmpty);
     await repo.saveAll([sample]);
     final loaded = await repo.loadAll();
     expect(loaded.single.toJson(), sample.toJson());
   });
 
-  testWidgets('Maschine anlegen ueber die Oberflaeche', (tester) async {
+  testWidgets('Create a machine through the UI', (tester) async {
     tester.view.physicalSize = const Size(1600, 1000);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
@@ -53,12 +53,12 @@ void main() {
     await tester.pumpWidget(VirtolaApp(controller: controller));
     await tester.pumpAndSettle();
 
-    expect(find.textContaining('Noch keine Maschine'), findsOneWidget);
+    expect(find.textContaining('No machines yet'), findsOneWidget);
 
-    await tester.tap(find.text('Neue Maschine'));
+    await tester.tap(find.text('New machine'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextFormField), 'Dev-Mint');
-    await tester.tap(find.text('Speichern'));
+    await tester.tap(find.text('Save'));
     await tester.pumpAndSettle();
 
     expect(find.text('Dev-Mint'), findsOneWidget);
@@ -78,8 +78,8 @@ class _MemoryRepository extends MachineRepository {
       _data = List.of(machines);
 }
 
-/// Ohne MethodChannel: im Fake-Async-Zone des Widget-Tests wuerde ein
-/// unbeantworteter Plattformaufruf den Test endlos blockieren.
+/// No MethodChannel: in the widget test's fake-async zone an unanswered
+/// platform call would block the test forever.
 class _FakeHost extends HostPlatform {
   @override
   Future<HostInfo> hostInfo() async => HostInfo.fallback;

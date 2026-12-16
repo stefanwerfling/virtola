@@ -4,8 +4,7 @@ import '../models/machine.dart';
 import '../services/host_platform.dart';
 import '../services/machine_controller.dart';
 
-/// Anlegen oder Bearbeiten einer Maschine. Gibt die gespeicherte Maschine
-/// per Navigator.pop zurueck.
+/// Creates or edits a machine. Returns the saved machine via Navigator.pop.
 class MachineEditPage extends StatefulWidget {
   const MachineEditPage({super.key, required this.host, this.machine});
 
@@ -26,12 +25,12 @@ class _MachineEditPageState extends State<MachineEditPage> {
 
   bool get _isNew => widget.machine == null;
 
-  // Grenzen aus der Hardware ableiten; Android selbst braucht auch RAM.
+  // Derive limits from the hardware; Android itself needs RAM too.
   int get _maxCpu => widget.host.cpuCores.clamp(1, 64);
   int get _maxRamMb =>
       ((widget.host.totalRamMb - 2048) ~/ 512 * 512).clamp(1024, 1 << 20);
   int get _minDiskGb =>
-      widget.machine?.diskGb ?? 4; // Verkleinern nicht moeglich
+      widget.machine?.diskGb ?? 4; // shrinking is not possible
   int get _maxDiskGb =>
       (widget.host.freeStorageGb + (widget.machine?.diskGb ?? 0)).clamp(
         _minDiskGb + 1,
@@ -84,12 +83,12 @@ class _MachineEditPageState extends State<MachineEditPage> {
     final theme = Theme.of(context);
     return Scaffold(
       appBar: AppBar(
-        title: Text(_isNew ? 'Neue Maschine' : 'Maschine bearbeiten'),
+        title: Text(_isNew ? 'New machine' : 'Edit machine'),
         actions: [
           FilledButton.icon(
             onPressed: _save,
             icon: const Icon(Icons.check),
-            label: const Text('Speichern'),
+            label: const Text('Save'),
           ),
           const SizedBox(width: 12),
         ],
@@ -110,11 +109,11 @@ class _MachineEditPageState extends State<MachineEditPage> {
                     border: OutlineInputBorder(),
                   ),
                   validator: (v) => (v == null || v.trim().isEmpty)
-                      ? 'Bitte einen Namen angeben'
+                      ? 'Please enter a name'
                       : null,
                 ),
                 const SizedBox(height: 24),
-                Text('Art', style: theme.textTheme.titleMedium),
+                Text('Type', style: theme.textTheme.titleMedium),
                 const SizedBox(height: 8),
                 SegmentedButton<MachineBackend>(
                   segments: [
@@ -130,13 +129,13 @@ class _MachineEditPageState extends State<MachineEditPage> {
                 Text(_backend.description, style: theme.textTheme.bodySmall),
                 if (!_isNew)
                   Text(
-                    'Die Art kann nach dem Anlegen nicht geaendert werden.',
+                    'The type cannot be changed after creation.',
                     style: theme.textTheme.bodySmall,
                   ),
                 const SizedBox(height: 24),
                 _SliderTile(
-                  label: 'CPU-Kerne',
-                  valueText: '$_cpu von $_maxCpu',
+                  label: 'CPU cores',
+                  valueText: '$_cpu of $_maxCpu',
                   value: _cpu.toDouble(),
                   min: 1,
                   max: _maxCpu.toDouble(),
@@ -144,7 +143,7 @@ class _MachineEditPageState extends State<MachineEditPage> {
                   onChanged: (v) => setState(() => _cpu = v.round()),
                 ),
                 _SliderTile(
-                  label: 'Arbeitsspeicher',
+                  label: 'Memory',
                   valueText: '${(_ramMb / 1024).toStringAsFixed(1)} GB',
                   value: _ramMb.toDouble(),
                   min: 1024,
@@ -154,11 +153,11 @@ class _MachineEditPageState extends State<MachineEditPage> {
                       : null,
                   onChanged: (v) => setState(() => _ramMb = v.round()),
                   hint: _backend == MachineBackend.container
-                      ? 'Im Container-Modus nur Richtwert (wird ueberwacht).'
+                      ? 'Container mode: guideline only (monitored).'
                       : null,
                 ),
                 _SliderTile(
-                  label: 'Speicherplatz',
+                  label: 'Disk space',
                   valueText: '$_diskGb GB',
                   value: _diskGb.toDouble(),
                   min: _minDiskGb.toDouble(),
@@ -166,8 +165,8 @@ class _MachineEditPageState extends State<MachineEditPage> {
                   divisions: _maxDiskGb - _minDiskGb,
                   onChanged: (v) => setState(() => _diskGb = v.round()),
                   hint:
-                      'Frei auf dem Geraet: ${widget.host.freeStorageGb} GB'
-                      '${_isNew ? '' : ' - verkleinern ist nicht moeglich'}',
+                      'Free on device: ${widget.host.freeStorageGb} GB'
+                      '${_isNew ? '' : ' - shrinking is not possible'}',
                 ),
               ],
             ),

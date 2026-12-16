@@ -1,29 +1,29 @@
-/// Art, wie eine Maschine ausgefuehrt wird.
+/// How a machine is executed.
 enum MachineBackend {
-  /// proot-Container: nahezu native Geschwindigkeit, RAM/Speicher nur ueberwacht.
+  /// proot container: near-native speed, RAM/disk limits only monitored.
   container,
 
-  /// QEMU-VM ohne KVM: echte Limits und Isolation, aber deutlich langsamer.
+  /// QEMU VM without KVM: real limits and isolation, but much slower.
   vm;
 
   String get label => switch (this) {
-    MachineBackend.container => 'Container (schnell)',
-    MachineBackend.vm => 'Virtuelle Maschine (langsam)',
+    MachineBackend.container => 'Container (fast)',
+    MachineBackend.vm => 'Virtual machine (slow)',
   };
 
   String get description => switch (this) {
     MachineBackend.container =>
-      'Nahezu native Geschwindigkeit. RAM- und Speichergrenzen werden '
-          'angezeigt und ueberwacht, aber nicht erzwungen. Kein Docker.',
+      'Near-native speed. RAM and disk limits are shown and monitored, '
+          'but not enforced. No Docker.',
     MachineBackend.vm =>
-      'Vollstaendig emulierter ARM64-Rechner mit festen RAM-, Speicher- und '
-          'CPU-Grenzen. Ohne KVM etwa 5-10x langsamer.',
+      'Fully emulated ARM64 computer with fixed RAM, disk and CPU limits. '
+          'About 5-10x slower without KVM.',
   };
 }
 
 enum MachineStatus { stopped, starting, running, stopping, error }
 
-/// Konfiguration einer Maschine. Unveraenderlich, Aenderungen ueber [copyWith].
+/// Machine configuration. Immutable; change it via [copyWith].
 class Machine {
   const Machine({
     required this.id,

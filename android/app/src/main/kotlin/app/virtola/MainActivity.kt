@@ -16,16 +16,38 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "hostInfo" -> result.success(hostInfo())
-                    // Laufzeit-Backends (proot-Container, QEMU-VM) folgen im naechsten Schritt.
+                    // Runtime backends (proot container, QEMU VM) follow in the next step.
                     "start", "stop" -> result.error(
                         "NOT_IMPLEMENTED",
-                        "Das Starten von Maschinen ist noch nicht implementiert.",
+                        "Starting machines is not implemented yet.",
                         null,
                     )
                     else -> result.notImplemented()
                 }
             }
     }
+
+    override fun onCreate(savedInstanceState: android.os.Bundle?) {
+        super.onCreate(savedInstanceState)
+        // Debug hook: adb shell am start -n app.virtola/.MainActivity --es selftest <step>
+        val step = intent?.getStringExtra("selftest")
+        val debuggable =
+            applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+        if (step != null && debuggable) runSelfTest(step)
+    }
+
+    private fun runSelfTest(step: String) = Thread {
+        val log = { msg: String -> android.util.Log.i("VirtolaSelfTest", msg) }
+        val runtime = ContainerRuntime(this)
+        val id = "selftest"
+        val r = when (step) {
+            "install" -> runtime.installRootfs(id, java.io.File(filesDir, "rootfs.tar.xz"))
+            else -> runtime.exec(id, step)
+        }
+        log("step=$step exit=${r.exitCode}")
+        r.output.lines().takeLast(200).forEach { log(it) }
+        log("done")
+    }.start()
 
     private fun hostInfo(): Map<String, Any> {
         val mem = ActivityManager.MemoryInfo()

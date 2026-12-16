@@ -7,7 +7,7 @@ import '../models/machine.dart';
 import 'host_platform.dart';
 import 'machine_repository.dart';
 
-/// Haelt die Maschinenliste und den Laufzeitstatus, fuer die UI beobachtbar.
+/// Holds the machine list and runtime status, observable by the UI.
 class MachineController extends ChangeNotifier {
   MachineController({required this._repository, required this._host});
 
@@ -48,7 +48,7 @@ class MachineController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Startet die Maschine. Gibt eine Fehlermeldung zurueck oder null.
+  /// Starts the machine. Returns an error message or null.
   Future<String?> start(Machine machine) => _transition(
     machine,
     MachineStatus.starting,
@@ -81,7 +81,7 @@ class MachineController extends ChangeNotifier {
       return e.message ?? e.code;
     } on MissingPluginException {
       _status[m.id] = before;
-      return 'Native Laufzeit nicht verfuegbar.';
+      return 'Native runtime not available.';
     } finally {
       notifyListeners();
     }

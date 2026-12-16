@@ -2,7 +2,7 @@ import 'package:flutter/services.dart';
 
 import '../models/machine.dart';
 
-/// Hardware-Eckdaten des Android-Geraets, um sinnvolle Grenzen anzubieten.
+/// Hardware facts of the Android device, used to offer sensible limits.
 class HostInfo {
   const HostInfo({
     required this.cpuCores,
@@ -16,7 +16,7 @@ class HostInfo {
   final int freeStorageGb;
   final String abi;
 
-  /// Fallback, falls der Kanal nicht verfuegbar ist (z. B. in Tests).
+  /// Fallback when the channel is unavailable (e.g. in tests).
   static const fallback = HostInfo(
     cpuCores: 8,
     totalRamMb: 8192,
@@ -25,7 +25,7 @@ class HostInfo {
   );
 }
 
-/// Bruecke zur nativen Android-Seite (MainActivity.kt).
+/// Bridge to the native Android side (MainActivity.kt).
 class HostPlatform {
   static const _channel = MethodChannel('app.virtola/host');
 
@@ -44,8 +44,8 @@ class HostPlatform {
     }
   }
 
-  /// Startet eine Maschine. Wirft [PlatformException], solange das Backend
-  /// noch nicht implementiert ist.
+  /// Starts a machine. Throws [PlatformException] while the backend is not
+  /// implemented yet.
   Future<void> start(Machine machine) =>
       _channel.invokeMethod('start', machine.toJson());
 

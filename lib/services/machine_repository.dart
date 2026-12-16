@@ -5,7 +5,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../models/machine.dart';
 
-/// Speichert die Maschinen-Konfigurationen als JSON-Datei.
+/// Stores machine configurations as a JSON file.
 class MachineRepository {
   MachineRepository({Future<Directory> Function()? baseDir})
     : _baseDir = baseDir ?? getApplicationSupportDirectory;
@@ -27,8 +27,8 @@ class MachineRepository {
   Future<void> saveAll(List<Machine> machines) async {
     final file = await _file();
     await file.parent.create(recursive: true);
-    // Erst in Temp-Datei schreiben und dann umbenennen, damit ein Absturz
-    // waehrend des Schreibens die Konfiguration nicht zerstoert.
+    // Write to a temp file and rename, so a crash while writing cannot
+    // corrupt the configuration.
     final tmp = File('${file.path}.tmp');
     await tmp.writeAsString(
       const JsonEncoder.withIndent('  ')

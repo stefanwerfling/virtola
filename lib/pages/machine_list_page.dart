@@ -23,18 +23,18 @@ class MachineListPage extends StatelessWidget {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text('"${m.name}" loeschen?'),
+        title: Text('Delete "${m.name}"?'),
         content: const Text(
-          'Die Maschine und alle Daten darin werden unwiderruflich entfernt.',
+          'The machine and all data in it will be removed permanently.',
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Abbrechen'),
+            child: const Text('Cancel'),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Loeschen'),
+            child: const Text('Delete'),
           ),
         ],
       ),
@@ -60,7 +60,7 @@ class MachineListPage extends StatelessWidget {
       floatingActionButton: FloatingActionButton.extended(
         onPressed: () => _edit(context),
         icon: const Icon(Icons.add),
-        label: const Text('Neue Maschine'),
+        label: const Text('New machine'),
       ),
       body: ListenableBuilder(
         listenable: controller,
@@ -72,8 +72,8 @@ class MachineListPage extends StatelessWidget {
           if (machines.isEmpty) {
             return const Center(
               child: Text(
-                'Noch keine Maschine angelegt.\n'
-                'Mit "Neue Maschine" geht es los.',
+                'No machines yet.\n'
+                'Tap "New machine" to get started.',
                 textAlign: TextAlign.center,
               ),
             );
@@ -119,11 +119,11 @@ class _MachineCard extends StatelessWidget {
         status == MachineStatus.starting || status == MachineStatus.stopping;
     final running = status == MachineStatus.running;
     final (statusText, statusColor) = switch (status) {
-      MachineStatus.stopped => ('Gestoppt', theme.colorScheme.outline),
-      MachineStatus.starting => ('Startet ...', theme.colorScheme.tertiary),
-      MachineStatus.running => ('Laeuft', Colors.green),
-      MachineStatus.stopping => ('Stoppt ...', theme.colorScheme.tertiary),
-      MachineStatus.error => ('Fehler', theme.colorScheme.error),
+      MachineStatus.stopped => ('Stopped', theme.colorScheme.outline),
+      MachineStatus.starting => ('Starting ...', theme.colorScheme.tertiary),
+      MachineStatus.running => ('Running', Colors.green),
+      MachineStatus.stopping => ('Stopping ...', theme.colorScheme.tertiary),
+      MachineStatus.error => ('Error', theme.colorScheme.error),
     };
 
     final info = Column(
@@ -132,7 +132,7 @@ class _MachineCard extends StatelessWidget {
         Text(machine.name, style: theme.textTheme.titleLarge),
         const SizedBox(height: 4),
         Text(
-          '${machine.backend.label} · ${machine.cpuCores} Kerne · '
+          '${machine.backend.label} · ${machine.cpuCores} cores · '
           '${(machine.ramMb / 1024).toStringAsFixed(1)} GB RAM · '
           '${machine.diskGb} GB',
           style: theme.textTheme.bodyMedium,
@@ -151,12 +151,12 @@ class _MachineCard extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       children: [
         IconButton(
-          tooltip: 'Bearbeiten',
+          tooltip: 'Edit',
           onPressed: running || busy ? null : onEdit,
           icon: const Icon(Icons.tune),
         ),
         IconButton(
-          tooltip: 'Loeschen',
+          tooltip: 'Delete',
           onPressed: running || busy ? null : onDelete,
           icon: const Icon(Icons.delete_outline),
         ),
@@ -164,7 +164,7 @@ class _MachineCard extends StatelessWidget {
         FilledButton.icon(
           onPressed: busy ? null : onToggle,
           icon: Icon(running ? Icons.stop : Icons.play_arrow),
-          label: Text(running ? 'Stoppen' : 'Starten'),
+          label: Text(running ? 'Stop' : 'Start'),
         ),
       ],
     );
@@ -179,7 +179,7 @@ class _MachineCard extends StatelessWidget {
       margin: const EdgeInsets.only(bottom: 12),
       child: Padding(
         padding: const EdgeInsets.all(16),
-        // Schmal (Handy hochkant): Aktionen unter den Text; breit (DeX): daneben.
+        // Narrow (phone portrait): actions below the text; wide (DeX): beside it.
         child: LayoutBuilder(
           builder: (context, c) => c.maxWidth < 560
               ? Column(
