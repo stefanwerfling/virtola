@@ -1,2 +1,2 @@
-# kvmandroid
-KVM full virtualization on Android
+# Virtola
+OS virtualization on Android
