@@ -27,6 +27,11 @@ class MainActivity : FlutterActivity() {
             when (call.method) {
                 "hostInfo" -> result.success(hostInfo())
                 "childProcessesLimited" -> result.success(childProcessesLimited())
+                "storageAccess" -> result.success(hasStorageAccess())
+                "requestStorageAccess" -> {
+                    requestStorageAccess()
+                    result.success(null)
+                }
                 "openDeveloperOptions" -> {
                     val opened = runCatching {
                         startActivity(
@@ -75,7 +80,8 @@ class MainActivity : FlutterActivity() {
                         requestNotificationPermission()
                         val margin = screenMargin(call.argument<String>("screenMargin"))
                         val (w, h) = desktopSize(margin)
-                        background(result) { runner.start(id, w, h, margin) }
+                        val share = call.argument<Boolean>("shareStorage") ?: false
+                        background(result) { runner.start(id, w, h, margin, share) }
                     }
                 }
                 "openDesktop" -> {
@@ -130,6 +136,38 @@ class MainActivity : FlutterActivity() {
         val scale = if (metrics.density >= 2f) (short / 720f).coerceIn(1f, 2f) else 1f
         // Even sizes keep the framebuffer lines aligned.
         return ((long / scale).toInt() and 1.inv()) to ((short / scale).toInt() and 1.inv())
+    }
+
+    /** Whether machines can mount the phone's shared storage. */
+    private fun hasStorageAccess(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            android.os.Environment.isExternalStorageManager()
+        } else {
+            checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+        }
+
+    /** Opens Android's "All files access" page for Virtola (or asks, before Android 11). */
+    private fun requestStorageAccess() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val forApp = android.content.Intent(
+                android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                android.net.Uri.parse("package:$packageName"),
+            )
+            runCatching { startActivity(forApp) }.onFailure {
+                startActivity(
+                    android.content.Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),
+                )
+            }
+        } else {
+            requestPermissions(
+                arrayOf(
+                    android.Manifest.permission.READ_EXTERNAL_STORAGE,
+                    android.Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                ),
+                STORAGE_REQUEST,
+            )
+        }
     }
 
     /**
@@ -265,6 +303,7 @@ class MainActivity : FlutterActivity() {
         private const val CHANNEL = "app.virtola/host"
         private const val EVENTS = "app.virtola/events"
         private const val SELFTEST_TAG = "VirtolaSelfTest"
+        private const val STORAGE_REQUEST = 2
         private const val PHANTOM_FLAG_PROPERTY =
             "persist.sys.fflag.override.settings_enable_monitor_phantom_procs"
     }

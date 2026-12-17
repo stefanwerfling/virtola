@@ -179,6 +179,10 @@ class MachineController extends ChangeNotifier {
 
   Future<bool> openDeveloperOptions() => _host.openDeveloperOptions();
 
+  Future<bool> storageAccess() => _host.storageAccess();
+
+  Future<void> requestStorageAccess() => _host.requestStorageAccess();
+
   /// Starts the machine. Returns an error message or null.
   Future<String?> start(Machine machine) async {
     if (!isInstalled(machine)) return 'The machine is not set up yet.';

@@ -223,6 +223,19 @@ class HostPlatform {
     }
   }
 
+  /// Whether machines may mount the phone's shared storage ("All files access").
+  Future<bool> storageAccess() async {
+    try {
+      return await _channel.invokeMethod<bool>('storageAccess') ?? false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  /// Opens the Android page where the user grants "All files access".
+  Future<void> requestStorageAccess() =>
+      _channel.invokeMethod('requestStorageAccess');
+
   /// Opens Android's developer options. Returns false if that is not possible.
   Future<bool> openDeveloperOptions() async =>
       await _channel.invokeMethod<bool>('openDeveloperOptions') ?? false;

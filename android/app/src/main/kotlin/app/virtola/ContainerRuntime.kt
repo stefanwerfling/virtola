@@ -59,20 +59,26 @@ class ContainerRuntime(private val context: Context) {
         command: String,
         log: File,
         env: Map<String, String> = emptyMap(),
+        binds: List<Bind> = emptyList(),
     ): Process {
         log.parentFile?.mkdirs()
-        return processBuilder(containerCommand(machineId, command, env))
+        return processBuilder(containerCommand(machineId, command, env, binds))
             .redirectOutput(ProcessBuilder.Redirect.appendTo(log))
             .start()
             .also { it.outputStream.close() }
     }
 
+    /** Makes the Android path [host] visible at [guest] inside the machine. */
+    data class Bind(val host: String, val guest: String)
+
     private fun containerCommand(
         machineId: String,
         command: String,
         env: Map<String, String> = emptyMap(),
+        binds: List<Bind> = emptyList(),
     ): List<String> {
         MachineInstaller.validateId(machineId)
+        val extraBinds = binds.flatMap { listOf("-b", "${it.host}:${it.guest}") }
         return listOf(
             proot.path,
             "--kill-on-exit",
@@ -82,6 +88,7 @@ class ContainerRuntime(private val context: Context) {
             "-b", "/dev",
             "-b", "/proc",
             "-b", "/sys",
+        ) + extraBinds + listOf(
             "-w", "/root",
             "/usr/bin/env", "-i",
             "HOME=/root",

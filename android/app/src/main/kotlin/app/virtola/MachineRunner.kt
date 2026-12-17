@@ -60,7 +60,7 @@ class MachineRunner(
      * away from the screen edges; throws if it cannot start.
      */
     @Synchronized
-    fun start(id: String, width: Int, height: Int, margin: Int = 0) {
+    fun start(id: String, width: Int, height: Int, margin: Int = 0, shareStorage: Boolean = false) {
         MachineInstaller.validateId(id)
         if (running.containsKey(id)) return
         val installer = Virtola.installer(context)
@@ -78,10 +78,12 @@ class MachineRunner(
             height.coerceIn(480, 4320),
             margin.coerceAtLeast(0),
         )
+        val binds = if (shareStorage) sharedStorageBinds(id) else emptyList()
         val process = runtime.startProcess(
             id,
             "exec /bin/sh $BOOT_SCRIPT",
             log,
+            binds = binds,
             env = mapOf(
                 "VIRTOLA_DISPLAY" to session.display.toString(),
                 "VIRTOLA_WIDTH" to session.width.toString(),
@@ -133,6 +135,39 @@ class MachineRunner(
     }
 
     fun stopAll() = runningIds().forEach { stop(it) }
+
+    /**
+     * Binds the phone's shared storage to [SHARED_STORAGE_GUEST] and adds a
+     * "~/Android" link and file manager bookmark for the desktop user. Empty
+     * without "All files access": the folder would be unreadable.
+     */
+    private fun sharedStorageBinds(id: String): List<ContainerRuntime.Bind> {
+        val storage = android.os.Environment.getExternalStorageDirectory()
+        val allowed = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R ||
+            android.os.Environment.isExternalStorageManager()
+        if (!allowed || !storage.canRead()) return emptyList()
+
+        val rootfs = runtime.rootfsDir(id)
+        File(rootfs, SHARED_STORAGE_GUEST.removePrefix("/")).mkdirs()
+        val home = File(rootfs, "home/${MachineInstaller.DESKTOP_USER}")
+        if (home.isDirectory) {
+            runCatching {
+                val link = File(home, "Android")
+                // Never replace a real folder the user created there.
+                if (!link.exists() && !java.nio.file.Files.isSymbolicLink(link.toPath())) {
+                    Os.symlink(SHARED_STORAGE_GUEST, link.path)
+                }
+                val bookmarks = File(home, ".config/gtk-3.0/bookmarks")
+                val entry = "file://$SHARED_STORAGE_GUEST Android"
+                bookmarks.parentFile?.mkdirs()
+                val lines = if (bookmarks.exists()) bookmarks.readLines() else emptyList()
+                if (lines.none { it.startsWith("file://$SHARED_STORAGE_GUEST") }) {
+                    bookmarks.writeText((lines + entry).joinToString("\n", postfix = "\n"))
+                }
+            }
+        }
+        return listOf(ContainerRuntime.Bind(storage.path, SHARED_STORAGE_GUEST))
+    }
 
     /** proot and all guest processes of a running machine, or empty. */
     fun processIds(id: String): List<Int> {
@@ -276,6 +311,9 @@ class MachineRunner(
     companion object {
         const val BOOT_SCRIPT = "/usr/local/lib/virtola/boot.sh"
         private const val START_MARKER = "--- start"
+
+        /** Where the phone's shared storage appears inside machines. */
+        const val SHARED_STORAGE_GUEST = "/mnt/android"
         private const val MAX_LOG_BYTES = 256 * 1024
 
         /** cinnamon-session's message when a required session part fails. */

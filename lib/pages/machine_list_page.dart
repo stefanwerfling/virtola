@@ -63,6 +63,7 @@ class MachineListPage extends StatelessWidget {
     final wasRunning = controller.statusOf(m) == MachineStatus.running;
     if (!wasRunning && m.backend == MachineBackend.container) {
       if (!await _checkChildProcessLimit(context) || !context.mounted) return;
+      if (!await _checkStorageAccess(context, m) || !context.mounted) return;
     }
     final error = wasRunning
         ? await controller.stop(m)
@@ -72,6 +73,41 @@ class MachineListPage extends StatelessWidget {
     } else if (!wasRunning && context.mounted) {
       _open(context, m);
     }
+  }
+
+  /// Asks for "All files access" when the machine shares the phone storage.
+  /// Returns whether to start now.
+  Future<bool> _checkStorageAccess(BuildContext context, Machine m) async {
+    if (!m.shareStorage || await controller.storageAccess()) return true;
+    if (!context.mounted) return false;
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        icon: const Icon(Icons.folder_shared_outlined),
+        title: const Text('Share phone storage?'),
+        content: Text(
+          '"${m.name}" shows the phone\'s files at /mnt/android. For that, '
+          'Virtola needs "All files access".\n\n'
+          'Allow it on the next screen, then start the machine again. '
+          'You can turn sharing off in the machine settings.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'start'),
+            child: const Text('Start without'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, 'allow'),
+            child: const Text('Allow access'),
+          ),
+        ],
+      ),
+    );
+    if (choice == 'allow') {
+      await controller.requestStorageAccess();
+      return false;
+    }
+    return choice == 'start';
   }
 
   /// Warns when Android would kill the desktop for using too many processes.

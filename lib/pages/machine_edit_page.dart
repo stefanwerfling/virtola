@@ -23,6 +23,7 @@ class _MachineEditPageState extends State<MachineEditPage> {
   late int _ramMb;
   late int _diskGb;
   late ScreenMargin _screenMargin;
+  late bool _shareStorage;
 
   bool get _isNew => widget.machine == null;
 
@@ -48,6 +49,7 @@ class _MachineEditPageState extends State<MachineEditPage> {
     _ramMb = (m?.ramMb ?? 4096).clamp(1024, _maxRamMb);
     _diskGb = (m?.diskGb ?? 16).clamp(_minDiskGb, _maxDiskGb);
     _screenMargin = m?.screenMargin ?? ScreenMargin.auto;
+    _shareStorage = m?.shareStorage ?? true;
   }
 
   @override
@@ -77,6 +79,7 @@ class _MachineEditPageState extends State<MachineEditPage> {
         ramMb: _ramMb,
         diskGb: _diskGb,
         screenMargin: _screenMargin,
+        shareStorage: _shareStorage,
       ),
     );
   }
@@ -196,6 +199,20 @@ class _MachineEditPageState extends State<MachineEditPage> {
                     "screen's corners. Takes effect on the next start.",
                     style: theme.textTheme.bodySmall,
                   ),
+                  if (_backend == MachineBackend.container) ...[
+                    const SizedBox(height: 16),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Share phone storage'),
+                      subtitle: const Text(
+                        "The phone's files appear in Linux at /mnt/android "
+                        '("Android" in the file manager). Needs "All files '
+                        'access" for Virtola.',
+                      ),
+                      value: _shareStorage,
+                      onChanged: (v) => setState(() => _shareStorage = v),
+                    ),
+                  ],
                 ],
               ),
             ),
