@@ -4,3 +4,10 @@
 load-module module-null-sink sink_name=virtola_phone rate=48000 channels=2 sink_properties='device.description="Phone speaker"'
 set-default-sink virtola_phone
 load-module module-simple-protocol-unix socket=/tmp/virtola-audio.sock record=true playback=false source=virtola_phone.monitor rate=48000 channels=2 format=s16le
+
+# The phone's microphone: Virtola writes raw PCM (48 kHz, mono, 16 bit) to a
+# second socket while a program records from "Phone microphone".
+load-module module-null-sink sink_name=virtola_mic_in rate=48000 channels=1 sink_properties='device.description="Phone microphone input"'
+load-module module-remap-source master=virtola_mic_in.monitor source_name=virtola_mic channels=1 source_properties='device.description="Phone microphone"'
+set-default-source virtola_mic
+load-module module-simple-protocol-unix socket=/tmp/virtola-mic.sock record=false playback=true sink=virtola_mic_in rate=48000 channels=1 format=s16le

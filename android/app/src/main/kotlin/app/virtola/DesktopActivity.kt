@@ -1,5 +1,6 @@
 package app.virtola
 
+import android.Manifest
 import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -120,15 +121,31 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         runCatching { clipboard.setPrimaryClip(ClipData.newPlainText("Linux", text)) }
     }
 
+    // --- Microphone --------------------------------------------------------
+
+    private fun askForMicrophone() = runOnUiThread {
+        if (!isFinishing) requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_MICROPHONE)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_MICROPHONE && AudioBridge.hasMicrophonePermission(this)) {
+            ContainerService.allowMicrophone(this)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         clipboard.addPrimaryClipChangedListener(clipListener)
+        AudioBridge.askForMicrophone = ::askForMicrophone
+        if (AudioBridge.hasMicrophonePermission(this)) ContainerService.allowMicrophone(this)
         running = true
         Thread(::renderLoop).apply { name = "desktop-render" }.start()
     }
 
     override fun onPause() {
         clipboard.removePrimaryClipChangedListener(clipListener)
+        AudioBridge.askForMicrophone = null
         running = false
         synchronized(lock) { lock.notifyAll() }
         handler.removeCallbacks(longPress)
@@ -455,6 +472,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
 
     companion object {
         const val EXTRA_MACHINE = "machine"
+        private const val REQUEST_MICROPHONE = 1
         private const val TAG = "VirtolaDesktop"
         private const val KeyCharacterMapCombining = 0x80000000.toInt()
 

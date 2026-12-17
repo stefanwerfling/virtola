@@ -52,11 +52,22 @@ class ContainerService : Service() {
     }
 
     private fun startInForeground(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(NOTIFICATION_ID, notification)
+            return
         }
+        val special = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        // With the microphone type, machines can keep recording while
+        // Virtola is in the background. Android only grants it while the app
+        // is in the foreground, so it is added again whenever the desktop
+        // shows (see allowMicrophone).
+        if (AudioBridge.hasMicrophonePermission(this)) {
+            val ok = runCatching {
+                startForeground(NOTIFICATION_ID, notification, special or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            }.isSuccess
+            if (ok) return
+        }
+        startForeground(NOTIFICATION_ID, notification, special)
     }
 
     private fun buildNotification(machines: Int, installs: Int): Notification {
@@ -112,6 +123,17 @@ class ContainerService : Service() {
          * call startForeground(); onStartCommand() stops it itself instead.
          */
         private var pendingStart = false
+
+        /**
+         * Lets machines record from the microphone in the background too.
+         * Call while Virtola is in the foreground and has microphone access.
+         */
+        fun allowMicrophone(context: Context) {
+            val service = instance ?: return
+            val (machines, installs) = activity(context)
+            if (machines == 0 && installs == 0) return
+            service.startInForeground(service.buildNotification(machines, installs))
+        }
 
         /** Starts, refreshes or stops the service to match current activity. */
         fun update(context: Context) = synchronized(lock) {

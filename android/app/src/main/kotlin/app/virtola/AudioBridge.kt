@@ -1,17 +1,24 @@
 package app.virtola
 
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioRecord
 import android.media.AudioTrack
+import android.media.MediaRecorder
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
 import android.util.Log
 import java.io.File
 
 /**
- * Plays a machine's sound on the phone. PulseAudio in the machine streams
- * its "Phone speaker" output as raw PCM (48 kHz, stereo, 16 bit) over a
- * Unix socket; this plays it with Android's media volume.
+ * Connects a machine's sound to the phone. PulseAudio in the machine streams
+ * its "Phone speaker" output as raw PCM (48 kHz, stereo, 16 bit) over a Unix
+ * socket, which this plays with Android's media volume. While a program in
+ * the machine records from "Phone microphone", this records the phone's
+ * microphone (48 kHz, mono, 16 bit) into a second socket.
  */
 object AudioBridge {
     private const val TAG = "VirtolaAudio"
@@ -22,8 +29,27 @@ object AudioBridge {
     private const val FRAME_BYTES = 4
     private const val RETRY_MS = 2000L
 
-    /** Streams sound while [isRunning]; reconnects when PulseAudio restarts. */
-    fun start(machineId: String, rootfs: File, isRunning: () -> Boolean) {
+    /** Socket and flag file of the microphone (see virtola.pa, virtola-mic-watch). */
+    private const val MIC_SOCKET = "tmp/virtola-mic.sock"
+    private const val MIC_ACTIVE = "tmp/virtola-mic-active"
+    private const val MIC_POLL_MS = 500L
+
+    /**
+     * Asks the user for microphone access; set by the visible desktop, since
+     * only an activity can ask. Called on a background thread.
+     */
+    @Volatile var askForMicrophone: (() -> Unit)? = null
+
+    fun hasMicrophonePermission(context: Context) =
+        context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    /** Connects sound while [isRunning]; reconnects when PulseAudio restarts. */
+    fun start(context: Context, machineId: String, rootfs: File, isRunning: () -> Boolean) {
+        startSpeaker(machineId, rootfs, isRunning)
+        startMicrophone(context.applicationContext, machineId, rootfs, isRunning)
+    }
+
+    private fun startSpeaker(machineId: String, rootfs: File, isRunning: () -> Boolean) {
         val socket = File(rootfs, SOCKET)
         Thread {
             while (isRunning()) {
@@ -85,5 +111,59 @@ object AudioBridge {
             .setBufferSizeInBytes(minBuffer * 2)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
+    }
+
+    private fun startMicrophone(context: Context, machineId: String, rootfs: File, isRunning: () -> Boolean) {
+        val flag = File(rootfs, MIC_ACTIVE)
+        val socket = File(rootfs, MIC_SOCKET)
+        fun wanted() = isRunning() && runCatching { flag.readText().trim() == "1" }.getOrDefault(false)
+        Thread {
+            var asked = false
+            while (isRunning()) {
+                val want = wanted()
+                when {
+                    !want -> asked = false
+                    hasMicrophonePermission(context) ->
+                        runCatching { record(socket, ::wanted) }
+                            .onFailure { Log.d(TAG, "Microphone stream ended: ${it.message}") }
+                    !asked -> askForMicrophone?.let { asked = true; it() }
+                }
+                Thread.sleep(MIC_POLL_MS)
+            }
+        }.apply { name = "mic-$machineId"; isDaemon = true }.start()
+    }
+
+    /** Sends the microphone to the machine while [wanted]. */
+    @Suppress("MissingPermission") // checked by the caller
+    private fun record(socket: File, wanted: () -> Boolean) {
+        val minBuffer = AudioRecord.getMinBufferSize(
+            RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+        )
+        val recorder = AudioRecord(
+            MediaRecorder.AudioSource.MIC, RATE, AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT, minBuffer * 2,
+        )
+        try {
+            LocalSocket().use { s ->
+                s.connect(LocalSocketAddress(socket.path, LocalSocketAddress.Namespace.FILESYSTEM))
+                val out = s.outputStream
+                val buf = ByteArray(RATE / 50 * 2) // 20 ms
+                recorder.startRecording()
+                var checked = System.currentTimeMillis()
+                while (true) {
+                    val n = recorder.read(buf, 0, buf.size)
+                    if (n < 0) throw IllegalStateException("AudioRecord error $n")
+                    out.write(buf, 0, n)
+                    val now = System.currentTimeMillis()
+                    if (now - checked >= MIC_POLL_MS) {
+                        if (!wanted()) break
+                        checked = now
+                    }
+                }
+            }
+        } finally {
+            runCatching { recorder.stop() }
+            recorder.release()
+        }
     }
 }

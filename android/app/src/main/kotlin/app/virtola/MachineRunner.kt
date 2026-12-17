@@ -101,7 +101,7 @@ class MachineRunner(
         emitStatus(id, running = true, session = session)
         ContainerService.update(context)
         watchForSessionFailure(id, entry, log)
-        AudioBridge.start(id, runtime.rootfsDir(id)) { running[id] === entry }
+        AudioBridge.start(context, id, runtime.rootfsDir(id)) { running[id] === entry }
         Virtola.monitor(context).start()
 
         Thread {
