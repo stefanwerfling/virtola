@@ -83,6 +83,9 @@ class ContainerRuntime(private val context: Context) {
             proot.path,
             "--kill-on-exit",
             "--link2symlink",
+            // Ports below 1024 are reserved on Android; binding to one
+            // uses a higher port instead, so servers like nginx still start.
+            "-p",
             "-0",
             "-r", rootfsDir(machineId).path,
             "-b", "/dev",
