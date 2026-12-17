@@ -14,6 +14,7 @@
     <!-- Programs in machines can use the phone's cameras. -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- The phone's shared storage is mounted into machines as a folder; a
          path-based mount needs "All files access" (SAF has no paths). -->

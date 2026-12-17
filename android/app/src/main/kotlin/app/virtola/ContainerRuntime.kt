@@ -98,6 +98,9 @@ class ContainerRuntime(private val context: Context) {
             "-b", "/proc",
             "-b", "/sys",
             "-b", "${shmDir(machineId).apply { mkdirs() }.path}:/dev/shm",
+            // USB devices shared from Android (see UsbBridge).
+            "-b", "${UsbBridge.sysDir(context, machineId).apply { mkdirs() }.path}:${UsbBridge.GUEST_SYS}",
+            "-b", "${UsbBridge.devDir(context, machineId).apply { mkdirs() }.path}:${UsbBridge.GUEST_DEV}",
         ) + extraBinds + listOf(
             "-w", "/root",
             "/usr/bin/env", "-i",

@@ -29,6 +29,7 @@ class MachineRunner(
         val session: Session,
         val outbox: android.os.FileObserver,
         val camera: java.io.Closeable,
+        val usb: java.io.Closeable,
         @Volatile var stopRequested: Boolean = false,
         /** Why the machine was stopped by Virtola itself, shown as an error. */
         @Volatile var failure: String? = null,
@@ -104,6 +105,7 @@ class MachineRunner(
             session,
             FileTransfer.watchOutbox(context, runtime.rootfsDir(id)),
             CameraBridge.start(context, id, runtime.rootfsDir(id)),
+            UsbBridge.start(context, id, runtime.rootfsDir(id)),
         )
         running[id] = entry
         emitStatus(id, running = true, session = session)
@@ -117,6 +119,7 @@ class MachineRunner(
             running.remove(id, entry)
             entry.outbox.stopWatching()
             entry.camera.close()
+            entry.usb.close()
             val message = when {
                 entry.failure != null -> entry.failure
                 entry.stopRequested || code == 0 -> null
