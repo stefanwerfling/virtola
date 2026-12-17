@@ -11,6 +11,11 @@ import android.graphics.Rect
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.HapticFeedbackConstants
+import android.view.ViewConfiguration
+import kotlin.math.hypot
 import android.util.Log
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -126,6 +131,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         clipboard.removePrimaryClipChangedListener(clipListener)
         running = false
         synchronized(lock) { lock.notifyAll() }
+        handler.removeCallbacks(longPress)
+        touchPending = false
         releaseAllInput()
         super.onPause()
     }
@@ -279,6 +286,65 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     private var buttons = 0
     private var touchDown = false
 
+    // Touch: a tap is a left click, moving drags with the left button, and
+    // holding still is a right click (touch has no other way to open menus).
+    private val touchSlop by lazy { ViewConfiguration.get(this).scaledTouchSlop }
+    private val handler = Handler(Looper.getMainLooper())
+    /** Finger down, not yet decided between tap, drag and long press. */
+    private var touchPending = false
+    private var longPressed = false
+    private var downX = 0f
+    private var downY = 0f
+    private var downPx = 0
+    private var downPy = 0
+
+    private val longPress = Runnable {
+        if (!touchPending) return@Runnable
+        touchPending = false
+        longPressed = true
+        x?.let { client ->
+            client.motion(downPx, downPy)
+            click(client, 3)
+        }
+        surface.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+    }
+
+    private fun onTouch(client: X11Client, e: MotionEvent, px: Int, py: Int) {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                touchPending = true
+                longPressed = false
+                downX = e.x
+                downY = e.y
+                downPx = px
+                downPy = py
+                client.motion(px, py)
+                handler.postDelayed(longPress, ViewConfiguration.getLongPressTimeout().toLong())
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (touchPending && hypot(e.x - downX, e.y - downY) > touchSlop) {
+                    // A drag: press where the finger went down, then follow it.
+                    touchPending = false
+                    handler.removeCallbacks(longPress)
+                    touchDown = true
+                    client.button(1, true)
+                }
+                if (touchDown) client.motion(px, py)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                handler.removeCallbacks(longPress)
+                if (touchPending) {
+                    touchPending = false
+                    if (e.actionMasked == MotionEvent.ACTION_UP) click(client, 1)
+                } else if (touchDown) {
+                    touchDown = false
+                    client.motion(px, py)
+                    client.button(1, false)
+                }
+            }
+        }
+    }
+
     private fun onPointer(e: MotionEvent): Boolean {
         val client = x ?: return true
         val r = dst
@@ -297,18 +363,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
 
         val finger = e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER
         if (finger) {
-            // Touch: move the pointer and press the left button.
-            client.motion(px, py)
-            when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> if (!touchDown) {
-                    touchDown = true
-                    client.button(1, true)
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (touchDown) {
-                    touchDown = false
-                    client.button(1, false)
-                }
-            }
+            onTouch(client, e, px, py)
             return true
         }
 
