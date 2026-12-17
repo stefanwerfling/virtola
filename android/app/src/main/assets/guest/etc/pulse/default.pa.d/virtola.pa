@@ -1,0 +1,6 @@
+# Installed by Virtola: sound plays on the phone. Everything sent to the
+# "Phone speaker" sink is streamed as raw PCM over a Unix socket, which the
+# Virtola app reads and plays with Android's media volume.
+load-module module-null-sink sink_name=virtola_phone rate=48000 channels=2 sink_properties='device.description="Phone speaker"'
+set-default-sink virtola_phone
+load-module module-simple-protocol-unix socket=/tmp/virtola-audio.sock record=true playback=false source=virtola_phone.monitor rate=48000 channels=2 format=s16le
