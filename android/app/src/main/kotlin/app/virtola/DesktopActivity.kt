@@ -8,6 +8,8 @@ import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.view.PointerIcon
 import android.graphics.Rect
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.os.Bundle
 import android.util.Log
 import android.view.InputDevice
@@ -80,13 +82,48 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    // --- Clipboard ---------------------------------------------------------
+
+    private val clipboard by lazy { getSystemService(ClipboardManager::class.java) }
+
+    /** Last text both sides agree on, so a change is not sent back and forth. */
+    private var lastClipText: String? = null
+
+    private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
+        x?.let(::clipboardToLinux)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // Android lets only the focused app read the clipboard.
+        if (hasFocus) x?.let(::clipboardToLinux)
+    }
+
+    private fun clipboardToLinux(client: X11Client) {
+        val text = runCatching {
+            clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
+        }.getOrNull()
+        if (text.isNullOrEmpty() || text == lastClipText) return
+        lastClipText = text
+        runCatching { client.offerClipboard(text) }
+            .onSuccess { if (!it) Log.i(TAG, "Clipboard text too large for X") }
+    }
+
+    private fun clipboardFromLinux(text: String) {
+        if (text.isEmpty() || text == lastClipText) return
+        lastClipText = text
+        runCatching { clipboard.setPrimaryClip(ClipData.newPlainText("Linux", text)) }
+    }
+
     override fun onResume() {
         super.onResume()
+        clipboard.addPrimaryClipChangedListener(clipListener)
         running = true
         Thread(::renderLoop).apply { name = "desktop-render" }.start()
     }
 
     override fun onPause() {
+        clipboard.removePrimaryClipChangedListener(clipListener)
         running = false
         synchronized(lock) { lock.notifyAll() }
         releaseAllInput()
@@ -153,8 +190,10 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     private fun connectX(): X11Client? = runCatching {
         X11Client.connect(socketFile.path).also { client ->
             client.onDamage = { markDirty() }
+            client.onClipboard = { text -> runOnUiThread { clipboardFromLinux(text) } }
             client.onClosed = { runOnUiThread { finish() } }
             client.startEvents()
+            runOnUiThread { clipboardToLinux(client) }
         }
     }.onFailure { Log.w(TAG, "X not ready", it) }.getOrNull()
 

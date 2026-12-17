@@ -11,9 +11,11 @@ import java.nio.ByteOrder
 /**
  * Minimal X11 protocol client over the server's Unix socket. It only does
  * what the desktop view needs: inject input (XTEST), learn when the screen
- * changed (DAMAGE) and map keysyms to keycodes.
+ * changed (DAMAGE), map keysyms to keycodes and share the clipboard (text
+ * in the CLIPBOARD selection, change notifications via XFIXES).
  *
- * Requests may come from any thread; [onDamage] is called on the reader thread.
+ * Requests may come from any thread; [onDamage] and [onClipboard] are called
+ * on the reader thread.
  */
 class X11Client private constructor(
     private val socket: LocalSocket,
@@ -41,7 +43,20 @@ class X11Client private constructor(
     /** Spare keycode -> keysym currently mapped onto it. */
     private val spareInUse = HashMap<Int, Int>()
 
+    // Clipboard
+    private val atoms = HashMap<String, Int>()
+    private var clipWindow = 0
+    private var fixesEvent = -1
+    /** UTF-8 text this client owns the CLIPBOARD selection with, if any. */
+    @Volatile private var offered: ByteArray? = null
+    /** Latest clipboard text from either side, kept when its X owner quits. */
+    @Volatile private var latest: String? = null
+    /** Sequence number of the pending GetProperty for fetched clipboard text. */
+    private var propertyRequest = -1
+
     @Volatile var onDamage: (() -> Unit)? = null
+    /** Text another X client put on the clipboard. */
+    @Volatile var onClipboard: ((String) -> Unit)? = null
     @Volatile var onClosed: (() -> Unit)? = null
 
     private fun setup() {
@@ -86,6 +101,7 @@ class X11Client private constructor(
                     .putInt(damage).putInt(root).put(3).put(0).put(0).put(0),
             )
         }
+        setupClipboard()
     }
 
     /** Starts reading events; call once after connecting. */
@@ -96,12 +112,15 @@ class X11Client private constructor(
                 while (true) {
                     input.readFully(buf)
                     val type = buf[0].toInt() and 0x7f
-                    if (type == 1) {
-                        // Reply (we only expect none here): skip additional data.
-                        val extra = le(buf).getInt(4) * 4
-                        if (extra > 0) input.readFully(ByteArray(extra))
-                    } else if (type == damageEvent) {
-                        onDamage?.invoke()
+                    when (type) {
+                        1 -> {
+                            val extra = ByteArray(le(buf).getInt(4) * 4).also { input.readFully(it) }
+                            onReply(buf + extra)
+                        }
+                        damageEvent -> onDamage?.invoke()
+                        fixesEvent -> onSelectionOwner(le(buf))
+                        SELECTION_REQUEST -> onSelectionRequest(le(buf))
+                        SELECTION_NOTIFY -> onSelectionNotify(le(buf))
                     }
                 }
             } catch (_: IOException) {
@@ -153,7 +172,154 @@ class X11Client private constructor(
         )
     }
 
+    // --- Clipboard ---------------------------------------------------------
+
+    private fun setupClipboard() {
+        for (name in CLIP_ATOMS) atoms[name] = internAtom(name)
+        // An unmapped InputOnly window to own selections and receive data.
+        clipWindow = newId()
+        request(
+            le(32).put(1).put(0).putShort(8).putInt(clipWindow).putInt(root)
+                .putShort(0).putShort(0).putShort(1).putShort(1) // x, y, width, height
+                .putShort(0).putShort(2) // border, class InputOnly
+                .putInt(0).putInt(0), // visual: parent's, no attributes
+        )
+        queryExtension("XFIXES")?.let { (opcode, firstEvent) ->
+            // XFixesQueryVersion must come first.
+            request(le(12).put(opcode.toByte()).put(0).putShort(3).putInt(5).putInt(0))
+            readReply()
+            fixesEvent = firstEvent
+            // XFixesSelectSelectionInput: tell us when the CLIPBOARD owner
+            // changes, its window is destroyed or its client quits.
+            request(
+                le(16).put(opcode.toByte()).put(2).putShort(4)
+                    .putInt(clipWindow).putInt(atom("CLIPBOARD")).putInt(7),
+            )
+        }
+    }
+
+    /**
+     * Makes [text] the X clipboard, as if copied in a Linux app. Returns false
+     * if it is too large to hand out in one piece.
+     */
+    fun offerClipboard(text: String): Boolean {
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        if (bytes.size > MAX_CLIPBOARD_BYTES) return false
+        latest = text
+        offered = bytes
+        // SetSelectionOwner, time CurrentTime.
+        request(le(16).put(22).put(0).putShort(4).putInt(clipWindow).putInt(atom("CLIPBOARD")).putInt(0))
+        return true
+    }
+
+    private fun atom(name: String) = atoms.getValue(name)
+
+    /** Another client took the clipboard: ask it for the text. */
+    private fun onSelectionOwner(e: ByteBuffer) {
+        val owner = e.getInt(8)
+        if (owner == clipWindow) return
+        if (owner == 0) {
+            // The app that copied quit, which empties the X clipboard; keep
+            // the text pasteable, as Android still has it.
+            latest?.let(::offerClipboard)
+            return
+        }
+        offered = null
+        convertSelection(atom("UTF8_STRING"))
+    }
+
+    private fun convertSelection(target: Int) {
+        request(
+            le(24).put(24).put(0).putShort(6).putInt(clipWindow).putInt(atom("CLIPBOARD"))
+                .putInt(target).putInt(atom(CLIP_PROPERTY)).putInt(0),
+        )
+    }
+
+    /** The owner stored the text in our window's property (or refused). */
+    private fun onSelectionNotify(e: ByteBuffer) {
+        val target = e.getInt(16)
+        val property = e.getInt(20)
+        if (property == 0) {
+            // Old apps only know Latin-1 STRING.
+            if (target == atom("UTF8_STRING")) convertSelection(ATOM_STRING)
+            return
+        }
+        // GetProperty, delete afterwards, any type, up to MAX_CLIPBOARD_BYTES.
+        propertyRequest = request(
+            le(24).put(20).put(1).putShort(6).putInt(clipWindow).putInt(property)
+                .putInt(0).putInt(0).putInt(MAX_CLIPBOARD_BYTES / 4),
+        )
+    }
+
+    private fun onReply(reply: ByteArray) {
+        val b = le(reply)
+        if ((b.getShort(2).toInt() and 0xffff) != propertyRequest) return
+        propertyRequest = -1
+        val type = b.getInt(8)
+        val format = reply[1].toInt() and 0xff
+        // INCR: the owner wants to send it in pieces; too large, not supported.
+        if (format != 8 || type == atom("INCR")) return
+        val length = b.getInt(16).coerceIn(0, reply.size - 32)
+        val charset = if (type == ATOM_STRING) Charsets.ISO_8859_1 else Charsets.UTF_8
+        val text = String(reply, 32, length, charset)
+        latest = text
+        onClipboard?.invoke(text)
+    }
+
+    /** Another client pastes our text: store it on its window and tell it. */
+    private fun onSelectionRequest(e: ByteBuffer) {
+        val time = e.getInt(4)
+        val requestor = e.getInt(12)
+        val selection = e.getInt(16)
+        val target = e.getInt(20)
+        val property = e.getInt(24).takeIf { it != 0 } ?: target // obsolete clients
+        val text = offered
+        val stored = when {
+            text == null || selection != atom("CLIPBOARD") -> false
+            target == atom("TARGETS") -> {
+                val targets = TEXT_TARGETS.map(::atom) + atom("TARGETS") + ATOM_STRING
+                val data = le(targets.size * 4).apply { targets.forEach { putInt(it) } }.array()
+                changeProperty(requestor, property, ATOM_ATOM, 32, data)
+                true
+            }
+            target == ATOM_STRING -> {
+                val latin1 = String(text, Charsets.UTF_8).toByteArray(Charsets.ISO_8859_1)
+                changeProperty(requestor, property, ATOM_STRING, 8, latin1)
+                true
+            }
+            target in TEXT_TARGETS.map(::atom) -> {
+                changeProperty(requestor, property, atom("UTF8_STRING"), 8, text)
+                true
+            }
+            else -> false
+        }
+        // SendEvent SelectionNotify to the requestor; property None means refused.
+        request(
+            le(44).put(25).put(0).putShort(11).putInt(requestor).putInt(0)
+                .put(SELECTION_NOTIFY.toByte()).put(0).putShort(0)
+                .putInt(time).putInt(requestor).putInt(selection).putInt(target)
+                .putInt(if (stored) property else 0),
+        )
+    }
+
+    private fun changeProperty(window: Int, property: Int, type: Int, format: Int, data: ByteArray) {
+        val len = 24 + pad4(data.size)
+        request(
+            le(len).put(18).put(0).putShort((len / 4).toShort()) // mode Replace
+                .putInt(window).putInt(property).putInt(type)
+                .put(format.toByte()).put(0).put(0).put(0)
+                .putInt(data.size / (format / 8)).put(data),
+        )
+    }
+
     // --- Protocol helpers --------------------------------------------------
+
+    private fun internAtom(name: String): Int {
+        val bytes = name.toByteArray()
+        val len = 8 + pad4(bytes.size)
+        request(le(len).put(16).put(0).putShort((len / 4).toShort()).putShort(bytes.size.toShort()).putShort(0).put(bytes))
+        return le(readReply()).getInt(8)
+    }
 
     private fun queryExtension(name: String): Pair<Int, Int>? {
         val bytes = name.toByteArray()
@@ -205,11 +371,13 @@ class X11Client private constructor(
     }
 
     /** Sends the whole buffer: unwritten trailing bytes are the request's zero padding. */
+    /** Returns the request's sequence number, as replies carry it (16 bits). */
     @Synchronized
-    private fun request(buf: ByteBuffer) {
+    private fun request(buf: ByteBuffer): Int {
         seq++
         output.write(buf.array())
         output.flush()
+        return seq and 0xffff
     }
 
     private fun newId(): Int = idBase or (nextId++ and idMask)
@@ -225,6 +393,20 @@ class X11Client private constructor(
         private const val BUTTON_RELEASE = 5
         private const val MOTION = 6
         private const val SETUP_TIMEOUT_MS = 5000
+        private const val SELECTION_REQUEST = 30
+        private const val SELECTION_NOTIFY = 31
+        private const val ATOM_ATOM = 4
+        private const val ATOM_STRING = 31
+        private const val CLIP_PROPERTY = "VIRTOLA_CLIPBOARD"
+        /** Text formats offered besides Latin-1 STRING, all sent as UTF-8. */
+        private val TEXT_TARGETS = listOf("UTF8_STRING", "TEXT", "text/plain;charset=utf-8", "text/plain")
+        private val CLIP_ATOMS = TEXT_TARGETS + listOf("CLIPBOARD", "TARGETS", "INCR", CLIP_PROPERTY)
+
+        /**
+         * Without BIG-REQUESTS a request is at most 256 KiB; larger text would
+         * need the INCR protocol.
+         */
+        private const val MAX_CLIPBOARD_BYTES = 256 * 1024 - 64
 
         private fun le(size: Int): ByteBuffer = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN)
         private fun le(bytes: ByteArray): ByteBuffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
