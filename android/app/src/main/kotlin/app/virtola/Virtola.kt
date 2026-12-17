@@ -26,7 +26,7 @@ object Virtola {
             .also { monitor = it }
     }
 
-    private fun runtime(context: Context) = ContainerRuntime(context.applicationContext)
+    fun runtime(context: Context) = ContainerRuntime(context.applicationContext)
 }
 
 /**

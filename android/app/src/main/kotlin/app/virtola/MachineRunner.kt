@@ -27,6 +27,7 @@ class MachineRunner(
     private class Running(
         val process: Process,
         val session: Session,
+        val outbox: android.os.FileObserver,
         @Volatile var stopRequested: Boolean = false,
         /** Why the machine was stopped by Virtola itself, shown as an error. */
         @Volatile var failure: String? = null,
@@ -93,7 +94,7 @@ class MachineRunner(
                 "VIRTOLA_USER" to MachineInstaller.DESKTOP_USER,
             ),
         )
-        val entry = Running(process, session)
+        val entry = Running(process, session, FileTransfer.watchOutbox(context, runtime.rootfsDir(id)))
         running[id] = entry
         emitStatus(id, running = true, session = session)
         ContainerService.update(context)
@@ -103,6 +104,7 @@ class MachineRunner(
         Thread {
             val code = process.waitFor()
             running.remove(id, entry)
+            entry.outbox.stopWatching()
             val message = when {
                 entry.failure != null -> entry.failure
                 entry.stopRequested || code == 0 -> null

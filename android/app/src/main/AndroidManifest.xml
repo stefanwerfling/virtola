@@ -51,6 +51,30 @@
             android:resizeableActivity="true"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|screenLayout|density|uiMode|navigation"
             android:windowSoftInputMode="stateAlwaysHidden" />
+        <!-- Android's share menu: save files or text in a machine. -->
+        <activity
+            android:name=".ShareActivity"
+            android:exported="true"
+            android:label="Linux (Virtola)"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.DeviceDefault.Dialog.NoActionBar">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
+        <!-- Files sent from machines to other apps (virtola-send). -->
+        <provider
+            android:name=".SharedFileProvider"
+            android:authorities="app.virtola.files"
+            android:exported="false"
+            android:grantUriPermissions="true" />
         <service
             android:name=".ContainerService"
             android:exported="false"

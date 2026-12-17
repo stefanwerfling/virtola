@@ -29,6 +29,7 @@ object GuestFiles {
             target.parentFile?.mkdirs()
             val tmp = File(target.parentFile, ".${target.name}.virtola-tmp")
             tmp.writeBytes(bytes)
+            if ("/bin/" in "/${target.path}") tmp.setExecutable(true, false)
             if (!tmp.renameTo(target)) {
                 tmp.delete()
                 error("Could not write $target")

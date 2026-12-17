@@ -1,0 +1,21 @@
+#!/bin/sh
+# Installed by Virtola: sends files to an Android app (Android's share menu
+# opens on the phone). Usage: virtola-send FILE...
+set -e
+if [ $# -eq 0 ]; then
+    echo "Usage: virtola-send FILE..." >&2
+    exit 2
+fi
+outbox=/tmp/virtola-outbox
+mkdir -p "$outbox"
+tmp=$(mktemp "$outbox/.request.XXXXXX")
+for f in "$@"; do
+    if [ ! -f "$f" ]; then
+        echo "virtola-send: not a file: $f" >&2
+        rm -f "$tmp"
+        exit 1
+    fi
+    realpath -- "$f" >>"$tmp"
+done
+# Virtola picks up complete requests only: the rename makes it visible.
+mv "$tmp" "$outbox/${tmp##*/.}"
