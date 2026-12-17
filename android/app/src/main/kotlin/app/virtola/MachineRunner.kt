@@ -62,10 +62,18 @@ class MachineRunner(
 
     /**
      * Starts the machine with a [width] x [height] desktop, shown [margin] pixels
-     * away from the screen edges; throws if it cannot start.
+     * away from the screen edges; throws if it cannot start. With [useGpu],
+     * OpenGL runs on the phone's GPU (see GpuBridge), else on the CPU.
      */
     @Synchronized
-    fun start(id: String, width: Int, height: Int, margin: Int = 0, shareStorage: Boolean = false) {
+    fun start(
+        id: String,
+        width: Int,
+        height: Int,
+        margin: Int = 0,
+        shareStorage: Boolean = false,
+        useGpu: Boolean = true,
+    ) {
         MachineInstaller.validateId(id)
         if (running.containsKey(id)) return
         val installer = Virtola.installer(context)
@@ -90,7 +98,7 @@ class MachineRunner(
         val binds = (if (shareStorage) sharedStorageBinds(id) else emptyList()) +
             ContainerRuntime.Bind(BatteryBridge.directory(context).path, BatteryBridge.GUEST_PATH) +
             ContainerRuntime.Bind(NetworkBridge.directory(context).path, NetworkBridge.GUEST_PATH)
-        val gpu = GpuBridge.start(context, id, runtime.rootfsDir(id))
+        val gpu = if (useGpu) GpuBridge.start(context, id, runtime.rootfsDir(id)) else null
         val process = try {
             runtime.startProcess(
                 id,

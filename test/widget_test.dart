@@ -34,16 +34,20 @@ void main() {
     expect(copy.toJson(), sample.toJson());
   });
 
-  test('Screen margin survives JSON and defaults for older machines', () {
+  test('Settings survive JSON and default for older machines', () {
     final json = sample.copyWith(screenMargin: ScreenMargin.large).toJson();
     expect(Machine.fromJson(json).screenMargin, ScreenMargin.large);
     final old = sample.toJson()
       ..remove('screenMargin')
-      ..remove('shareStorage');
+      ..remove('shareStorage')
+      ..remove('useGpu');
     expect(Machine.fromJson(old).screenMargin, ScreenMargin.auto);
     expect(Machine.fromJson(old).shareStorage, isTrue);
     final off = sample.copyWith(shareStorage: false).toJson();
     expect(Machine.fromJson(off).shareStorage, isFalse);
+    expect(Machine.fromJson(old).useGpu, isTrue);
+    final cpu = sample.copyWith(useGpu: false).toJson();
+    expect(Machine.fromJson(cpu).useGpu, isFalse);
   });
 
   test('Repository saves and loads', () async {

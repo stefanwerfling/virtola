@@ -53,6 +53,7 @@ class Machine {
     required this.createdAt,
     this.screenMargin = ScreenMargin.auto,
     this.shareStorage = true,
+    this.useGpu = true,
   });
 
   final String id;
@@ -67,6 +68,9 @@ class Machine {
   /// Mount the phone's shared storage at /mnt/android (container only).
   final bool shareStorage;
 
+  /// Draw OpenGL on the phone's GPU instead of the CPU (container only).
+  final bool useGpu;
+
   Machine copyWith({
     String? name,
     MachineBackend? backend,
@@ -75,6 +79,7 @@ class Machine {
     int? diskGb,
     ScreenMargin? screenMargin,
     bool? shareStorage,
+    bool? useGpu,
   }) => Machine(
     id: id,
     name: name ?? this.name,
@@ -85,6 +90,7 @@ class Machine {
     createdAt: createdAt,
     screenMargin: screenMargin ?? this.screenMargin,
     shareStorage: shareStorage ?? this.shareStorage,
+    useGpu: useGpu ?? this.useGpu,
   );
 
   Map<String, Object?> toJson() => {
@@ -97,6 +103,7 @@ class Machine {
     'createdAt': createdAt.toIso8601String(),
     'screenMargin': screenMargin.name,
     'shareStorage': shareStorage,
+    'useGpu': useGpu,
   };
 
   factory Machine.fromJson(Map<String, Object?> json) => Machine(
@@ -112,5 +119,6 @@ class Machine {
         ScreenMargin.values.asNameMap()[json['screenMargin']] ??
         ScreenMargin.auto,
     shareStorage: json['shareStorage'] as bool? ?? true,
+    useGpu: json['useGpu'] as bool? ?? true,
   );
 }

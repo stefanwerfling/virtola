@@ -24,6 +24,7 @@ class _MachineEditPageState extends State<MachineEditPage> {
   late int _diskGb;
   late ScreenMargin _screenMargin;
   late bool _shareStorage;
+  late bool _useGpu;
 
   bool get _isNew => widget.machine == null;
 
@@ -50,6 +51,7 @@ class _MachineEditPageState extends State<MachineEditPage> {
     _diskGb = (m?.diskGb ?? 16).clamp(_minDiskGb, _maxDiskGb);
     _screenMargin = m?.screenMargin ?? ScreenMargin.auto;
     _shareStorage = m?.shareStorage ?? true;
+    _useGpu = m?.useGpu ?? true;
   }
 
   @override
@@ -80,6 +82,7 @@ class _MachineEditPageState extends State<MachineEditPage> {
         diskGb: _diskGb,
         screenMargin: _screenMargin,
         shareStorage: _shareStorage,
+        useGpu: _useGpu,
       ),
     );
   }
@@ -211,6 +214,18 @@ class _MachineEditPageState extends State<MachineEditPage> {
                       ),
                       value: _shareStorage,
                       onChanged: (v) => setState(() => _shareStorage = v),
+                    ),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Use the GPU'),
+                      subtitle: const Text(
+                        "OpenGL runs on the phone's graphics chip: smoother "
+                        'windows and 3D, less CPU load. Turn off if a program '
+                        'draws wrongly; it then runs on the CPU. Takes effect '
+                        'on the next start.',
+                      ),
+                      value: _useGpu,
+                      onChanged: (v) => setState(() => _useGpu = v),
                     ),
                   ],
                 ],

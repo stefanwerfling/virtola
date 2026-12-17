@@ -92,7 +92,8 @@ class MainActivity : FlutterActivity() {
                         val margin = screenMargin(call.argument<String>("screenMargin"))
                         val (w, h) = desktopSize(margin)
                         val share = call.argument<Boolean>("shareStorage") ?: false
-                        background(result) { runner.start(id, w, h, margin, share) }
+                        val gpu = call.argument<Boolean>("useGpu") ?: true
+                        background(result) { runner.start(id, w, h, margin, share, gpu) }
                     }
                 }
                 "openDesktop" -> {
