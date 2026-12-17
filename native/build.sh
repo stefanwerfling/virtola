@@ -3,6 +3,7 @@
 # installs them into the guest files the app copies into every machine:
 #   libvirtola-camera.so  the phone's cameras as /dev/video0 and /dev/video1
 #   libvirtola-usb.so     USB devices shared from Android, for libusb
+#   libvirtola-gl.so      works around a Mesa crash with the phone's GPU
 #
 # Needs the Android NDK (for clang and lld). The glibc and kernel headers
 # come from Debian packages matching the machine image, downloaded once
@@ -45,3 +46,4 @@ build() { # <name> <source>
 
 build libvirtola-camera.so camera/virtola-camera.c
 build libvirtola-usb.so usb/virtola-usb.c
+build libvirtola-gl.so gl/virtola-gl.c

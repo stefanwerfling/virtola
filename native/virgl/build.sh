@@ -6,14 +6,11 @@
 # <rootfs>/tmp/.virgl_test, programs in the machine use it with
 # GALLIUM_DRIVER=virpipe.
 #
-# EXPERIMENTAL, not used by the app yet. Tested on a Galaxy S21 (Mali-G78):
-# - Single programs work: glxgears renders correctly on the GPU.
-# - Cinnamon itself on virpipe shows a black screen or crashes at start
-#   (server: "2D Texture size (2375232, 85) exceeds supported value"), and
-#   Cinnamon's software compositor is what costs the CPU (150-300% while
-#   something moves), so the desktop gains little until that is solved.
-# - The server forks a process per client even with --multi-clients; those
-#   must be ended with the machine.
+# GpuBridge.kt starts it with every machine. Programs that turn other windows
+# into textures (compositors such as Cinnamon) also need libvirtola-gl.so in
+# the machine (native/gl), which works around a Mesa crash with virpipe.
+# Tested on a Galaxy S21 (Mali-G78): Cinnamon moves windows at ~40% CPU
+# instead of 150-300% with Mesa's llvmpipe; glxgears ~320 instead of ~200 fps.
 #
 # Needs the Android NDK, curl, ninja and python3; meson is fetched if missing.
 set -eu

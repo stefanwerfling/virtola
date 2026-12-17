@@ -30,6 +30,8 @@ class MachineRunner(
         val outbox: android.os.FileObserver,
         val camera: java.io.Closeable,
         val usb: java.io.Closeable,
+        /** The GPU server; null when the machine draws on the CPU. */
+        val gpu: java.io.Closeable?,
         @Volatile var stopRequested: Boolean = false,
         /** Why the machine was stopped by Virtola itself, shown as an error. */
         @Volatile var failure: String? = null,
@@ -88,24 +90,31 @@ class MachineRunner(
         val binds = (if (shareStorage) sharedStorageBinds(id) else emptyList()) +
             ContainerRuntime.Bind(BatteryBridge.directory(context).path, BatteryBridge.GUEST_PATH) +
             ContainerRuntime.Bind(NetworkBridge.directory(context).path, NetworkBridge.GUEST_PATH)
-        val process = runtime.startProcess(
-            id,
-            "exec /bin/sh $BOOT_SCRIPT",
-            log,
-            binds = binds,
-            env = mapOf(
-                "VIRTOLA_DISPLAY" to session.display.toString(),
-                "VIRTOLA_WIDTH" to session.width.toString(),
-                "VIRTOLA_HEIGHT" to session.height.toString(),
-                "VIRTOLA_USER" to MachineInstaller.DESKTOP_USER,
-            ) + FIREFOX_ENV,
-        )
+        val gpu = GpuBridge.start(context, id, runtime.rootfsDir(id))
+        val process = try {
+            runtime.startProcess(
+                id,
+                "exec /bin/sh $BOOT_SCRIPT",
+                log,
+                binds = binds,
+                env = mapOf(
+                    "VIRTOLA_DISPLAY" to session.display.toString(),
+                    "VIRTOLA_WIDTH" to session.width.toString(),
+                    "VIRTOLA_HEIGHT" to session.height.toString(),
+                    "VIRTOLA_USER" to MachineInstaller.DESKTOP_USER,
+                ) + FIREFOX_ENV + (if (gpu != null) GpuBridge.SESSION_ENV else emptyMap()),
+            )
+        } catch (e: Exception) {
+            gpu?.close()
+            throw e
+        }
         val entry = Running(
             process,
             session,
             FileTransfer.watchOutbox(context, runtime.rootfsDir(id)),
             CameraBridge.start(context, id, runtime.rootfsDir(id)),
             UsbBridge.start(context, id, runtime.rootfsDir(id)),
+            gpu,
         )
         running[id] = entry
         emitStatus(id, running = true, session = session)
@@ -120,6 +129,7 @@ class MachineRunner(
             entry.outbox.stopWatching()
             entry.camera.close()
             entry.usb.close()
+            entry.gpu?.close()
             val message = when {
                 entry.failure != null -> entry.failure
                 entry.stopRequested || code == 0 -> null

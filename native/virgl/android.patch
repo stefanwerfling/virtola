@@ -1,6 +1,7 @@
 Builds virglrenderer's vtest server for Android: EGL from the system's default
 display (there is no GBM on Android), no Android OS integration (log, etc.),
-and libepoxy as a fallback subproject (there is no pkg-config).
+and libepoxy as a fallback subproject (there is no pkg-config). Also logs the
+parameters of a resource the server refuses.
 Approach after Termux's virglrenderer-android package.
 
 --- a/meson.build
@@ -87,4 +88,17 @@ Approach after Termux's virglrenderer-android package.
 +#if defined(__ANDROID__) && !defined(VIRTOLA_NO_ANDROID_OS)
  #define DETECT_OS_ANDROID 1
  #endif
+ 
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -8854,7 +8854,9 @@
+ 
+    ret = check_resource_valid(args, error_string);
+    if (ret) {
+-      virgl_error("%s, Illegal resource parameters, error: %s\n", __func__, error_string);
++      virgl_error("%s, Illegal resource parameters, error: %s (target %u format %u bind 0x%x size %ux%ux%u array %u levels %u samples %u)\n",
++                  __func__, error_string, args->target, args->format, args->bind, args->width, args->height,
++                  args->depth, args->array_size, args->last_level, args->nr_samples);
+       return NULL;
+    }
  
