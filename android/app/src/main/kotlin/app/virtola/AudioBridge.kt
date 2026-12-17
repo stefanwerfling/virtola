@@ -10,15 +10,19 @@ import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
+import android.os.FileObserver
 import android.util.Log
 import java.io.File
 
 /**
- * Connects a machine's sound to the phone. PulseAudio in the machine streams
- * its "Phone speaker" output as raw PCM (48 kHz, stereo, 16 bit) over a Unix
- * socket, which this plays with Android's media volume. While a program in
- * the machine records from "Phone microphone", this records the phone's
+ * Connects a machine's sound to the phone. While a program in the machine
+ * plays to "Phone speaker", PulseAudio streams it as raw PCM (48 kHz, stereo,
+ * 16 bit) over a Unix socket, which this plays with Android's media volume.
+ * While a program records from "Phone microphone", this records the phone's
  * microphone (48 kHz, mono, 16 bit) into a second socket.
+ *
+ * virtola-audio-watch in the machine tells which of the two is in use, so
+ * neither the phone's audio nor PulseAudio run while the machine is quiet.
  */
 object AudioBridge {
     private const val TAG = "VirtolaAudio"
@@ -28,8 +32,12 @@ object AudioBridge {
     private const val RATE = 48000
     private const val FRAME_BYTES = 4
     private const val RETRY_MS = 2000L
+    private const val SPEAKER_ACTIVE = "tmp/virtola-speaker-active"
+    /** How long the speaker stays connected after the last sound, for tails and pauses. */
+    private const val SPEAKER_HOLD_MS = 5000L
+    private const val SPEAKER_CHECK_MS = 250L
 
-    /** Socket and flag file of the microphone (see virtola.pa, virtola-mic-watch). */
+    /** Socket and flag file of the microphone (see virtola.pa, virtola-audio-watch). */
     private const val MIC_SOCKET = "tmp/virtola-mic.sock"
     private const val MIC_ACTIVE = "tmp/virtola-mic-active"
     private const val MIC_POLL_MS = 500L
@@ -45,24 +53,43 @@ object AudioBridge {
 
     /** Connects sound while [isRunning]; reconnects when PulseAudio restarts. */
     fun start(context: Context, machineId: String, rootfs: File, isRunning: () -> Boolean) {
+        // Flags of an earlier run are stale.
+        File(rootfs, SPEAKER_ACTIVE).delete()
+        File(rootfs, MIC_ACTIVE).delete()
         startSpeaker(machineId, rootfs, isRunning)
         startMicrophone(context.applicationContext, machineId, rootfs, isRunning)
     }
 
     private fun startSpeaker(machineId: String, rootfs: File, isRunning: () -> Boolean) {
         val socket = File(rootfs, SOCKET)
+        val flag = File(rootfs, SPEAKER_ACTIVE)
+        fun active() = runCatching { flag.readText().trim() == "1" }.getOrDefault(false)
+        // Wakes the thread as soon as sound starts; polling would cut off its beginning.
+        val changed = Object()
+        val observer = object : FileObserver(flag.parentFile!!, MOVED_TO or CLOSE_WRITE) {
+            override fun onEvent(event: Int, path: String?) {
+                if (path == flag.name) synchronized(changed) { changed.notifyAll() }
+            }
+        }
+        observer.startWatching()
         Thread {
-            while (isRunning()) {
-                if (socket.exists()) {
-                    runCatching { stream(socket) }
-                        .onFailure { Log.d(TAG, "No sound stream yet: ${it.message}") }
+            try {
+                while (isRunning()) {
+                    synchronized(changed) { if (!active()) changed.wait(RETRY_MS) }
+                    if (!active() || !socket.exists()) continue
+                    runCatching { stream(socket, ::active) }.onFailure {
+                        Log.d(TAG, "No sound stream yet: ${it.message}")
+                        Thread.sleep(RETRY_MS)
+                    }
                 }
-                Thread.sleep(RETRY_MS)
+            } finally {
+                observer.stopWatching()
             }
         }.apply { name = "audio-$machineId"; isDaemon = true }.start()
     }
 
-    private fun stream(socket: File) {
+    /** Plays the machine's sound until it has been quiet for [SPEAKER_HOLD_MS]. */
+    private fun stream(socket: File, active: () -> Boolean) {
         LocalSocket().use { s ->
             s.connect(LocalSocketAddress(socket.path, LocalSocketAddress.Namespace.FILESYSTEM))
             val input = s.inputStream
@@ -75,7 +102,14 @@ object AudioBridge {
             try {
                 track.play()
                 var carry = 0 // bytes of an incomplete frame kept at the start of buf
+                var checked = 0L
+                var lastActive = System.currentTimeMillis()
                 while (n >= 0) {
+                    val now = System.currentTimeMillis()
+                    if (now - checked >= SPEAKER_CHECK_MS) {
+                        checked = now
+                        if (active()) lastActive = now else if (now - lastActive >= SPEAKER_HOLD_MS) break
+                    }
                     val total = carry + n
                     val whole = total - total % FRAME_BYTES
                     if (whole > 0) track.write(buf, 0, whole)

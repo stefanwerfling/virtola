@@ -2,6 +2,6 @@
 Type=Application
 Name=Virtola sound
 Comment=Starts PulseAudio, whose sound Virtola plays and records on the phone
-Exec=sh -c "pulseaudio --start && (virtola-mic-watch &) && start-pulseaudio-x11"
+Exec=sh -c "pulseaudio --start && (virtola-audio-watch &) && start-pulseaudio-x11"
 NoDisplay=true
 X-GNOME-Autostart-Phase=Initialization
