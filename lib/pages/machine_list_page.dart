@@ -28,6 +28,9 @@ class MachineListPage extends StatelessWidget {
           machine: machine,
           deviceSecure: deviceSecure,
           installed: machine != null && controller.isInstalled(machine),
+          onChangePassword: machine == null
+              ? null
+              : (pageContext) => _changePassword(pageContext, machine),
         ),
       ),
     );
@@ -210,6 +213,60 @@ class MachineListPage extends StatelessWidget {
     if (error != null) messenger.showSnackBar(SnackBar(content: Text(error)));
   }
 
+  Future<void> _export(BuildContext context, Machine m) async {
+    if (await _unlock(context, m, 'Unlock to export "${m.name}"') == null ||
+        !context.mounted) {
+      return;
+    }
+    final messenger = ScaffoldMessenger.of(context);
+    final error = await controller.exportMachine(m);
+    if (error != null) messenger.showSnackBar(SnackBar(content: Text(error)));
+  }
+
+  Future<void> _import(BuildContext context) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final error = await controller.importMachine();
+    if (error != null) messenger.showSnackBar(SnackBar(content: Text(error)));
+  }
+
+  /// Sets a new password for an encrypted home, and fingerprint / screen
+  /// lock unlocking anew.
+  Future<void> _changePassword(BuildContext context, Machine m) async {
+    final unlock = await _unlock(
+      context,
+      m,
+      'Unlock to change the password',
+      needKey: true,
+    );
+    if (unlock == null || !context.mounted) return;
+    final password = await showDialog<String>(
+      context: context,
+      builder: (_) => const _NewPasswordDialog(change: true),
+    );
+    if (password == null || !context.mounted) return;
+    final deviceAuth =
+        await controller.deviceSecure() &&
+        await controller.authenticate(
+          'Unlock with fingerprint or screen lock too',
+          subtitle: 'Cancel to use only the password.',
+        );
+    if (!context.mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    final error = await _withProgress(
+      context,
+      'Changing the password ...',
+      () => controller.changeHomePassword(
+        m,
+        password: unlock.password,
+        newPassword: password,
+        deviceAuth: deviceAuth,
+      ),
+    );
+    messenger.showSnackBar(
+      SnackBar(content: Text(error ?? 'The password has been changed.')),
+    );
+  }
+
   Future<void> _install(BuildContext context, Machine m) async {
     final messenger = ScaffoldMessenger.of(context);
     final error = await controller.install(m);
@@ -338,7 +395,17 @@ class MachineListPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Virtola')),
+      appBar: AppBar(
+        title: const Text('Virtola'),
+        actions: [
+          IconButton(
+            tooltip: 'Import machine',
+            onPressed: () => _import(context),
+            icon: const Icon(Icons.unarchive_outlined),
+          ),
+          const SizedBox(width: 8),
+        ],
+      ),
       floatingActionButton: FloatingActionButton.extended(
         onPressed: () => _edit(context),
         icon: const Icon(Icons.add),
@@ -346,48 +413,54 @@ class MachineListPage extends StatelessWidget {
       ),
       // Android 15 draws edge to edge: keep the cards clear of the
       // navigation bar (at the side in landscape) and the display cutout.
-      body: SafeArea(
-        top: false,
-        child: ListenableBuilder(
-          listenable: controller,
-          builder: (context, _) {
-            if (!controller.loaded) {
-              return const Center(child: CircularProgressIndicator());
-            }
-            final machines = controller.machines;
-            if (machines.isEmpty) {
-              return const Center(
-                child: Text(
-                  'No machines yet.\n'
-                  'Tap "New machine" to get started.',
-                  textAlign: TextAlign.center,
-                ),
-              );
-            }
-            return ListView(
-              padding: const EdgeInsets.fromLTRB(16, 16, 16, 96),
-              children: [
-                for (final m in machines)
-                  _MachineCard(
-                    machine: m,
-                    status: controller.statusOf(m),
-                    installed: controller.isInstalled(m),
-                    error: controller.errorOf(m),
-                    stats: controller.statsOf(m),
-                    diskMb: controller.diskMbOf(m),
-                    preview: controller.previewOf(m),
-                    install: controller.installProgressOf(m),
-                    onInstall: () => _install(context, m),
-                    onToggle: () => _toggle(context, m),
-                    onOpen: controller.sessionOf(m) == null
-                        ? null
-                        : () => _open(context, m),
-                    onEdit: () => _edit(context, m),
-                    onDelete: () => _delete(context, m),
+      body: _Notices(
+        notices: controller.notices,
+        child: SafeArea(
+          top: false,
+          child: ListenableBuilder(
+            listenable: controller,
+            builder: (context, _) {
+              if (!controller.loaded) {
+                return const Center(child: CircularProgressIndicator());
+              }
+              final machines = controller.machines;
+              if (machines.isEmpty) {
+                return const Center(
+                  child: Text(
+                    'No machines yet.\n'
+                    'Tap "New machine" to get started.',
+                    textAlign: TextAlign.center,
                   ),
-              ],
-            );
-          },
+                );
+              }
+              return ListView(
+                padding: const EdgeInsets.fromLTRB(16, 16, 16, 96),
+                children: [
+                  for (final m in machines)
+                    _MachineCard(
+                      machine: m,
+                      status: controller.statusOf(m),
+                      installed: controller.isInstalled(m),
+                      error: controller.errorOf(m),
+                      stats: controller.statsOf(m),
+                      diskMb: controller.diskMbOf(m),
+                      preview: controller.previewOf(m),
+                      install: controller.installProgressOf(m),
+                      onInstall: () => _install(context, m),
+                      onToggle: () => _toggle(context, m),
+                      onOpen: controller.sessionOf(m) == null
+                          ? null
+                          : () => _open(context, m),
+                      onEdit: () => _edit(context, m),
+                      onDelete: () => _delete(context, m),
+                      exportProgress: controller.exportProgressOf(m),
+                      exporting: controller.isExporting(m),
+                      onExport: () => _export(context, m),
+                    ),
+                ],
+              );
+            },
+          ),
         ),
       ),
     );
@@ -409,6 +482,9 @@ class _MachineCard extends StatelessWidget {
     required this.onOpen,
     required this.onEdit,
     required this.onDelete,
+    required this.onExport,
+    this.exporting = false,
+    this.exportProgress,
   });
 
   final Machine machine;
@@ -424,6 +500,9 @@ class _MachineCard extends StatelessWidget {
   final VoidCallback? onOpen;
   final VoidCallback onEdit;
   final VoidCallback onDelete;
+  final VoidCallback onExport;
+  final bool exporting;
+  final double? exportProgress;
 
   @override
   Widget build(BuildContext context) {
@@ -432,11 +511,16 @@ class _MachineCard extends StatelessWidget {
     final installFailed = install?.phase == InstallPhase.error;
     final busy =
         installing ||
+        exporting ||
         status == MachineStatus.starting ||
         status == MachineStatus.stopping;
     final running = status == MachineStatus.running;
     final (statusText, statusColor) = switch (status) {
       _ when installing => (_installText(install!), theme.colorScheme.tertiary),
+      _ when exporting => (
+        'Exporting${exportProgress == null ? ' ...' : ' ${(exportProgress! * 100).toStringAsFixed(0)} %'}',
+        theme.colorScheme.tertiary,
+      ),
       _ when installFailed => (
         'Setup failed: ${install!.message ?? 'unknown error'}',
         theme.colorScheme.error,
@@ -490,6 +574,10 @@ class _MachineCard extends StatelessWidget {
           const SizedBox(height: 8),
           LinearProgressIndicator(value: install!.fraction),
         ],
+        if (exporting) ...[
+          const SizedBox(height: 8),
+          LinearProgressIndicator(value: exportProgress),
+        ],
         if (installed && !installing) ..._usage(theme, running),
       ],
     );
@@ -500,6 +588,11 @@ class _MachineCard extends StatelessWidget {
           tooltip: 'Edit',
           onPressed: running || busy ? null : onEdit,
           icon: const Icon(Icons.tune),
+        ),
+        IconButton(
+          tooltip: 'Export to a file',
+          onPressed: !installed || running || busy ? null : onExport,
+          icon: const Icon(Icons.archive_outlined),
         ),
         IconButton(
           tooltip: 'Delete',
@@ -778,7 +871,10 @@ class _PasswordDialogState extends State<_PasswordDialog> {
 
 /// Asks for a new password for an encrypted home, twice.
 class _NewPasswordDialog extends StatefulWidget {
-  const _NewPasswordDialog();
+  const _NewPasswordDialog({this.change = false});
+
+  /// Changing the password of an encrypted home, not encrypting one.
+  final bool change;
 
   @override
   State<_NewPasswordDialog> createState() => _NewPasswordDialogState();
@@ -806,14 +902,15 @@ class _NewPasswordDialogState extends State<_NewPasswordDialog> {
     // Room for the keyboard in landscape.
     scrollable: true,
     icon: const Icon(Icons.enhanced_encryption),
-    title: const Text('Encrypt home folder'),
+    title: Text(widget.change ? 'Change password' : 'Encrypt home folder'),
     content: Form(
       key: _form,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          const Text(
-            'Choose a password for the home folder. Keep it safe: if it is '
+          Text(
+            'Choose ${widget.change ? 'the new' : 'a'} password for the home '
+            'folder. Keep it safe: if it is '
             'lost and fingerprint or screen lock unlocking stops working '
             '(for example after changing the screen lock), the files in the '
             'home folder cannot be recovered.',
@@ -849,7 +946,43 @@ class _NewPasswordDialogState extends State<_NewPasswordDialog> {
         onPressed: () => Navigator.pop(context),
         child: const Text('Cancel'),
       ),
-      FilledButton(onPressed: _submit, child: const Text('Encrypt')),
+      FilledButton(
+        onPressed: _submit,
+        child: Text(widget.change ? 'Change' : 'Encrypt'),
+      ),
     ],
   );
+}
+
+/// Shows the controller's notices (e.g. a finished export) as snack bars.
+class _Notices extends StatefulWidget {
+  const _Notices({required this.notices, required this.child});
+
+  final Stream<String> notices;
+  final Widget child;
+
+  @override
+  State<_Notices> createState() => _NoticesState();
+}
+
+class _NoticesState extends State<_Notices> {
+  StreamSubscription<String>? _subscription;
+
+  @override
+  void initState() {
+    super.initState();
+    _subscription = widget.notices.listen((text) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+    });
+  }
+
+  @override
+  void dispose() {
+    _subscription?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }

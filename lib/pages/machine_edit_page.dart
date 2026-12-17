@@ -12,6 +12,7 @@ class MachineEditPage extends StatefulWidget {
     this.machine,
     this.deviceSecure = false,
     this.installed = false,
+    this.onChangePassword,
   });
 
   final HostInfo host;
@@ -22,6 +23,9 @@ class MachineEditPage extends StatefulWidget {
 
   /// Whether the machine is set up (needed to encrypt its home).
   final bool installed;
+
+  /// Changes the password of the encrypted home, on this page's context.
+  final Future<void> Function(BuildContext context)? onChangePassword;
 
   @override
   State<MachineEditPage> createState() => _MachineEditPageState();
@@ -280,6 +284,20 @@ class _MachineEditPageState extends State<MachineEditPage> {
                           ? (v) => setState(() => _encrypted = v)
                           : null,
                     ),
+                    if ((widget.machine?.encrypted ?? false) &&
+                        _encrypted &&
+                        widget.onChangePassword != null)
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: const Icon(Icons.password),
+                        title: const Text('Change password'),
+                        subtitle: const Text(
+                          'Also turns fingerprint and screen lock unlocking '
+                          'on again, e.g. after changing the screen lock or '
+                          'importing the machine.',
+                        ),
+                        onTap: () => widget.onChangePassword!(context),
+                      ),
                   ],
                 ],
               ),

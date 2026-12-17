@@ -29,6 +29,16 @@ class MachineController extends ChangeNotifier {
   StreamSubscription<(String, MachineStats)>? _statsEvents;
   StreamSubscription<(String, int)>? _diskEvents;
   final Map<String, Uint8List> _previews = {};
+  final Map<String, double?> _exports = {};
+  final Set<String> _importing = {};
+  StreamSubscription<
+    ({String id, String state, double? fraction, String? message})
+  >?
+  _exportEvents;
+  final _notices = StreamController<String>.broadcast();
+
+  /// Short messages for the user, e.g. when an export has finished.
+  Stream<String> get notices => _notices.stream;
   Timer? _previewTimer;
   AppLifecycleListener? _lifecycle;
 
@@ -64,6 +74,12 @@ class MachineController extends ChangeNotifier {
 
   bool isInstalling(Machine m) => _install[m.id]?.phase.active ?? false;
 
+  /// Whether the machine is being exported.
+  bool isExporting(Machine m) => _exports.containsKey(m.id);
+
+  /// Export progress 0..1 (null if unknown) while exporting.
+  double? exportProgressOf(Machine m) => _exports[m.id];
+
   Future<void> load() async {
     hostInfo = await _host.hostInfo();
     _machines = await _repository.loadAll();
@@ -81,6 +97,7 @@ class MachineController extends ChangeNotifier {
       _stats[e.$1] = e.$2;
       notifyListeners();
     });
+    _exportEvents ??= _host.exportEvents().listen(_onExportEvent);
     _diskEvents ??= _host.diskEvents().listen((e) {
       _diskMb[e.$1] = e.$2;
       notifyListeners();
@@ -118,6 +135,17 @@ class MachineController extends ChangeNotifier {
     final jpeg = await _host.preview(id);
     if (jpeg == null || !_installed.contains(id)) return;
     _previews[id] = jpeg;
+    notifyListeners();
+  }
+
+  /// An imported home may be encrypted; the native side knows.
+  Future<void> _afterImport(String id) async {
+    final info = await _host.homeInfo(id);
+    final i = _machines.indexWhere((m) => m.id == id);
+    if (i < 0) return;
+    _machines[i] = _machines[i].copyWith(encrypted: info.encrypted);
+    await _repository.saveAll(_machines);
+    _notices.add('"${_machines[i].name}" has been imported.');
     notifyListeners();
   }
 
@@ -194,8 +222,104 @@ class MachineController extends ChangeNotifier {
     }
   }
 
+  void _onExportEvent(
+    ({String id, String state, double? fraction, String? message}) e,
+  ) {
+    final name = _machines.where((m) => m.id == e.id).firstOrNull?.name;
+    switch (e.state) {
+      case 'running':
+        _exports[e.id] = e.fraction;
+      case 'done':
+        _exports.remove(e.id);
+        _notices.add('"$name" has been exported.');
+      default:
+        _exports.remove(e.id);
+        _notices.add('Export of "$name" failed: ${e.message}');
+    }
+    notifyListeners();
+  }
+
+  /// Asks where to save the stopped machine and exports it there.
+  /// Returns an error message or null.
+  Future<String?> exportMachine(Machine m) async {
+    if (statusOf(m) != MachineStatus.stopped) return 'Stop the machine first.';
+    try {
+      if (await _host.exportMachine(m)) {
+        _exports[m.id] = 0;
+        notifyListeners();
+      }
+      return null;
+    } on PlatformException catch (e) {
+      return e.message ?? e.code;
+    }
+  }
+
+  /// Asks for an exported machine and adds it. Returns an error message or
+  /// null.
+  Future<String?> importMachine() async {
+    try {
+      final picked = await _host.pickImport();
+      if (picked == null) return null;
+      if (picked.config['backend'] != MachineBackend.container.name) {
+        return 'Only container machines can be imported.';
+      }
+      final json = {...picked.config, 'id': newId()};
+      var machine = Machine.fromJson(json);
+      if (_machines.any((m) => m.name == machine.name)) {
+        machine = machine.copyWith(name: '${machine.name} (imported)');
+      }
+      _machines.add(machine);
+      await _repository.saveAll(_machines);
+      _importing.add(machine.id);
+      _install[machine.id] = const InstallProgress(
+        InstallPhase.extracting,
+        fraction: 0,
+      );
+      notifyListeners();
+      await _host.importMachine(machine.id, picked.uri);
+      return null;
+    } on PlatformException catch (e) {
+      return e.message ?? e.code;
+    } on FormatException {
+      return 'The file is damaged.';
+    }
+  }
+
+  Future<String?> changeHomePassword(
+    Machine m, {
+    String? password,
+    required String newPassword,
+    required bool deviceAuth,
+  }) async {
+    try {
+      await _host.changeHomePassword(
+        m.id,
+        password: password,
+        newPassword: newPassword,
+        deviceAuth: deviceAuth,
+      );
+      return null;
+    } on PlatformException catch (e) {
+      return e.message ?? e.code;
+    }
+  }
+
   void _onInstallEvent((String, InstallProgress) event) {
     final (id, progress) = event;
+    if (_importing.contains(id) && !progress.phase.active) {
+      _importing.remove(id);
+      if (progress.phase == InstallPhase.error) {
+        // Nothing was kept of a failed import: drop the machine again.
+        final name = _machines.where((m) => m.id == id).firstOrNull?.name;
+        _machines.removeWhere((m) => m.id == id);
+        _install.remove(id);
+        unawaited(_repository.saveAll(_machines));
+        _notices.add('Import of "$name" failed: ${progress.message}');
+        notifyListeners();
+        return;
+      }
+      unawaited(_afterImport(id));
+    }
     if (progress.phase == InstallPhase.done) {
       _install.remove(id);
       _installed.add(id);
@@ -363,6 +487,8 @@ class MachineController extends ChangeNotifier {
     _statusEvents?.cancel();
     _statsEvents?.cancel();
     _diskEvents?.cancel();
+    _exportEvents?.cancel();
+    _notices.close();
     _previewTimer?.cancel();
     _lifecycle?.dispose();
     super.dispose();

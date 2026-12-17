@@ -38,15 +38,19 @@ class ContainerRuntime(private val context: Context) {
         archive: File,
         onCompressedBytesRead: (Long) -> Unit = {},
     ): Result {
-        val target = rootfsDir(machineId)
+        return unpack(rootfsDir(machineId)) { out ->
+            val counted = CountingInputStream(archive.inputStream(), onCompressedBytesRead)
+            XZInputStream(counted.buffered()).use { it.copyTo(out) }
+        }
+    }
+
+    /** Unpacks the tar stream [write] produces into [target], under proot. */
+    fun unpack(target: File, write: (java.io.OutputStream) -> Unit): Result {
         target.mkdirs()
         return run(
             listOf(proot.path, "--link2symlink", "-0", "/system/bin/tar", "-C", target.path, "-xf", "-"),
-            timeoutMinutes = 30,
-            stdin = { out ->
-                val counted = CountingInputStream(archive.inputStream(), onCompressedBytesRead)
-                XZInputStream(counted.buffered()).use { it.copyTo(out) }
-            },
+            timeoutMinutes = 60,
+            stdin = write,
         )
     }
 

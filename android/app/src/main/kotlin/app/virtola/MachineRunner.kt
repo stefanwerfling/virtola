@@ -114,6 +114,7 @@ class MachineRunner(
         val installer = Virtola.installer(context)
         check(installer.isInstalled(id)) { "The machine is not set up yet." }
         check(!installer.isInstalling(id)) { "The machine is being set up." }
+        check(!installer.isExporting(id)) { "The machine is being exported." }
         val encrypted = HomeVault.exists(machineDir(id))
         if (encrypted) {
             val key = homeKey(id, password)
@@ -251,6 +252,12 @@ class MachineRunner(
         check(!isRunning(id)) { "Stop the machine first." }
         val key = homeKey(id, password)
         HomeVault.remove(id, machineDir(id), runtime.rootfsDir(id), key)
+    }
+
+    /** Sets a new password for the encrypted home; see HomeVault.changePassword. */
+    fun changeHomePassword(id: String, password: String?, newPassword: String, deviceAuth: Boolean) {
+        MachineInstaller.validateId(id)
+        HomeVault.changePassword(id, machineDir(id), homeKey(id, password), newPassword, deviceAuth)
     }
 
     /**

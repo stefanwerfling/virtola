@@ -176,6 +176,33 @@ object HomeVault {
         deleteDeviceKey(id)
     }
 
+    /**
+     * Sets a new password; with [deviceAuth] (the user unlocked just now),
+     * fingerprint and screen lock unlocking is made anew too.
+     */
+    fun changePassword(id: String, machineDir: File, key: PrivateKey, password: String, deviceAuth: Boolean) =
+        synchronized(lockOf(id)) {
+            require(password.isNotEmpty()) { "A password is needed." }
+            val meta = JSONObject(metaFile(machineDir).readText())
+            meta.put("password", wrapWithPassword(key.encoded, password))
+            if (deviceAuth) {
+                runCatching { wrapWithDevice(id, key.encoded) }
+                    .onSuccess { meta.put("device", it) }
+                    .onFailure {
+                        // The old Keystore key is gone already.
+                        meta.remove("device")
+                        Log.w(TAG, "No fingerprint / screen lock unlocking for $id", it)
+                    }
+            }
+            writeAtomically(metaFile(machineDir), meta.toString().toByteArray())
+        }
+
+    /** Drops the fingerprint / screen lock copy of the key (it cannot be used here). */
+    fun forgetDeviceKey(machineDir: File) {
+        val meta = JSONObject(metaFile(machineDir).readText())
+        if (meta.remove("device") != null) writeAtomically(metaFile(machineDir), meta.toString().toByteArray())
+    }
+
     /** Forgets the Keystore key of a deleted machine. */
     fun deleteDeviceKey(id: String) {
         runCatching { keyStore().deleteEntry(alias(id)) }

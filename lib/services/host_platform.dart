@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/services.dart';
 
 import '../models/machine.dart';
@@ -153,6 +155,57 @@ class HostPlatform {
       );
 
   /// Disk space used by machines in MB, measured now and then.
+  /// Export progress: state running (with fraction), done or error.
+  Stream<({String id, String state, double? fraction, String? message})>
+  exportEvents() => _eventStream
+      .where((e) => e['type'] == 'export')
+      .map(
+        (e) => (
+          id: e['id'] as String,
+          state: e['state'] as String,
+          fraction: (e['fraction'] as num?)?.toDouble(),
+          message: e['message'] as String?,
+        ),
+      );
+
+  /// Asks where to save [machine] and starts exporting it there; false if
+  /// the user chose no file.
+  Future<bool> exportMachine(Machine machine) async =>
+      await _channel.invokeMethod<bool>('exportMachine', {
+        'id': machine.id,
+        'name': machine.name,
+        'config': machine.toJson(),
+      }) ??
+      false;
+
+  /// Asks for an exported machine; its file and settings, or null.
+  Future<({String uri, Map<String, Object?> config})?> pickImport() async {
+    final m = await _channel.invokeMapMethod<String, Object?>('pickImport');
+    if (m == null) return null;
+    return (
+      uri: m['uri'] as String,
+      config: (jsonDecode(m['config'] as String) as Map)
+          .cast<String, Object?>(),
+    );
+  }
+
+  /// Unpacks the exported machine in [uri] as machine [id]; progress comes
+  /// as install events.
+  Future<void> importMachine(String id, String uri) =>
+      _channel.invokeMethod('importMachine', {'id': id, 'uri': uri});
+
+  Future<void> changeHomePassword(
+    String id, {
+    String? password,
+    required String newPassword,
+    required bool deviceAuth,
+  }) => _channel.invokeMethod('changeHomePassword', {
+    'id': id,
+    'password': password,
+    'newPassword': newPassword,
+    'deviceAuth': deviceAuth,
+  });
+
   Stream<(String, int)> diskEvents() => _eventStream
       .where((e) => e['type'] == 'disk')
       .map((e) => (e['id'] as String, e['diskMb'] as int));

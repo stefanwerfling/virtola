@@ -98,6 +98,51 @@ class MainActivity : FlutterActivity() {
                     val id = call.argument<String>("id")!!
                     background(result) { runner.decryptHome(id, call.argument<String>("password")) }
                 }
+                "changeHomePassword" -> {
+                    val id = call.argument<String>("id")!!
+                    val newPassword = call.argument<String>("newPassword")!!
+                    val deviceAuth = call.argument<Boolean>("deviceAuth") ?: false
+                    background(result) {
+                        runner.changeHomePassword(id, call.argument<String>("password"), newPassword, deviceAuth)
+                    }
+                }
+                "exportMachine" -> {
+                    val id = call.argument<String>("id")!!
+                    val name = call.argument<String>("name") ?: "Machine"
+                    val config = org.json.JSONObject(call.argument<Map<String, Any?>>("config")!!)
+                    val intent = android.content.Intent(android.content.Intent.ACTION_CREATE_DOCUMENT)
+                        .addCategory(android.content.Intent.CATEGORY_OPENABLE)
+                        .setType("application/gzip")
+                        .putExtra(android.content.Intent.EXTRA_TITLE, "$name.virtola.tar.gz")
+                    pickDocument(intent) { uri ->
+                        if (uri == null) return@pickDocument result.success(false)
+                        runCatching { installer.export(id, config, uri) }
+                            .onSuccess { result.success(true) }
+                            .onFailure { result.error("FAILED", it.message, null) }
+                    }
+                }
+                "pickImport" -> {
+                    val intent = android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT)
+                        .addCategory(android.content.Intent.CATEGORY_OPENABLE)
+                        .setType("*/*")
+                    pickDocument(intent) { uri ->
+                        if (uri == null) return@pickDocument result.success(null)
+                        Thread {
+                            val r = runCatching { MachineArchive.readConfig(this, uri) }
+                            main.post {
+                                r.onSuccess { result.success(mapOf("uri" to uri.toString(), "config" to it.toString())) }
+                                    .onFailure { result.error("FAILED", it.message, null) }
+                            }
+                        }.start()
+                    }
+                }
+                "importMachine" -> {
+                    val id = call.argument<String>("id")!!
+                    val uri = android.net.Uri.parse(call.argument<String>("uri")!!)
+                    runCatching { installer.import(id, uri) }
+                        .onSuccess { result.success(null) }
+                        .onFailure { result.error("FAILED", it.message, null) }
+                }
                 "checkHomeKey" -> {
                     val id = call.argument<String>("id")!!
                     MachineInstaller.validateId(id)
@@ -295,8 +340,24 @@ class MainActivity : FlutterActivity() {
         }
     }.start()
 
-    @Deprecated("Needed for the screen lock prompt before Android 11")
+    private var pendingDocument: ((android.net.Uri?) -> Unit)? = null
+
+    /** Lets the user choose a file to save to or open, with Android's picker. */
+    @Suppress("DEPRECATION")
+    private fun pickDocument(intent: android.content.Intent, done: (android.net.Uri?) -> Unit) {
+        pendingDocument?.invoke(null)
+        pendingDocument = done
+        startActivityForResult(intent, REQUEST_DOCUMENT)
+    }
+
+    @Deprecated("Needed for the screen lock prompt before Android 11 and the file picker")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
+        if (requestCode == REQUEST_DOCUMENT) {
+            val done = pendingDocument
+            pendingDocument = null
+            done?.invoke(if (resultCode == RESULT_OK) data?.data else null)
+            return
+        }
         if (UserAuth.onActivityResult(requestCode, resultCode)) return
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
@@ -367,6 +428,7 @@ class MainActivity : FlutterActivity() {
         private const val EVENTS = "app.virtola/events"
         private const val SELFTEST_TAG = "VirtolaSelfTest"
         private const val STORAGE_REQUEST = 2
+        private const val REQUEST_DOCUMENT = 3
         private const val PHANTOM_FLAG_PROPERTY =
             "persist.sys.fflag.override.settings_enable_monitor_phantom_procs"
     }

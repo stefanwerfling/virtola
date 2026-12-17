@@ -142,6 +142,57 @@ void main() {
     controller.dispose();
   });
 
+  group('Import', () {
+    late _FakeHost host;
+    late MachineController controller;
+    final exported = sample.copyWith(backend: MachineBackend.container);
+
+    setUp(() async {
+      host = _FakeHost()
+        ..picked = (uri: 'content://file', config: exported.toJson());
+      controller = MachineController(
+        repository: _MemoryRepository(),
+        host: host,
+      );
+      await controller.load();
+      await controller.save(exported); // same name as the import
+    });
+    tearDown(() => controller.dispose());
+
+    test('adds the machine under a new id once unpacked', () async {
+      final notices = <String>[];
+      controller.notices.listen(notices.add);
+      expect(await controller.importMachine(), isNull);
+      final m = controller.machines.last;
+      expect(m.id, isNot(exported.id));
+      expect(m.name, 'Mint (imported)');
+      expect(host.importCalls, [(m.id, 'content://file')]);
+      expect(controller.isInstalling(m), isTrue);
+      // The installer does not set it up from scratch.
+      expect(host.installCalls, [exported.id]);
+
+      host.events.add((m.id, const InstallProgress(InstallPhase.done)));
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.isInstalled(m), isTrue);
+      expect(notices, ['"Mint (imported)" has been imported.']);
+    });
+
+    test('drops the machine when unpacking fails', () async {
+      final notices = <String>[];
+      controller.notices.listen(notices.add);
+      await controller.importMachine();
+      final id = controller.machines.last.id;
+      host.events.add((
+        id,
+        const InstallProgress(InstallPhase.error, message: 'damaged'),
+      ));
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.machines.map((m) => m.id), [exported.id]);
+      expect(notices, ['Import of "Mint (imported)" failed: damaged']);
+    });
+  });
+
   group('Start and stop', () {
     late _FakeHost host;
     late MachineController controller;
@@ -398,4 +449,19 @@ class _FakeHost extends HostPlatform {
 
   @override
   Future<void> deleteFiles(Machine machine) async {}
+
+  ({String uri, Map<String, Object?> config})? picked;
+  final importCalls = <(String, String)>[];
+
+  @override
+  Future<({String uri, Map<String, Object?> config})?> pickImport() async =>
+      picked;
+
+  @override
+  Future<void> importMachine(String id, String uri) async =>
+      importCalls.add((id, uri));
+
+  @override
+  Stream<({String id, String state, double? fraction, String? message})>
+  exportEvents() => const Stream.empty();
 }

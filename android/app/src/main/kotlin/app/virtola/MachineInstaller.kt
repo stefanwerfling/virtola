@@ -249,7 +249,78 @@ class MachineInstaller(
         )
     }
 
-    fun activeCount() = running.size
+    fun activeCount() = running.size + exporting.size
+
+    // --- Export and import (see MachineArchive) -------------------------------
+
+    private val exporting = ConcurrentHashMap.newKeySet<String>()
+
+    fun isExporting(id: String) = id in exporting
+
+    /** Packs the stopped machine with its [config] into [target], in the background. */
+    fun export(id: String, config: org.json.JSONObject, target: android.net.Uri) {
+        validateId(id)
+        check(isInstalled(id)) { "The machine is not set up." }
+        check(id !in running) { "The machine is being set up." }
+        check(!Virtola.runner(context).isRunning(id)) { "Stop the machine first." }
+        check(!HomeVault.exists(machineDir(id)) || HomeVault.isSealed(machineDir(id))) {
+            "The home folder is not encrypted yet; start and stop the machine once."
+        }
+        check(exporting.add(id)) { "The machine is being exported." }
+        ContainerService.update(context)
+        Thread {
+            try {
+                config.put("format", MachineArchive.FORMAT).put("setupVersion", SETUP_VERSION)
+                context.contentResolver.openOutputStream(target, "wt").use { out ->
+                    MachineArchive.export(machineDir(id), config, out ?: throw IOException("Cannot write the file")) {
+                        emitExport(id, "running", it)
+                    }
+                }
+                emitExport(id, "done", 1.0)
+            } catch (e: Exception) {
+                runCatching { android.provider.DocumentsContract.deleteDocument(context.contentResolver, target) }
+                emitExport(id, "error", null, e.message ?: e.javaClass.simpleName)
+            } finally {
+                exporting.remove(id)
+                ContainerService.update(context)
+            }
+        }.apply { name = "export-$id" }.start()
+    }
+
+    /**
+     * Unpacks an exported machine as the new machine [id], in the background;
+     * progress arrives as install events.
+     */
+    fun import(id: String, source: android.net.Uri) {
+        validateId(id)
+        check(!machineDir(id).exists()) { "The machine exists already." }
+        check(running.add(id)) { "The machine is being set up." }
+        ContainerService.update(context)
+        Thread {
+            try {
+                emit(Progress(id, Phase.EXTRACTING, 0.0))
+                val dir = machineDir(id)
+                val config = MachineArchive.import(context, source, dir, { write -> runtime.unpack(dir, write) }) {
+                    emit(Progress(id, Phase.EXTRACTING, it))
+                }
+                // Fingerprint unlocking stayed on the old phone.
+                if (HomeVault.exists(dir)) HomeVault.forgetDeviceKey(dir)
+                rootfsMarker(id).createNewFile()
+                installedMarker(id).writeText(config.optString("setupVersion", SETUP_VERSION) + "\n")
+                emit(Progress(id, Phase.DONE, 1.0))
+            } catch (e: Exception) {
+                runCatching { deleteTree(machineDir(id).toPath()) }
+                emit(Progress(id, Phase.ERROR, null, e.message ?: e.javaClass.simpleName))
+            } finally {
+                running.remove(id)
+                ContainerService.update(context)
+            }
+        }.apply { name = "import-$id" }.start()
+    }
+
+    private fun emitExport(id: String, state: String, fraction: Double?, message: String? = null) {
+        EventBus.emit(mapOf("type" to "export", "id" to id, "state" to state, "fraction" to fraction, "message" to message))
+    }
 
     companion object {
         /** Bump when provisioning changes; older machines are set up again. */
