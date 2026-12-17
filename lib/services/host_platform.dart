@@ -169,6 +169,21 @@ class HostPlatform {
     }
   }
 
+  /// Whether Android kills apps with many child processes (32 at most).
+  /// A desktop session needs more, so it would be killed after a minute.
+  Future<bool> childProcessesLimited() async {
+    try {
+      return await _channel.invokeMethod<bool>('childProcessesLimited') ??
+          false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  /// Opens Android's developer options. Returns false if that is not possible.
+  Future<bool> openDeveloperOptions() async =>
+      await _channel.invokeMethod<bool>('openDeveloperOptions') ?? false;
+
   /// Starts a machine. Throws [PlatformException] if it cannot be started.
   Future<void> start(Machine machine) =>
       _channel.invokeMethod('start', machine.toJson());

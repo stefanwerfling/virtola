@@ -28,6 +28,8 @@ class MachineRunner(
         val process: Process,
         val session: Session,
         @Volatile var stopRequested: Boolean = false,
+        /** Why the machine was stopped by Virtola itself, shown as an error. */
+        @Volatile var failure: String? = null,
     )
 
     private val running = ConcurrentHashMap<String, Running>()
@@ -91,14 +93,15 @@ class MachineRunner(
         running[id] = entry
         emitStatus(id, running = true, session = session)
         ContainerService.update(context)
+        watchForSessionFailure(id, entry, log)
 
         Thread {
             val code = process.waitFor()
             running.remove(id, entry)
-            val message = if (entry.stopRequested || code == 0) {
-                null
-            } else {
-                "Stopped unexpectedly (exit $code). ${lastLines(log)}".trim()
+            val message = when {
+                entry.failure != null -> entry.failure
+                entry.stopRequested || code == 0 -> null
+                else -> "Stopped unexpectedly (exit $code). ${lastLines(log)}".trim()
             }
             emitStatus(id, running = false, message = message)
             ContainerService.update(context)
@@ -127,6 +130,36 @@ class MachineRunner(
     }
 
     fun stopAll() = runningIds().forEach { stop(it) }
+
+    /**
+     * When the desktop session cannot start, cinnamon-session shows an error
+     * screen and waits forever, so the machine would look running. Watch the
+     * console for that and stop the machine with an error instead.
+     */
+    private fun watchForSessionFailure(id: String, entry: Running, log: File) = Thread {
+        var offset = log.length()
+        while (running[id] === entry) {
+            Thread.sleep(2000)
+            val length = log.length()
+            if (length < offset) offset = 0 // trimmed
+            if (length == offset) continue
+            val chunk = runCatching {
+                java.io.RandomAccessFile(log, "r").use { f ->
+                    f.seek(offset)
+                    ByteArray((length - offset).toInt().coerceAtMost(1 shl 20))
+                        .also { f.readFully(it) }
+                        .toString(Charsets.UTF_8)
+                }
+            }.getOrNull() ?: continue
+            offset = length
+            val line = chunk.lineSequence().firstOrNull { SESSION_FAILED in it } ?: continue
+            entry.failure = "The desktop session failed to start: " +
+                line.substringAfter(SESSION_FAILED).substringBefore(" Startup ID:").trim()
+                    .ifEmpty { "see the console log" }
+            stop(id)
+            break
+        }
+    }.apply { name = "machine-$id-watch"; isDaemon = true }.start()
 
     private fun signal(pid: Int, sig: Int) {
         runCatching { Os.kill(pid, sig) }
@@ -222,5 +255,8 @@ class MachineRunner(
         const val BOOT_SCRIPT = "/usr/local/lib/virtola/boot.sh"
         private const val START_MARKER = "--- start"
         private const val MAX_LOG_BYTES = 256 * 1024
+
+        /** cinnamon-session's message when a required session part fails. */
+        private const val SESSION_FAILED = "Unable to start session:"
     }
 }

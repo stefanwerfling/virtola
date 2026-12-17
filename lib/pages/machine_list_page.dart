@@ -61,6 +61,9 @@ class MachineListPage extends StatelessWidget {
   Future<void> _toggle(BuildContext context, Machine m) async {
     final messenger = ScaffoldMessenger.of(context);
     final wasRunning = controller.statusOf(m) == MachineStatus.running;
+    if (!wasRunning && m.backend == MachineBackend.container) {
+      if (!await _checkChildProcessLimit(context) || !context.mounted) return;
+    }
     final error = wasRunning
         ? await controller.stop(m)
         : await controller.start(m);
@@ -69,6 +72,52 @@ class MachineListPage extends StatelessWidget {
     } else if (!wasRunning && context.mounted) {
       _open(context, m);
     }
+  }
+
+  /// Warns when Android would kill the desktop for using too many processes.
+  /// Returns whether to start anyway.
+  Future<bool> _checkChildProcessLimit(BuildContext context) async {
+    if (!await controller.childProcessesLimited() || !context.mounted) {
+      return true;
+    }
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        icon: const Icon(Icons.warning_amber),
+        title: const Text('Android will stop the desktop'),
+        content: const Text(
+          'Android stops apps that run more than 32 background processes. '
+          'A Linux desktop needs more, so it would be closed after about a '
+          'minute.\n\n'
+          'To fix this, turn on "Disable child process restrictions" in the '
+          'developer options (section "Apps").\n\n'
+          'If the developer options are hidden: Settings > About phone > '
+          'Software information, tap "Build number" 7 times.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'start'),
+            child: const Text('Start anyway'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, 'settings'),
+            child: const Text('Open developer options'),
+          ),
+        ],
+      ),
+    );
+    if (choice == 'settings') {
+      final opened = await controller.openDeveloperOptions();
+      if (!opened && context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('The developer options are not enabled yet.'),
+          ),
+        );
+      }
+      return false;
+    }
+    return choice == 'start';
   }
 
   @override

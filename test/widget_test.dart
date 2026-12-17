@@ -185,6 +185,43 @@ void main() {
     });
   });
 
+  testWidgets('Warns about the child process limit before starting', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1600, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final m = sample.copyWith(backend: MachineBackend.container);
+    final host = _FakeHost()
+      ..installed = {m.id}
+      ..limited = true;
+    final repo = _MemoryRepository();
+    await repo.saveAll([m]);
+    final controller = MachineController(repository: repo, host: host);
+    await controller.load();
+    await tester.pumpWidget(VirtolaApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    // "Open developer options" does not start the machine.
+    await tester.tap(find.text('Start'));
+    await tester.pumpAndSettle();
+    expect(find.text('Android will stop the desktop'), findsOneWidget);
+    await tester.tap(find.text('Open developer options'));
+    await tester.pumpAndSettle();
+    expect(host.developerOptionsCalls, 1);
+    expect(controller.statusOf(m), MachineStatus.stopped);
+
+    // "Start anyway" does.
+    await tester.tap(find.text('Start'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Start anyway'));
+    await tester.pumpAndSettle();
+    expect(controller.statusOf(m), MachineStatus.running);
+    expect(host.openCalls, [m.id]);
+    controller.dispose();
+  });
+
   test('VM machines are not set up automatically', () async {
     final host = _FakeHost();
     final controller = MachineController(
@@ -223,6 +260,18 @@ class _FakeHost extends HostPlatform {
 
   @override
   Future<HostInfo> hostInfo() async => HostInfo.fallback;
+
+  bool limited = false;
+  int developerOptionsCalls = 0;
+
+  @override
+  Future<bool> childProcessesLimited() async => limited;
+
+  @override
+  Future<bool> openDeveloperOptions() async {
+    developerOptionsCalls++;
+    return true;
+  }
 
   @override
   Stream<(String, InstallProgress)> installEvents() => events.stream;

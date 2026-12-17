@@ -26,6 +26,17 @@ class MainActivity : FlutterActivity() {
         MethodChannel(messenger, CHANNEL).setMethodCallHandler { call, result ->
             when (call.method) {
                 "hostInfo" -> result.success(hostInfo())
+                "childProcessesLimited" -> result.success(childProcessesLimited())
+                "openDeveloperOptions" -> {
+                    val opened = runCatching {
+                        startActivity(
+                            android.content.Intent(
+                                android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS,
+                            ),
+                        )
+                    }.isSuccess
+                    result.success(opened)
+                }
                 "installedIds" -> result.success(installer.installedIds())
                 "install" -> {
                     val id = call.argument<String>("id")!!
@@ -112,6 +123,24 @@ class MainActivity : FlutterActivity() {
         val scale = if (metrics.density >= 2f) (short / 720f).coerceIn(1f, 2f) else 1f
         // Even sizes keep the framebuffer lines aligned.
         return ((long / scale).toInt() and 1.inv()) to ((short / scale).toInt() and 1.inv())
+    }
+
+    /**
+     * Whether Android (12+) kills apps with many child processes (the
+     * "phantom process" limit of 32). A desktop session has far more, so it
+     * gets killed after about a minute unless the user turns off the limit
+     * in the developer options ("Disable child process restrictions"). That
+     * switch is stored as a feature flag system property.
+     */
+    private fun childProcessesLimited(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+        val flag = runCatching {
+            ProcessBuilder("/system/bin/getprop", PHANTOM_FLAG_PROPERTY)
+                .redirectErrorStream(true)
+                .start()
+                .inputStream.bufferedReader().use { it.readText().trim() }
+        }.getOrNull()
+        return flag != "false"
     }
 
     /**
@@ -229,5 +258,7 @@ class MainActivity : FlutterActivity() {
         private const val CHANNEL = "app.virtola/host"
         private const val EVENTS = "app.virtola/events"
         private const val SELFTEST_TAG = "VirtolaSelfTest"
+        private const val PHANTOM_FLAG_PROPERTY =
+            "persist.sys.fflag.override.settings_enable_monitor_phantom_procs"
     }
 }

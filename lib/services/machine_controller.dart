@@ -148,6 +148,12 @@ class MachineController extends ChangeNotifier {
     return null;
   }
 
+  /// See [HostPlatform.childProcessesLimited]; checked before every start,
+  /// since the user may change the setting at any time.
+  Future<bool> childProcessesLimited() => _host.childProcessesLimited();
+
+  Future<bool> openDeveloperOptions() => _host.openDeveloperOptions();
+
   /// Starts the machine. Returns an error message or null.
   Future<String?> start(Machine machine) async {
     if (!isInstalled(machine)) return 'The machine is not set up yet.';
