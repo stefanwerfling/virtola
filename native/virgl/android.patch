@@ -1,0 +1,90 @@
+Builds virglrenderer's vtest server for Android: EGL from the system's default
+display (there is no GBM on Android), no Android OS integration (log, etc.),
+and libepoxy as a fallback subproject (there is no pkg-config).
+Approach after Termux's virglrenderer-android package.
+
+--- a/meson.build
++++ b/meson.build
+@@ -65,6 +65,8 @@
+    '-Werror=switch',
+    '-Wno-overlength-strings',
+    '-Wno-missing-field-initializers',
++   '-Wno-gnu-offsetof-extensions',
++   '-Wno-gnu-pointer-arith',
+    '-Werror=format',
+ ]
+ 
+@@ -85,7 +87,7 @@
+ not_found = dependency('', required: false)
+ gbm_dep = not_found
+ thread_dep = dependency('threads')
+-epoxy_dep = dependency('epoxy', version: '>= 1.5.4')
++epoxy_dep = dependency('epoxy', version: '>= 1.5.4', fallback: ['libepoxy', 'libepoxy_dep'])
+ m_dep = cc.find_library('m', required : false)
+ dl_dep = not_found
+ if not with_host_windows and not with_host_darwin
+@@ -294,17 +296,18 @@
+ have_glx = false
+ 
+ if with_egl
+-   if cc.has_header('epoxy/egl.h', dependencies: epoxy_dep) and epoxy_dep.get_variable(pkgconfig: 'epoxy_has_egl') == '1'
++   if host_machine.system() == 'android' or (cc.has_header('epoxy/egl.h', dependencies: epoxy_dep) and epoxy_dep.get_variable(pkgconfig: 'epoxy_has_egl') == '1')
+       if with_host_windows or with_host_darwin
+          have_egl = true
+       else
+          if libdrm_dep.found()
+             gbm_dep = dependency('gbm', version: '>= 18.0.0', required: require_egl)
+          endif
+-         have_egl = gbm_dep.found() and cc.has_header('sys/mman.h', required: require_egl)
+-         conf_data.set('ENABLE_GBM', have_egl)
++         # Android: EGL comes from the system, there is no GBM.
++         have_egl = (gbm_dep.found() or host_machine.system() == 'android') and cc.has_header('sys/mman.h', required: require_egl)
++         conf_data.set('ENABLE_GBM', gbm_dep.found())
+ 
+-         if have_egl
++         if gbm_dep.found()
+             conf_data.set('ENABLE_GBM_ALLOCATION', 1)
+          endif
+       endif
+--- a/src/vrend/vrend_winsys.c
++++ b/src/vrend/vrend_winsys.c
+@@ -76,6 +76,14 @@
+       }
+ 
+       use_context = CONTEXT_EGL;
++#elif defined(HAVE_EPOXY_EGL_H)
++      /* Android: no GBM; EGL comes from the system's default display. */
++      (void)preferred_fd;
++      egl = virgl_egl_init(EGL_DEFAULT_DISPLAY, flags & VIRGL_RENDERER_USE_SURFACELESS,
++                           flags & VIRGL_RENDERER_USE_GLES);
++      if (!egl)
++         return -1;
++      use_context = CONTEXT_EGL;
+ #else
+       (void)preferred_fd;
+       virgl_error("EGL is not supported on this platform\n");
+@@ -112,6 +120,13 @@
+       egl = NULL;
+       use_context = CONTEXT_NONE;
+    }
++#endif
++#if !defined(ENABLE_GBM) && defined(HAVE_EPOXY_EGL_H)
++   if (use_context == CONTEXT_EGL) {
++      virgl_egl_destroy(egl);
++      egl = NULL;
++      use_context = CONTEXT_NONE;
++   }
+ #endif
+ #ifdef HAVE_EPOXY_GLX_H
+    if (use_context == CONTEXT_GLX) {
+--- a/src/mesa/util/detect_os.h
++++ b/src/mesa/util/detect_os.h
+@@ -24,7 +24,7 @@
+  * Android defines __linux__, so DETECT_OS_LINUX and DETECT_OS_UNIX will
+  * also be defined.
+  */
+-#if defined(__ANDROID__)
++#if defined(__ANDROID__) && !defined(VIRTOLA_NO_ANDROID_OS)
+ #define DETECT_OS_ANDROID 1
+ #endif
+ 
