@@ -1,0 +1,7 @@
+# Installed by Virtola. Takes precedence over upowerd (directories under
+# /usr/local come first): upowerd needs udev and a readable /sys, which
+# Android does not allow, so a small bridge reports the phone's battery.
+[D-BUS Service]
+Name=org.freedesktop.UPower
+Exec=/usr/bin/python3 /usr/local/lib/virtola/upower-bridge.py
+User=root

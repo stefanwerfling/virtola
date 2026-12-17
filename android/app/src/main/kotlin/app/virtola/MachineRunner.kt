@@ -68,6 +68,7 @@ class MachineRunner(
         check(!installer.isInstalling(id)) { "The machine is being set up." }
 
         ensureBootScript(runtime.rootfsDir(id))
+        GuestFiles.install(context, runtime.rootfsDir(id))
         val log = consoleLog(id)
         trimLog(log)
         log.appendText("\n$START_MARKER ${java.util.Date()} ---\n")
@@ -78,7 +79,8 @@ class MachineRunner(
             height.coerceIn(480, 4320),
             margin.coerceAtLeast(0),
         )
-        val binds = if (shareStorage) sharedStorageBinds(id) else emptyList()
+        val binds = (if (shareStorage) sharedStorageBinds(id) else emptyList()) +
+            ContainerRuntime.Bind(BatteryBridge.directory(context).path, BatteryBridge.GUEST_PATH)
         val process = runtime.startProcess(
             id,
             "exec /bin/sh $BOOT_SCRIPT",
