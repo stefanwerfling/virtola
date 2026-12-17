@@ -41,8 +41,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  * emulates /dev/video0 (front) and /dev/video1 (back); when a program starts
  * streaming, it connects to a Unix socket in the machine's /tmp and asks for
  * "START <front|back> <width> <height> <fps>". This answers "OK" and then
- * sends frames (a 4-byte header, then I420), or "ERR <reason>". The camera is
- * on exactly as long as the connection lasts.
+ * sends frames (a 4-byte header whose first byte is the clockwise quarter
+ * turns that make the picture upright, then I420), or "ERR <reason>". The
+ * camera is on exactly as long as the connection lasts.
  */
 object CameraBridge {
     private const val TAG = "VirtolaCamera"
@@ -249,8 +250,8 @@ object CameraBridge {
             camera.createCaptureSession(config)
         }
 
-        /** Whether the picture has to be turned by 180° to be upright. */
-        private fun upsideDown(): Boolean {
+        /** Clockwise quarter turns (0-3) that make the picture upright. */
+        private fun quarterTurns(): Int {
             val rotation = when (context.getSystemService(DisplayManager::class.java)
                 .getDisplay(Display.DEFAULT_DISPLAY)?.rotation) {
                 Surface.ROTATION_90 -> 90
@@ -259,12 +260,12 @@ object CameraBridge {
                 else -> 0
             }
             val turn = if (isFront) (sensorOrientation + rotation) % 360 else (sensorOrientation - rotation + 360) % 360
-            return turn == 180
+            return turn / 90
         }
 
         private fun send(image: Image) {
             if (failed) return
-            frame[0] = if (upsideDown()) 1 else 0
+            frame[0] = quarterTurns().toByte()
             var o = HEADER_BYTES
             val planes = image.planes
             // Y: full resolution, one byte per pixel.

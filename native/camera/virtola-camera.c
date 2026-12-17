@@ -47,7 +47,8 @@
 #define OFFSET_SHIFT 24
 /* How long STREAMON waits for the app, which may ask for permission first. */
 #define START_TIMEOUT_MS 30000
-/* Frame header from the app: byte 0 = 1 if the picture must be turned 180°. */
+/* Frame header from the app: byte 0 = clockwise quarter turns (0-3) that
+ * make the picture upright. */
 #define HEADER_BYTES 4
 
 struct device_info {
@@ -223,7 +224,42 @@ static int read_fully(int fd, void *buf, size_t len) {
     return 0;
 }
 
-/* Copies an I420 picture into a buffer in the program's format. */
+/*
+ * Turns a w x h I420 picture by a quarter (clockwise if cw) into dst, also
+ * w x h: the turned picture is upright but narrow, so it is scaled to the
+ * full height and centred between black bars, as programs expect the size
+ * they asked for.
+ */
+static void turn_quarter(const uint8_t *src, uint32_t w, uint32_t h, int cw, uint8_t *dst) {
+    /* The turned picture is h wide and w high; scaled to height h, it is
+     * cwid wide. Keep sizes and offsets even for the half-size chroma. */
+    uint32_t cwid = (uint32_t)((uint64_t)h * h / w) & ~1u;
+    uint32_t left = ((w - cwid) / 2) & ~1u;
+    for (int p = 0; p < 3; p++) {
+        uint32_t pw = p ? w / 2 : w, ph = p ? h / 2 : h;
+        uint32_t pc = p ? cwid / 2 : cwid, pl = p ? left / 2 : left;
+        const uint8_t *s = src + (p == 0 ? 0 : p == 1 ? (size_t)w * h : (size_t)w * h * 5 / 4);
+        uint8_t *d = dst + (p == 0 ? 0 : p == 1 ? (size_t)w * h : (size_t)w * h * 5 / 4);
+        uint8_t black = p ? 128 : 16;
+        for (uint32_t y = 0; y < ph; y++) {
+            uint8_t *row = d + (size_t)y * pw;
+            memset(row, black, pl);
+            memset(row + pl + pc, black, pw - pl - pc);
+            /* Position in the turned picture (ph wide, pw high), scaled. */
+            uint32_t ty = (uint32_t)((uint64_t)y * pw / ph);
+            for (uint32_t x = 0; x < pc; x++) {
+                uint32_t tx = (uint32_t)((uint64_t)x * pw / ph);
+                /* Clockwise: source column = ty, row = ph - 1 - tx. */
+                uint32_t sx = cw ? ty : pw - 1 - ty;
+                uint32_t sy = cw ? ph - 1 - tx : tx;
+                row[pl + x] = s[(size_t)sy * pw + sx];
+            }
+        }
+    }
+}
+
+/* Copies an upright or upside-down (turn) I420 picture into a buffer in
+ * the program's format. */
 static void convert(const struct camera *cam, const uint8_t *src, int turn, uint8_t *dst) {
     const uint32_t w = cam->width, h = cam->height;
     const uint8_t *sy = src, *su = src + w * h, *sv = su + (w / 2) * (h / 2);
@@ -269,9 +305,10 @@ static void *reader_main(void *arg) {
     struct camera *cam = arg;
     size_t frame_bytes = (size_t)cam->width * cam->height * 3 / 2;
     uint8_t *frame = malloc(frame_bytes);
+    uint8_t *turned = malloc(frame_bytes);
     uint8_t header[HEADER_BYTES];
 
-    while (frame && read_fully(cam->sock, header, sizeof(header)) == 0 &&
+    while (frame && turned && read_fully(cam->sock, header, sizeof(header)) == 0 &&
            read_fully(cam->sock, frame, frame_bytes) == 0) {
         pthread_mutex_lock(&cam->lock);
         if (!cam->streaming) {
@@ -288,7 +325,13 @@ static void *reader_main(void *arg) {
         pthread_mutex_unlock(&cam->lock);
 
         /* The buffer belongs to the driver until it is dequeued. */
-        convert(cam, frame, header[0] == 1, b->mem);
+        int quarters = header[0] & 3;
+        if (quarters == 1 || quarters == 3) {
+            turn_quarter(frame, cam->width, cam->height, quarters == 1, turned);
+            convert(cam, turned, 0, b->mem);
+        } else {
+            convert(cam, frame, quarters == 2, b->mem);
+        }
 
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
@@ -307,6 +350,7 @@ static void *reader_main(void *arg) {
     }
 
     free(frame);
+    free(turned);
     pthread_mutex_lock(&cam->lock);
     if (cam->streaming) {
         /* The app ended the stream: wake the program so it sees the error. */
