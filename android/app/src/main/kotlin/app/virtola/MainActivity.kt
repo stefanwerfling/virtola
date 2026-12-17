@@ -17,6 +17,17 @@ class MainActivity : FlutterActivity() {
 
     private val main = Handler(Looper.getMainLooper())
 
+    // The usage figures are only shown here; measuring costs CPU time.
+    override fun onResume() {
+        super.onResume()
+        Virtola.monitor(this).watched = true
+    }
+
+    override fun onPause() {
+        Virtola.monitor(this).watched = false
+        super.onPause()
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger

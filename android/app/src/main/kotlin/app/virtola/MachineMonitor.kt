@@ -11,6 +11,8 @@ import java.util.concurrent.Executors
  * not counted twice), CPU load and process count every [INTERVAL_MS], and
  * disk space now and then. Results go to Flutter as "stats" and "disk"
  * events. Container limits are not enforced; this only makes usage visible.
+ * Measuring takes noticeable CPU time with many processes, so it pauses while
+ * the figures are not shown ([watched]).
  */
 class MachineMonitor(
     private val runner: MachineRunner,
@@ -19,6 +21,9 @@ class MachineMonitor(
     private val ticksPerSecond = Os.sysconf(OsConstants._SC_CLK_TCK).coerceAtLeast(1)
     private val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
     private var sampler: Thread? = null
+
+    /** Whether the machine list is on screen; set by the main activity. */
+    @Volatile var watched = true
 
     /** Last CPU time (ticks) per pid, per machine, to compute the load. */
     private val lastTicks = ConcurrentHashMap<String, Map<Int, Long>>()
@@ -49,6 +54,13 @@ class MachineMonitor(
                         return
                     }
                 }
+            }
+            if (!watched) {
+                // A load averaged over the pause would mislead.
+                lastTicks.clear()
+                lastSample.clear()
+                Thread.sleep(INTERVAL_MS)
+                continue
             }
             val now = System.currentTimeMillis()
             for (id in ids) {

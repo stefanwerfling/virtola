@@ -129,6 +129,9 @@ class X11Client private constructor(
         }.apply { name = "x11-events"; isDaemon = true }.start()
     }
 
+    /** Whether the server reports changes ([onDamage]); otherwise poll. */
+    val reportsDamage get() = damage != 0
+
     /** Marks all damage as handled, so the next change sends a new event. */
     fun damageSubtract() {
         if (damage == 0) return

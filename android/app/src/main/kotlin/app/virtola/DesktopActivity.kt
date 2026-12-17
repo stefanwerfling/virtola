@@ -266,8 +266,10 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
 
             synchronized(lock) {
                 // Without DAMAGE events this falls back to ~10 fps polling.
-                if (!dirty && running) lock.wait(100)
+                if (!dirty && running) lock.wait(if (client.reportsDamage) 1000 else 100)
             }
+            // Nothing changed: drawing the same picture again only costs battery.
+            if (!dirty && client.reportsDamage) continue
             val h = holder ?: continue
             if (!running) break
 
