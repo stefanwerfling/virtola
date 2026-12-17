@@ -1,6 +1,8 @@
 [Nemo Action]
 Name=Send to Android
+Name[de]=Senden an Android
 Comment=Share the selected files with an Android app
+Comment[de]=Die ausgewählten Dateien mit einer Android-App teilen
 Exec=/usr/local/bin/virtola-send %F
 Icon-Name=document-send-symbolic
 Selection=notnone
