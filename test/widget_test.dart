@@ -176,6 +176,26 @@ void main() {
       expect(controller.sessionOf(m), isNull);
     });
 
+    test('usage is shown while running and cleared on stop', () async {
+      await controller.start(m);
+      host.stats.add((m.id, const MachineStats(memoryMb: 1500, processes: 40)));
+      host.disk.add((m.id, 3000));
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.statsOf(m)?.memoryMb, 1500);
+      expect(controller.diskMbOf(m), 3000);
+
+      host.status.add(StatusEvent(m.id, running: false));
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.statsOf(m), isNull);
+      // Disk usage stays known while stopped.
+      expect(controller.diskMbOf(m), 3000);
+
+      // A late sample after the stop is dropped.
+      host.stats.add((m.id, const MachineStats(memoryMb: 1, processes: 1)));
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.statsOf(m), isNull);
+    });
+
     test('machines that are not set up cannot start', () async {
       host.installed.clear();
       final c = MachineController(repository: _MemoryRepository(), host: host);
@@ -219,6 +239,35 @@ void main() {
     await tester.pumpAndSettle();
     expect(controller.statusOf(m), MachineStatus.running);
     expect(host.openCalls, [m.id]);
+    controller.dispose();
+  });
+
+  testWidgets('Usage over the limit is marked', (tester) async {
+    tester.view.physicalSize = const Size(1600, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final m = sample.copyWith(backend: MachineBackend.container, ramMb: 2048);
+    final host = _FakeHost()..installed = {m.id};
+    final repo = _MemoryRepository();
+    await repo.saveAll([m]);
+    final controller = MachineController(repository: repo, host: host);
+    await controller.load();
+    await tester.pumpWidget(VirtolaApp(controller: controller));
+    // Not controller.start(): its awaited timer never fires in fake async.
+    host.status.add(StatusEvent(m.id, running: true));
+    await tester.pump();
+    host.stats.add((
+      m.id,
+      const MachineStats(memoryMb: 3072, processes: 58, cpuPercent: 12),
+    ));
+    host.disk.add((m.id, 4096));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('Memory  3.0 / 2.0 GB - over limit'), findsOne);
+    expect(find.textContaining('CPU  12 %'), findsOne);
+    expect(find.textContaining('Disk  4.0 / 32 GB'), findsOne);
+    expect(find.textContaining('Processes  58'), findsOne);
     controller.dispose();
   });
 
@@ -278,6 +327,18 @@ class _FakeHost extends HostPlatform {
 
   @override
   Stream<StatusEvent> statusEvents() => status.stream;
+
+  final stats = StreamController<(String, MachineStats)>.broadcast();
+  final disk = StreamController<(String, int)>.broadcast();
+
+  @override
+  Stream<(String, MachineStats)> statsEvents() => stats.stream;
+
+  @override
+  Stream<(String, int)> diskEvents() => disk.stream;
+
+  @override
+  Future<void> refreshDisk(Iterable<String> ids) async {}
 
   @override
   Future<Set<String>> installedIds() async => installed;

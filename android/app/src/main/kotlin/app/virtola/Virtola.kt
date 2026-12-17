@@ -9,6 +9,7 @@ import java.util.concurrent.CopyOnWriteArraySet
 object Virtola {
     @Volatile private var installer: MachineInstaller? = null
     @Volatile private var runner: MachineRunner? = null
+    @Volatile private var monitor: MachineMonitor? = null
 
     fun installer(context: Context): MachineInstaller = installer ?: synchronized(this) {
         installer ?: MachineInstaller(context.applicationContext, runtime(context))
@@ -18,6 +19,11 @@ object Virtola {
     fun runner(context: Context): MachineRunner = runner ?: synchronized(this) {
         runner ?: MachineRunner(context.applicationContext, runtime(context))
             .also { runner = it }
+    }
+
+    fun monitor(context: Context): MachineMonitor = monitor ?: synchronized(this) {
+        monitor ?: MachineMonitor(runner(context), runtime(context))
+            .also { monitor = it }
     }
 
     private fun runtime(context: Context) = ContainerRuntime(context.applicationContext)

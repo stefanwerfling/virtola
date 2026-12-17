@@ -68,6 +68,21 @@ class DesktopSession {
   final int height;
 }
 
+/// What a running machine currently uses.
+class MachineStats {
+  const MachineStats({
+    required this.memoryMb,
+    required this.processes,
+    this.cpuPercent,
+  });
+
+  final int memoryMb;
+  final int processes;
+
+  /// Share of the whole device's CPU time, 0..100; null on the first sample.
+  final double? cpuPercent;
+}
+
 /// Machine status change from the native side.
 class StatusEvent {
   const StatusEvent(
@@ -122,6 +137,34 @@ class HostPlatform {
               : DesktopSession.fromMap(e['session'] as Map),
         ),
       );
+
+  /// Resource usage of running machines, every few seconds.
+  Stream<(String, MachineStats)> statsEvents() => _eventStream
+      .where((e) => e['type'] == 'stats')
+      .map(
+        (e) => (
+          e['id'] as String,
+          MachineStats(
+            memoryMb: e['memoryMb'] as int,
+            processes: e['processes'] as int,
+            cpuPercent: (e['cpuPercent'] as num?)?.toDouble(),
+          ),
+        ),
+      );
+
+  /// Disk space used by machines in MB, measured now and then.
+  Stream<(String, int)> diskEvents() => _eventStream
+      .where((e) => e['type'] == 'disk')
+      .map((e) => (e['id'] as String, e['diskMb'] as int));
+
+  /// Asks for the disk usage of [ids]; answers arrive via [diskEvents].
+  Future<void> refreshDisk(Iterable<String> ids) async {
+    try {
+      await _channel.invokeMethod('refreshDisk', {'ids': ids.toList()});
+    } on MissingPluginException {
+      // No native side (tests).
+    }
+  }
 
   /// Running machines and their desktop sessions, keyed by machine id.
   Future<Map<String, DesktopSession>> sessions() async {

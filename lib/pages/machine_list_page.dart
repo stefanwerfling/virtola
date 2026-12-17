@@ -158,6 +158,8 @@ class MachineListPage extends StatelessWidget {
                     status: controller.statusOf(m),
                     installed: controller.isInstalled(m),
                     error: controller.errorOf(m),
+                    stats: controller.statsOf(m),
+                    diskMb: controller.diskMbOf(m),
                     install: controller.installProgressOf(m),
                     onInstall: () => _install(context, m),
                     onToggle: () => _toggle(context, m),
@@ -183,6 +185,8 @@ class _MachineCard extends StatelessWidget {
     required this.installed,
     required this.error,
     required this.install,
+    this.stats,
+    this.diskMb,
     required this.onInstall,
     required this.onToggle,
     required this.onOpen,
@@ -195,6 +199,8 @@ class _MachineCard extends StatelessWidget {
   final bool installed;
   final String? error;
   final InstallProgress? install;
+  final MachineStats? stats;
+  final int? diskMb;
   final VoidCallback onInstall;
   final VoidCallback onToggle;
   final VoidCallback? onOpen;
@@ -248,6 +254,7 @@ class _MachineCard extends StatelessWidget {
           const SizedBox(height: 8),
           LinearProgressIndicator(value: install!.fraction),
         ],
+        if (installed && !installing) ..._usage(theme, running),
       ],
     );
     final actions = Row(
@@ -325,6 +332,98 @@ class _MachineCard extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+extension on _MachineCard {
+  /// Usage against the configured limits. Container limits are not
+  /// enforced, so going over is shown, not prevented.
+  List<Widget> _usage(ThemeData theme, bool running) {
+    final s = running ? stats : null;
+    final meters = [
+      if (s != null)
+        _UsageMeter(
+          label: 'Memory',
+          value: '${_gb(s.memoryMb)} / ${_gb(machine.ramMb)} GB',
+          fraction: s.memoryMb / machine.ramMb,
+        ),
+      if (s != null)
+        _UsageMeter(
+          label: 'CPU',
+          value: s.cpuPercent == null
+              ? '...'
+              : '${s.cpuPercent!.toStringAsFixed(0)} %',
+          fraction: (s.cpuPercent ?? 0) / 100,
+          tooltip: 'Share of all ${machine.cpuCores} cores of the device',
+        ),
+      if (diskMb != null)
+        _UsageMeter(
+          label: 'Disk',
+          value: '${_gb(diskMb!)} / ${machine.diskGb} GB',
+          fraction: diskMb! / (machine.diskGb * 1024),
+        ),
+      if (s != null)
+        _UsageMeter(
+          label: 'Processes',
+          value: '${s.processes}',
+          tooltip:
+              'Android may stop apps with more than 32 processes '
+              'unless child process restrictions are disabled.',
+        ),
+    ];
+    if (meters.isEmpty) return const [];
+    return [
+      const SizedBox(height: 8),
+      Wrap(spacing: 16, runSpacing: 8, children: meters),
+    ];
+  }
+}
+
+String _gb(int mb) => (mb / 1024).toStringAsFixed(1);
+
+/// One usage value with an optional bar; red when over the limit.
+class _UsageMeter extends StatelessWidget {
+  const _UsageMeter({
+    required this.label,
+    required this.value,
+    this.fraction,
+    this.tooltip,
+  });
+
+  final String label;
+  final String value;
+  final double? fraction;
+  final String? tooltip;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final over = (fraction ?? 0) > 1;
+    final color = over ? theme.colorScheme.error : null;
+    final meter = SizedBox(
+      width: 140,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '$label  $value${over ? ' - over limit' : ''}',
+            style: theme.textTheme.bodySmall?.copyWith(color: color),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+          if (fraction != null) ...[
+            const SizedBox(height: 4),
+            LinearProgressIndicator(
+              value: fraction!.clamp(0, 1).toDouble(),
+              color: color,
+              minHeight: 4,
+              borderRadius: BorderRadius.circular(2),
+            ),
+          ],
+        ],
+      ),
+    );
+    return tooltip == null ? meter : Tooltip(message: tooltip!, child: meter);
   }
 }
 

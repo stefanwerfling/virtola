@@ -23,6 +23,10 @@ class MachineController extends ChangeNotifier {
   StreamSubscription<(String, InstallProgress)>? _events;
   StreamSubscription<StatusEvent>? _statusEvents;
   final Map<String, DesktopSession> _sessions = {};
+  final Map<String, MachineStats> _stats = {};
+  final Map<String, int> _diskMb = {};
+  StreamSubscription<(String, MachineStats)>? _statsEvents;
+  StreamSubscription<(String, int)>? _diskEvents;
   HostInfo hostInfo = HostInfo.fallback;
   bool loaded = false;
 
@@ -34,6 +38,12 @@ class MachineController extends ChangeNotifier {
 
   /// Desktop session of a running machine.
   DesktopSession? sessionOf(Machine m) => _sessions[m.id];
+
+  /// Current resource usage of a running machine, once measured.
+  MachineStats? statsOf(Machine m) => _stats[m.id];
+
+  /// Disk space the machine uses in MB, once measured.
+  int? diskMbOf(Machine m) => _diskMb[m.id];
 
   /// Why the machine last stopped unexpectedly, if it did.
   String? errorOf(Machine m) => _errors[m.id];
@@ -54,8 +64,19 @@ class MachineController extends ChangeNotifier {
     }
     _events ??= _host.installEvents().listen(_onInstallEvent);
     _statusEvents ??= _host.statusEvents().listen(_onStatusEvent);
+    _statsEvents ??= _host.statsEvents().listen((e) {
+      // A late sample of a machine that has stopped meanwhile is dropped.
+      if (_status[e.$1] != MachineStatus.running) return;
+      _stats[e.$1] = e.$2;
+      notifyListeners();
+    });
+    _diskEvents ??= _host.diskEvents().listen((e) {
+      _diskMb[e.$1] = e.$2;
+      notifyListeners();
+    });
     loaded = true;
     notifyListeners();
+    unawaited(_host.refreshDisk(_installed));
   }
 
   void _onInstallEvent((String, InstallProgress) event) {
@@ -63,6 +84,7 @@ class MachineController extends ChangeNotifier {
     if (progress.phase == InstallPhase.done) {
       _install.remove(id);
       _installed.add(id);
+      unawaited(_host.refreshDisk([id]));
     } else {
       _install[id] = progress;
     }
@@ -75,6 +97,7 @@ class MachineController extends ChangeNotifier {
       _sessions[id] = event.session!;
     } else if (!running) {
       _sessions.remove(id);
+      _stats.remove(id);
     }
     final current = _status[id];
     // Ignore the "running" echo while start() is still waiting, and the
@@ -143,6 +166,8 @@ class MachineController extends ChangeNotifier {
     _status.remove(machine.id);
     _install.remove(machine.id);
     _installed.remove(machine.id);
+    _stats.remove(machine.id);
+    _diskMb.remove(machine.id);
     await _repository.saveAll(_machines);
     notifyListeners();
     return null;
@@ -214,6 +239,8 @@ class MachineController extends ChangeNotifier {
   void dispose() {
     _events?.cancel();
     _statusEvents?.cancel();
+    _statsEvents?.cancel();
+    _diskEvents?.cancel();
     super.dispose();
   }
 

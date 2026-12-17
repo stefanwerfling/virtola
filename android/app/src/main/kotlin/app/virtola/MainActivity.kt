@@ -60,6 +60,13 @@ class MainActivity : FlutterActivity() {
                     }.start()
                 }
                 "sessions" -> result.success(runner.sessions())
+                "refreshDisk" -> {
+                    val monitor = Virtola.monitor(this)
+                    call.argument<List<String>>("ids").orEmpty()
+                        .filter { runCatching { MachineInstaller.validateId(it) }.isSuccess }
+                        .forEach(monitor::refreshDisk)
+                    result.success(null)
+                }
                 "start" -> {
                     val id = call.argument<String>("id")!!
                     if (call.argument<String>("backend") != "container") {

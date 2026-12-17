@@ -94,6 +94,7 @@ class MachineRunner(
         emitStatus(id, running = true, session = session)
         ContainerService.update(context)
         watchForSessionFailure(id, entry, log)
+        Virtola.monitor(context).start()
 
         Thread {
             val code = process.waitFor()
@@ -105,6 +106,8 @@ class MachineRunner(
             }
             emitStatus(id, running = false, message = message)
             ContainerService.update(context)
+            // The guest may have written files; measure the final size.
+            Virtola.monitor(context).refreshDisk(id)
         }.apply { name = "machine-$id" }.start()
     }
 
@@ -123,13 +126,19 @@ class MachineRunner(
             entry.process.waitFor(5, TimeUnit.SECONDS)
             return
         }
-        descendants(root).forEach { signal(it, OsConstants.SIGTERM) }
+        guestProcesses(root).forEach { signal(it, OsConstants.SIGTERM) }
         if (entry.process.waitFor(5, TimeUnit.SECONDS)) return
-        (descendants(root) + root).forEach { signal(it, OsConstants.SIGKILL) }
+        (guestProcesses(root) + root).forEach { signal(it, OsConstants.SIGKILL) }
         entry.process.waitFor(5, TimeUnit.SECONDS)
     }
 
     fun stopAll() = runningIds().forEach { stop(it) }
+
+    /** proot and all guest processes of a running machine, or empty. */
+    fun processIds(id: String): List<Int> {
+        val root = running[id]?.process?.let(::pidOf) ?: return emptyList()
+        return listOf(root) + guestProcesses(root)
+    }
 
     /**
      * When the desktop session cannot start, cinnamon-session shows an error
@@ -165,17 +174,30 @@ class MachineRunner(
         runCatching { Os.kill(pid, sig) }
     }
 
-    /** All processes below [root], found via the parent pid in /proc/<pid>/stat. */
-    private fun descendants(root: Int): List<Int> {
-        val parentOf = File("/proc").listFiles().orEmpty().mapNotNull { dir ->
-            val pid = dir.name.toIntOrNull() ?: return@mapNotNull null
-            val stat = runCatching { File(dir, "stat").readText() }.getOrNull()
-                ?: return@mapNotNull null
-            // Format: pid (comm) state ppid ...; comm may contain spaces or ')'.
-            val ppid = stat.substringAfterLast(')').trim().split(' ').getOrNull(1)?.toIntOrNull()
-            ppid?.let { pid to it }
+    /**
+     * All guest processes of the proot process [root]: everything proot
+     * traces, plus its descendants (a process that was just forked may not
+     * be traced yet). Daemons that forked away are no longer below proot in
+     * the process tree, but still traced by it.
+     */
+    private fun guestProcesses(root: Int): List<Int> {
+        val parentOf = HashMap<Int, Int>()
+        val traced = mutableListOf<Int>()
+        for (dir in File("/proc").listFiles().orEmpty()) {
+            val pid = dir.name.toIntOrNull() ?: continue
+            if (pid == root) continue
+            val status = runCatching { File(dir, "status").readLines() }.getOrNull() ?: continue
+            fun field(name: String) =
+                status.firstOrNull { it.startsWith(name) }?.substringAfter(':')?.trim()?.toIntOrNull()
+            field("PPid:")?.let { parentOf[pid] = it }
+            if (field("TracerPid:") == root) traced += pid
         }
-        val children = parentOf.groupBy({ it.second }, { it.first })
+        return (traced + descendants(root, parentOf)).distinct()
+    }
+
+    /** All processes below [root] in the process tree. */
+    private fun descendants(root: Int, parentOf: Map<Int, Int>): List<Int> {
+        val children = parentOf.entries.groupBy({ it.value }, { it.key })
         val result = mutableListOf<Int>()
         val queue = ArrayDeque(listOf(root))
         while (queue.isNotEmpty()) {
