@@ -32,7 +32,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * hands the program Android's usbfs descriptor through a Unix socket.
  *
  * Programs see devices that are there when they start; there are no hotplug
- * events.
+ * events. Serial adapters are lent as serial ports instead (see SerialBridge).
  */
 object UsbBridge {
     private const val TAG = "VirtolaUsb"
@@ -162,6 +162,9 @@ object UsbBridge {
 
     private fun add(context: Context, device: UsbDevice) {
         val manager = context.getSystemService(UsbManager::class.java) ?: return
+        // Serial adapters become /dev/ttyACM0 or /dev/ttyUSB0 instead, if a
+        // machine has that port free.
+        if (SerialBridge.handles(device) && SerialBridge.attach(context, device)) return
         synchronized(lock) {
             if (device.deviceName in open || machines.isEmpty()) return
             val connection = manager.openDevice(device) ?: run {
@@ -175,6 +178,7 @@ object UsbBridge {
     }
 
     private fun remove(name: String) = synchronized(lock) {
+        SerialBridge.detach(name)
         asked.remove(name)
         open.remove(name)?.close() ?: return@synchronized
         val (bus, dev) = busAndDevice(name) ?: return@synchronized

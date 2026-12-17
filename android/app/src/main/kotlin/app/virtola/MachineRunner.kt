@@ -32,6 +32,7 @@ class MachineRunner(
         val usb: java.io.Closeable,
         /** The GPU server; null when the machine draws on the CPU. */
         val gpu: java.io.Closeable?,
+        val serial: java.io.Closeable,
         @Volatile var stopRequested: Boolean = false,
         /** Why the machine was stopped by Virtola itself, shown as an error. */
         @Volatile var failure: String? = null,
@@ -99,12 +100,13 @@ class MachineRunner(
             ContainerRuntime.Bind(BatteryBridge.directory(context).path, BatteryBridge.GUEST_PATH) +
             ContainerRuntime.Bind(NetworkBridge.directory(context).path, NetworkBridge.GUEST_PATH)
         val gpu = if (useGpu) GpuBridge.start(context, id, runtime.rootfsDir(id)) else null
+        val serial = SerialBridge.start(context, id)
         val process = try {
             runtime.startProcess(
                 id,
                 "exec /bin/sh $BOOT_SCRIPT",
                 log,
-                binds = binds,
+                binds = binds + serial.binds,
                 env = mapOf(
                     "VIRTOLA_DISPLAY" to session.display.toString(),
                     "VIRTOLA_WIDTH" to session.width.toString(),
@@ -114,6 +116,7 @@ class MachineRunner(
             )
         } catch (e: Exception) {
             gpu?.close()
+            serial.close()
             throw e
         }
         val entry = Running(
@@ -123,6 +126,7 @@ class MachineRunner(
             CameraBridge.start(context, id, runtime.rootfsDir(id)),
             UsbBridge.start(context, id, runtime.rootfsDir(id)),
             gpu,
+            serial,
         )
         running[id] = entry
         emitStatus(id, running = true, session = session)
@@ -138,6 +142,7 @@ class MachineRunner(
             entry.camera.close()
             entry.usb.close()
             entry.gpu?.close()
+            entry.serial.close()
             val message = when {
                 entry.failure != null -> entry.failure
                 entry.stopRequested || code == 0 -> null

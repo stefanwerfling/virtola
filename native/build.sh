@@ -3,7 +3,10 @@
 # installs them into the guest files the app copies into every machine:
 #   libvirtola-camera.so  the phone's cameras as /dev/video0 and /dev/video1
 #   libvirtola-usb.so     USB devices shared from Android, for libusb
-#   libvirtola-gl.so      works around a Mesa crash with the phone's GPU
+#   libvirtola-gl.so      works around Mesa bugs with the phone's GPU
+# and the Android program the app runs for each serial port of a machine:
+#   libvirtola-serial.so  (an executable; Android only runs app files from
+#                          the library directory, named lib*.so)
 #
 # Needs the Android NDK (for clang and lld). The glibc and kernel headers
 # come from Debian packages matching the machine image, downloaded once
@@ -47,3 +50,10 @@ build() { # <name> <source>
 build libvirtola-camera.so camera/virtola-camera.c
 build libvirtola-usb.so usb/virtola-usb.c
 build libvirtola-gl.so gl/virtola-gl.c
+
+# For Android, not the machine.
+JNI=../android/app/src/main/jniLibs/arm64-v8a
+"$BIN/aarch64-linux-android30-clang" -O2 -Wall -Wextra -Werror -fPIE -pie \
+    -o "$JNI/libvirtola-serial.so" serial/virtola-serial.c
+"$BIN/llvm-strip" "$JNI/libvirtola-serial.so"
+echo "Built $JNI/libvirtola-serial.so"
