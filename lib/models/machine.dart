@@ -54,6 +54,8 @@ class Machine {
     this.screenMargin = ScreenMargin.auto,
     this.shareStorage = true,
     this.useGpu = true,
+    this.locked = false,
+    this.encrypted = false,
   });
 
   final String id;
@@ -71,6 +73,17 @@ class Machine {
   /// Draw OpenGL on the phone's GPU instead of the CPU (container only).
   final bool useGpu;
 
+  /// Ask for fingerprint, face or the screen lock before starting, opening,
+  /// changing or deleting the machine.
+  final bool locked;
+
+  /// /home and /root are encrypted while the machine is stopped. The native
+  /// side holds the actual state; this follows it.
+  final bool encrypted;
+
+  /// Whether the user has to unlock before using the machine.
+  bool get protected => locked || encrypted;
+
   Machine copyWith({
     String? name,
     MachineBackend? backend,
@@ -80,6 +93,8 @@ class Machine {
     ScreenMargin? screenMargin,
     bool? shareStorage,
     bool? useGpu,
+    bool? locked,
+    bool? encrypted,
   }) => Machine(
     id: id,
     name: name ?? this.name,
@@ -91,6 +106,8 @@ class Machine {
     screenMargin: screenMargin ?? this.screenMargin,
     shareStorage: shareStorage ?? this.shareStorage,
     useGpu: useGpu ?? this.useGpu,
+    locked: locked ?? this.locked,
+    encrypted: encrypted ?? this.encrypted,
   );
 
   Map<String, Object?> toJson() => {
@@ -104,6 +121,8 @@ class Machine {
     'screenMargin': screenMargin.name,
     'shareStorage': shareStorage,
     'useGpu': useGpu,
+    'locked': locked,
+    'encrypted': encrypted,
   };
 
   factory Machine.fromJson(Map<String, Object?> json) => Machine(
@@ -120,5 +139,7 @@ class Machine {
         ScreenMargin.auto,
     shareStorage: json['shareStorage'] as bool? ?? true,
     useGpu: json['useGpu'] as bool? ?? true,
+    locked: json['locked'] as bool? ?? false,
+    encrypted: json['encrypted'] as bool? ?? false,
   );
 }

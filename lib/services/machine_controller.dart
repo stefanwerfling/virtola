@@ -50,8 +50,8 @@ class MachineController extends ChangeNotifier {
   MachineStats? statsOf(Machine m) => _stats[m.id];
 
   /// Picture of the machine's desktop (JPEG): live while it runs, else the
-  /// last one it showed.
-  Uint8List? previewOf(Machine m) => _previews[m.id];
+  /// last one it showed. None for protected machines.
+  Uint8List? previewOf(Machine m) => m.protected ? null : _previews[m.id];
 
   /// Disk space the machine uses in MB, once measured.
   int? diskMbOf(Machine m) => _diskMb[m.id];
@@ -85,6 +85,7 @@ class MachineController extends ChangeNotifier {
       _diskMb[e.$1] = e.$2;
       notifyListeners();
     });
+    await _syncEncryption();
     loaded = true;
     notifyListeners();
     unawaited(_host.refreshDisk(_installed));
@@ -113,10 +114,84 @@ class MachineController extends ChangeNotifier {
   }
 
   Future<void> _refreshPreview(String id) async {
+    if (_machines.any((m) => m.id == id && m.protected)) return;
     final jpeg = await _host.preview(id);
     if (jpeg == null || !_installed.contains(id)) return;
     _previews[id] = jpeg;
     notifyListeners();
+  }
+
+  /// Takes whether homes are encrypted from the native side, which knows.
+  Future<void> _syncEncryption() async {
+    var changed = false;
+    for (final (i, m) in _machines.indexed) {
+      if (!_installed.contains(m.id)) continue;
+      final info = await _host.homeInfo(m.id);
+      if (info.encrypted != m.encrypted) {
+        _machines[i] = m.copyWith(encrypted: info.encrypted);
+        changed = true;
+      }
+    }
+    if (changed) await _repository.saveAll(_machines);
+  }
+
+  // --- Locking and encryption ---------------------------------------------
+
+  final Map<String, DateTime> _unlockedAt = {};
+
+  /// After unlocking, opening or changing the machine does not ask again
+  /// for this long.
+  static const unlockGrace = Duration(minutes: 1);
+
+  bool unlockedRecently(Machine m) {
+    final at = _unlockedAt[m.id];
+    return at != null && DateTime.now().difference(at) < unlockGrace;
+  }
+
+  void markUnlocked(Machine m) => _unlockedAt[m.id] = DateTime.now();
+
+  Future<bool> deviceSecure() => _host.deviceSecure();
+
+  Future<bool> authenticate(String title, {String? subtitle}) =>
+      _host.authenticate(title, subtitle: subtitle);
+
+  Future<bool> hasDeviceKey(Machine m) async =>
+      (await _host.homeInfo(m.id)).deviceKey;
+
+  /// Null if [password] (or the unlock just given) opens the home, else the
+  /// error code (WRONG_PASSWORD, DEVICE_KEY_INVALID, NEED_AUTH, FAILED).
+  Future<String?> checkHomeKey(Machine m, {String? password}) async {
+    try {
+      await _host.checkHomeKey(m.id, password: password);
+      return null;
+    } on PlatformException catch (e) {
+      return e.code;
+    }
+  }
+
+  /// Encrypts the home of a stopped machine. Returns an error message or null.
+  Future<String?> encryptHome(
+    Machine m,
+    String password, {
+    required bool deviceAuth,
+  }) async {
+    try {
+      await _host.encryptHome(m.id, password, deviceAuth: deviceAuth);
+      _previews.remove(m.id);
+      return null;
+    } on PlatformException catch (e) {
+      return e.message ?? e.code;
+    }
+  }
+
+  /// Decrypts the home of a stopped machine for good.
+  Future<String?> decryptHome(Machine m, {String? password}) async {
+    try {
+      await _host.decryptHome(m.id, password: password);
+      return null;
+    } on PlatformException catch (e) {
+      return e.message ?? e.code;
+    }
   }
 
   void _onInstallEvent((String, InstallProgress) event) {
@@ -227,14 +302,14 @@ class MachineController extends ChangeNotifier {
   Future<void> requestStorageAccess() => _host.requestStorageAccess();
 
   /// Starts the machine. Returns an error message or null.
-  Future<String?> start(Machine machine) async {
+  Future<String?> start(Machine machine, {String? password}) async {
     if (!isInstalled(machine)) return 'The machine is not set up yet.';
     _errors.remove(machine.id);
     return _transition(
       machine,
       MachineStatus.starting,
       MachineStatus.running,
-      () => _host.start(machine),
+      () => _host.start(machine, password: password),
     );
   }
 

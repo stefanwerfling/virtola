@@ -77,9 +77,58 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
             setOnTouchListener { _, e -> onPointer(e) }
             setOnGenericMotionListener { _, e -> onPointer(e) }
         }
-        setContentView(surface)
+        locked = intent.getBooleanExtra(EXTRA_LOCKED, false)
+        shield = android.view.View(this).apply {
+            setBackgroundColor(android.graphics.Color.BLACK)
+            visibility = android.view.View.GONE
+            // Swallows all input while the desktop is hidden.
+            setOnTouchListener { _, _ -> true }
+            setOnGenericMotionListener { _, _ -> true }
+        }
+        setContentView(
+            android.widget.FrameLayout(this).apply {
+                addView(surface)
+                addView(shield)
+            },
+        )
+        if (locked && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            // No picture of the desktop in the recent apps screen.
+            setRecentsScreenshotEnabled(false)
+        }
         surface.requestFocus()
         hideSystemBars()
+    }
+
+    // --- Locking -------------------------------------------------------------
+
+    /** Whether the machine asks for unlocking again after a while away. */
+    private var locked = false
+    private lateinit var shield: android.view.View
+    private var awaySince = 0L
+
+    override fun onStop() {
+        if (locked) awaySince = android.os.SystemClock.elapsedRealtime()
+        super.onStop()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val away = android.os.SystemClock.elapsedRealtime() - awaySince
+        if (!locked || awaySince == 0L || away < RELOCK_AFTER_MS || shield.visibility == android.view.View.VISIBLE) return
+        shield.visibility = android.view.View.VISIBLE
+        releaseAllInput()
+        UserAuth.authenticate(this, "Unlock the machine", null) { ok ->
+            if (ok) shield.visibility = android.view.View.GONE else finish()
+        }
+    }
+
+    private val shielded get() = shield.visibility == android.view.View.VISIBLE
+
+    @Deprecated("Needed for the screen lock prompt before Android 11")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
+        if (UserAuth.onActivityResult(requestCode, resultCode)) return
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
     }
 
     private fun hideSystemBars() {
@@ -420,6 +469,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         if (e.keyCode == KeyEvent.KEYCODE_BACK && e.isFromSource(InputDevice.SOURCE_MOUSE)) return true
         // The system back key/gesture leaves the desktop; the machine keeps running.
         if (e.keyCode == KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(e)
+        if (shielded) return true
         val client = x ?: return true
         val down = e.action == KeyEvent.ACTION_DOWN
         if (e.action == KeyEvent.ACTION_MULTIPLE) return true
@@ -480,6 +530,9 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
 
     companion object {
         const val EXTRA_MACHINE = "machine"
+        const val EXTRA_LOCKED = "locked"
+        /** Time away after which a locked machine asks for unlocking again. */
+        private const val RELOCK_AFTER_MS = 60_000L
         private const val REQUEST_DEVICE = 1
         private const val TAG = "VirtolaDesktop"
         private const val KeyCharacterMapCombining = 0x80000000.toInt()

@@ -6,10 +6,22 @@ import '../services/machine_controller.dart';
 
 /// Creates or edits a machine. Returns the saved machine via Navigator.pop.
 class MachineEditPage extends StatefulWidget {
-  const MachineEditPage({super.key, required this.host, this.machine});
+  const MachineEditPage({
+    super.key,
+    required this.host,
+    this.machine,
+    this.deviceSecure = false,
+    this.installed = false,
+  });
 
   final HostInfo host;
   final Machine? machine;
+
+  /// Whether the phone has a screen lock (needed to lock the machine).
+  final bool deviceSecure;
+
+  /// Whether the machine is set up (needed to encrypt its home).
+  final bool installed;
 
   @override
   State<MachineEditPage> createState() => _MachineEditPageState();
@@ -25,6 +37,8 @@ class _MachineEditPageState extends State<MachineEditPage> {
   late ScreenMargin _screenMargin;
   late bool _shareStorage;
   late bool _useGpu;
+  late bool _locked;
+  late bool _encrypted;
 
   bool get _isNew => widget.machine == null;
 
@@ -52,6 +66,8 @@ class _MachineEditPageState extends State<MachineEditPage> {
     _screenMargin = m?.screenMargin ?? ScreenMargin.auto;
     _shareStorage = m?.shareStorage ?? true;
     _useGpu = m?.useGpu ?? true;
+    _locked = m?.locked ?? false;
+    _encrypted = m?.encrypted ?? false;
   }
 
   @override
@@ -83,6 +99,8 @@ class _MachineEditPageState extends State<MachineEditPage> {
         screenMargin: _screenMargin,
         shareStorage: _shareStorage,
         useGpu: _useGpu,
+        locked: _locked,
+        encrypted: _encrypted,
       ),
     );
   }
@@ -226,6 +244,41 @@ class _MachineEditPageState extends State<MachineEditPage> {
                       ),
                       value: _useGpu,
                       onChanged: (v) => setState(() => _useGpu = v),
+                    ),
+                    const SizedBox(height: 16),
+                    Text('Security', style: theme.textTheme.titleMedium),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Lock'),
+                      subtitle: Text(
+                        widget.deviceSecure
+                            ? 'Ask for fingerprint, face or the screen lock '
+                                  'before starting, opening, changing or '
+                                  'deleting the machine, and when coming back '
+                                  'to its desktop after a minute away.'
+                            : 'Set a screen lock in the Android settings '
+                                  'first.',
+                      ),
+                      value: _locked || _encrypted,
+                      onChanged: !widget.deviceSecure || _encrypted
+                          ? null
+                          : (v) => setState(() => _locked = v),
+                    ),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Encrypt home folder'),
+                      subtitle: Text(
+                        widget.installed
+                            ? 'Files in /home and /root are encrypted while '
+                                  'the machine is stopped, with a password '
+                                  'you choose (and fingerprint or screen lock). '
+                                  'Starting and stopping take longer.'
+                            : 'Can be turned on once the machine is set up.',
+                      ),
+                      value: _encrypted,
+                      onChanged: widget.installed
+                          ? (v) => setState(() => _encrypted = v)
+                          : null,
                     ),
                   ],
                 ],

@@ -251,12 +251,68 @@ class HostPlatform {
       await _channel.invokeMethod<bool>('openDeveloperOptions') ?? false;
 
   /// Starts a machine. Throws [PlatformException] if it cannot be started.
-  Future<void> start(Machine machine) =>
-      _channel.invokeMethod('start', machine.toJson());
+  /// Starts the machine; an encrypted home is opened with [password], or
+  /// without one with the fingerprint / screen lock given just before.
+  Future<void> start(Machine machine, {String? password}) => _channel
+      .invokeMethod('start', {...machine.toJson(), 'password': password});
 
   /// Shows the desktop of a running machine (native DesktopActivity).
-  Future<void> openDesktop(Machine machine) =>
-      _channel.invokeMethod('openDesktop', {'id': machine.id});
+  Future<void> openDesktop(Machine machine) => _channel.invokeMethod(
+    'openDesktop',
+    {'id': machine.id, 'locked': machine.protected},
+  );
+
+  /// Whether the phone has a screen lock, needed to lock machines.
+  Future<bool> deviceSecure() async {
+    try {
+      return await _channel.invokeMethod<bool>('deviceSecure') ?? false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  /// Asks for fingerprint, face or the screen lock; true if given.
+  Future<bool> authenticate(String title, {String? subtitle}) async =>
+      await _channel.invokeMethod<bool>('authenticate', {
+        'title': title,
+        'subtitle': subtitle,
+      }) ??
+      false;
+
+  /// Whether the machine's home is encrypted, and can be opened with
+  /// fingerprint / screen lock besides the password.
+  Future<({bool encrypted, bool deviceKey})> homeInfo(String id) async {
+    try {
+      final m = await _channel.invokeMapMethod<String, Object?>('homeInfo', {
+        'id': id,
+      });
+      return (
+        encrypted: m?['encrypted'] as bool? ?? false,
+        deviceKey: m?['deviceKey'] as bool? ?? false,
+      );
+    } on MissingPluginException {
+      return (encrypted: false, deviceKey: false);
+    }
+  }
+
+  Future<void> encryptHome(
+    String id,
+    String password, {
+    required bool deviceAuth,
+  }) => _channel.invokeMethod('encryptHome', {
+    'id': id,
+    'password': password,
+    'deviceAuth': deviceAuth,
+  });
+
+  Future<void> decryptHome(String id, {String? password}) =>
+      _channel.invokeMethod('decryptHome', {'id': id, 'password': password});
+
+  /// Checks that [password] (or, if null, the unlock just given) opens the
+  /// home; throws a PlatformException with code WRONG_PASSWORD,
+  /// DEVICE_KEY_INVALID or NEED_AUTH otherwise.
+  Future<void> checkHomeKey(String id, {String? password}) =>
+      _channel.invokeMethod('checkHomeKey', {'id': id, 'password': password});
 
   Future<void> stop(Machine machine) =>
       _channel.invokeMethod('stop', {'id': machine.id});

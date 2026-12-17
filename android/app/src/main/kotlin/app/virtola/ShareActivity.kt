@@ -22,7 +22,7 @@ class ShareActivity : Activity() {
         val targets = machines()
         when {
             targets.isEmpty() -> {
-                Toast.makeText(this, "Set up a container machine first.", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "Set up a container machine first, or start one with an encrypted home folder.", Toast.LENGTH_LONG).show()
                 finish()
             }
             targets.size == 1 -> save(targets[0])
@@ -46,6 +46,8 @@ class ShareActivity : Activity() {
             .filter { it.optString("backend") == "container" }
             .map { Target(it.getString("id"), it.optString("name", "Machine"), runner.isRunning(it.getString("id"))) }
             .filter { runCatching { installer.isInstalled(it.id) }.getOrDefault(false) }
+            // An encrypted home exists only while the machine runs.
+            .filter { it.running || !HomeVault.isSealed(File(filesDir, "machines/${it.id}")) }
             .sortedByDescending { it.running }
     }
 

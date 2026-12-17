@@ -1,3 +1,4 @@
+import 'dart:typed_data';
 import 'dart:async';
 import 'dart:io';
 
@@ -40,7 +41,9 @@ void main() {
     final old = sample.toJson()
       ..remove('screenMargin')
       ..remove('shareStorage')
-      ..remove('useGpu');
+      ..remove('useGpu')
+      ..remove('locked')
+      ..remove('encrypted');
     expect(Machine.fromJson(old).screenMargin, ScreenMargin.auto);
     expect(Machine.fromJson(old).shareStorage, isTrue);
     final off = sample.copyWith(shareStorage: false).toJson();
@@ -48,6 +51,14 @@ void main() {
     expect(Machine.fromJson(old).useGpu, isTrue);
     final cpu = sample.copyWith(useGpu: false).toJson();
     expect(Machine.fromJson(cpu).useGpu, isFalse);
+    expect(Machine.fromJson(old).protected, isFalse);
+    final locked = Machine.fromJson(sample.copyWith(locked: true).toJson());
+    expect(
+      (locked.locked, locked.encrypted, locked.protected),
+      (true, false, true),
+    );
+    final sealed = Machine.fromJson(sample.copyWith(encrypted: true).toJson());
+    expect((sealed.encrypted, sealed.protected), (true, true));
   });
 
   test('Repository saves and loads', () async {
@@ -308,6 +319,16 @@ class _MemoryRepository extends MachineRepository {
 /// No MethodChannel: in the widget test's fake-async zone an unanswered
 /// platform call would block the test forever.
 class _FakeHost extends HostPlatform {
+  @override
+  Future<({bool encrypted, bool deviceKey})> homeInfo(String id) async =>
+      (encrypted: false, deviceKey: false);
+
+  @override
+  Future<bool> deviceSecure() async => false;
+
+  @override
+  Future<Uint8List?> preview(String id) async => null;
+
   final events = StreamController<(String, InstallProgress)>.broadcast();
   final status = StreamController<StatusEvent>.broadcast();
   final installCalls = <String>[];
@@ -359,7 +380,7 @@ class _FakeHost extends HostPlatform {
   Future<Map<String, DesktopSession>> sessions() async => {};
 
   @override
-  Future<void> start(Machine machine) async {
+  Future<void> start(Machine machine, {String? password}) async {
     onStart?.call(machine);
     await Future<void>.delayed(Duration.zero);
   }

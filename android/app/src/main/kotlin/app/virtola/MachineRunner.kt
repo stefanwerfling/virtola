@@ -33,12 +33,30 @@ class MachineRunner(
         /** The GPU server; null when the machine draws on the CPU. */
         val gpu: java.io.Closeable?,
         val serial: java.io.Closeable,
+        /** Locked machines leave no pictures of their screen behind. */
+        val locked: Boolean,
         @Volatile var stopRequested: Boolean = false,
+        /** Counted down once the machine has ended and its home is sealed. */
+        val ended: java.util.concurrent.CountDownLatch = java.util.concurrent.CountDownLatch(1),
         /** Why the machine was stopped by Virtola itself, shown as an error. */
         @Volatile var failure: String? = null,
     )
 
     private val running = ConcurrentHashMap<String, Running>()
+
+    init {
+        // Encrypted homes left open when the app was killed are sealed again.
+        Thread {
+            File(context.filesDir, "machines").listFiles().orEmpty().forEach { dir ->
+                if (!HomeVault.exists(dir)) return@forEach
+                synchronized(this) {
+                    if (isRunning(dir.name)) return@synchronized
+                    runCatching { HomeVault.recover(dir.name, dir, runtime.rootfsDir(dir.name)) }
+                        .onFailure { android.util.Log.e(TAG, "Cannot seal the home of ${dir.name}", it) }
+                }
+            }
+        }.apply { name = "vault-recovery" }.start()
+    }
 
     fun runningIds(): List<String> = running.keys.toList()
 
@@ -58,6 +76,7 @@ class MachineRunner(
      * else the one saved when it last ran; null if there is none.
      */
     fun preview(id: String): ByteArray? {
+        if (running[id]?.locked == true) return null
         val s = session(id)
         if (s != null) DesktopPreview.capture(framebuffer(id, s), machineDir(id))?.let { return it }
         return DesktopPreview.saved(machineDir(id)).takeIf { it.exists() }?.readBytes()
@@ -75,6 +94,9 @@ class MachineRunner(
      * Starts the machine with a [width] x [height] desktop, shown [margin] pixels
      * away from the screen edges; throws if it cannot start. With [useGpu],
      * OpenGL runs on the phone's GPU (see GpuBridge), else on the CPU.
+     *
+     * An encrypted home is decrypted first, with [password] or, if null, the
+     * fingerprint / screen lock the user just gave (see HomeVault).
      */
     @Synchronized
     fun start(
@@ -84,12 +106,21 @@ class MachineRunner(
         margin: Int = 0,
         shareStorage: Boolean = false,
         useGpu: Boolean = true,
+        locked: Boolean = false,
+        password: String? = null,
     ) {
         MachineInstaller.validateId(id)
         if (running.containsKey(id)) return
         val installer = Virtola.installer(context)
         check(installer.isInstalled(id)) { "The machine is not set up yet." }
         check(!installer.isInstalling(id)) { "The machine is being set up." }
+        val encrypted = HomeVault.exists(machineDir(id))
+        if (encrypted) {
+            val key = homeKey(id, password)
+            HomeVault.unseal(id, machineDir(id), runtime.rootfsDir(id), key)
+        }
+        // A picture of a screen that is now protected must not stay around.
+        if (locked || encrypted) DesktopPreview.saved(machineDir(id)).delete()
 
         ensureBootScript(runtime.rootfsDir(id))
         GuestFiles.install(context, runtime.rootfsDir(id))
@@ -127,6 +158,7 @@ class MachineRunner(
         } catch (e: Exception) {
             gpu?.close()
             serial.close()
+            if (encrypted) runCatching { HomeVault.seal(id, machineDir(id), runtime.rootfsDir(id)) }
             throw e
         }
         val entry = Running(
@@ -137,6 +169,7 @@ class MachineRunner(
             UsbBridge.start(context, id, runtime.rootfsDir(id)),
             gpu,
             serial,
+            locked || encrypted,
         )
         running[id] = entry
         emitStatus(id, running = true, session = session)
@@ -153,6 +186,13 @@ class MachineRunner(
             entry.usb.close()
             entry.gpu?.close()
             entry.serial.close()
+            if (HomeVault.exists(machineDir(id))) {
+                runCatching { HomeVault.seal(id, machineDir(id), runtime.rootfsDir(id)) }
+                    .onFailure {
+                        android.util.Log.e(TAG, "Cannot seal the home of $id", it)
+                        entry.failure = entry.failure ?: "The home folder could not be encrypted: ${it.message}"
+                    }
+            }
             val message = when {
                 entry.failure != null -> entry.failure
                 entry.stopRequested || code == 0 -> null
@@ -162,6 +202,7 @@ class MachineRunner(
             ContainerService.update(context)
             // The guest may have written files; measure the final size.
             Virtola.monitor(context).refreshDisk(id)
+            entry.ended.countDown()
         }.apply { name = "machine-$id" }.start()
     }
 
@@ -175,17 +216,59 @@ class MachineRunner(
         val entry = running[id] ?: return
         entry.stopRequested = true
         // The last picture of the desktop stays in the machine list.
-        runCatching { DesktopPreview.capture(framebuffer(id, entry.session), machineDir(id)) }
+        if (!entry.locked) runCatching { DesktopPreview.capture(framebuffer(id, entry.session), machineDir(id)) }
         val root = pidOf(entry.process)
         if (root == null) {
             entry.process.destroy()
-            entry.process.waitFor(5, TimeUnit.SECONDS)
-            return
+        } else {
+            guestProcesses(root).forEach { signal(it, OsConstants.SIGTERM) }
+            if (!entry.process.waitFor(5, TimeUnit.SECONDS)) {
+                (guestProcesses(root) + root).forEach { signal(it, OsConstants.SIGKILL) }
+            }
         }
-        guestProcesses(root).forEach { signal(it, OsConstants.SIGTERM) }
-        if (entry.process.waitFor(5, TimeUnit.SECONDS)) return
-        (guestProcesses(root) + root).forEach { signal(it, OsConstants.SIGKILL) }
-        entry.process.waitFor(5, TimeUnit.SECONDS)
+        // Until the home folder is encrypted again, the machine is stopping.
+        entry.ended.await(10, TimeUnit.MINUTES)
+    }
+
+    // --- Encrypted home (see HomeVault) -------------------------------------
+
+    fun isEncrypted(id: String) = HomeVault.exists(machineDir(id))
+    fun hasDeviceKey(id: String) = HomeVault.hasDeviceKey(machineDir(id))
+
+    /** Encrypts the home of a stopped machine; see HomeVault.create. */
+    @Synchronized
+    fun encryptHome(id: String, password: String, deviceAuth: Boolean) {
+        MachineInstaller.validateId(id)
+        check(!isRunning(id)) { "Stop the machine first." }
+        DesktopPreview.saved(machineDir(id)).delete()
+        HomeVault.create(id, machineDir(id), runtime.rootfsDir(id), password, deviceAuth)
+    }
+
+    /** Decrypts the home of a stopped machine for good. */
+    @Synchronized
+    fun decryptHome(id: String, password: String?) {
+        MachineInstaller.validateId(id)
+        check(!isRunning(id)) { "Stop the machine first." }
+        val key = homeKey(id, password)
+        HomeVault.remove(id, machineDir(id), runtime.rootfsDir(id), key)
+    }
+
+    /**
+     * Throws unless [password] (or, if null, the recent unlock) opens the
+     * home. The key is kept for a minute, for the start that usually follows;
+     * deriving it from a password takes seconds.
+     */
+    fun checkHomeKey(id: String, password: String?) {
+        checkedKeys[id] = HomeVault.privateKey(id, machineDir(id), password) to android.os.SystemClock.elapsedRealtime()
+    }
+
+    private val checkedKeys = ConcurrentHashMap<String, Pair<java.security.PrivateKey, Long>>()
+
+    private fun homeKey(id: String, password: String?): java.security.PrivateKey {
+        checkedKeys.remove(id)?.let { (key, at) ->
+            if (android.os.SystemClock.elapsedRealtime() - at < 60_000) return key
+        }
+        return HomeVault.privateKey(id, machineDir(id), password)
     }
 
     fun stopAll() = runningIds().forEach { stop(it) }
@@ -363,6 +446,7 @@ class MachineRunner(
     }.getOrDefault("")
 
     companion object {
+        private const val TAG = "VirtolaRunner"
         /**
          * Firefox's sandboxes rely on seccomp and namespaces, which do not work
          * under proot: its content processes crash and pages stay blank. Passed

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
@@ -12,13 +14,170 @@ class MachineListPage extends StatelessWidget {
   final MachineController controller;
 
   Future<void> _edit(BuildContext context, [Machine? machine]) async {
-    final result = await Navigator.of(context).push<Machine>(
+    if (machine != null &&
+        await _unlock(context, machine, 'Unlock to change "${machine.name}"') ==
+            null) {
+      return;
+    }
+    final deviceSecure = await controller.deviceSecure();
+    if (!context.mounted) return;
+    var result = await Navigator.of(context).push<Machine>(
       MaterialPageRoute(
-        builder: (_) =>
-            MachineEditPage(host: controller.hostInfo, machine: machine),
+        builder: (_) => MachineEditPage(
+          host: controller.hostInfo,
+          machine: machine,
+          deviceSecure: deviceSecure,
+          installed: machine != null && controller.isInstalled(machine),
+        ),
       ),
     );
-    if (result != null) await controller.save(result);
+    if (result == null || !context.mounted) return;
+    if (machine != null && result.encrypted != machine.encrypted) {
+      result = await _changeEncryption(context, machine, result);
+    }
+    await controller.save(result);
+  }
+
+  /// Encrypts or decrypts the home as [edited] asks; returns the machine as
+  /// it ends up.
+  Future<Machine> _changeEncryption(
+    BuildContext context,
+    Machine machine,
+    Machine edited,
+  ) async {
+    final messenger = ScaffoldMessenger.of(context);
+    if (edited.encrypted) {
+      final password = await showDialog<String>(
+        context: context,
+        builder: (_) => const _NewPasswordDialog(),
+      );
+      if (password == null || !context.mounted) {
+        return edited.copyWith(encrypted: false);
+      }
+      // Lets the Keystore key be made, for unlocking without the password.
+      final deviceAuth =
+          await controller.deviceSecure() &&
+          await controller.authenticate(
+            'Unlock with fingerprint or screen lock too',
+            subtitle: 'Cancel to use only the password.',
+          );
+      if (!context.mounted) return edited.copyWith(encrypted: false);
+      final error = await _withProgress(
+        context,
+        'Encrypting the home folder ...',
+        () => controller.encryptHome(machine, password, deviceAuth: deviceAuth),
+      );
+      if (error == null) return edited;
+      messenger.showSnackBar(SnackBar(content: Text(error)));
+      return edited.copyWith(encrypted: false);
+    }
+    final unlock = await _unlock(
+      context,
+      machine,
+      'Unlock to decrypt "${machine.name}"',
+      needKey: true,
+    );
+    if (unlock == null || !context.mounted) {
+      return edited.copyWith(encrypted: true);
+    }
+    final error = await _withProgress(
+      context,
+      'Decrypting the home folder ...',
+      () => controller.decryptHome(machine, password: unlock.password),
+    );
+    if (error == null) return edited;
+    messenger.showSnackBar(SnackBar(content: Text(error)));
+    return edited.copyWith(encrypted: true);
+  }
+
+  /// Asks to unlock a protected machine: fingerprint, face or screen lock,
+  /// or the password of an encrypted home. Null if the user did not. With
+  /// [needKey], an encrypted home must be opened now (not just recently).
+  Future<_Unlock?> _unlock(
+    BuildContext context,
+    Machine m,
+    String title, {
+    bool needKey = false,
+  }) async {
+    if (!m.protected) return const _Unlock();
+    if (!needKey && controller.unlockedRecently(m)) return const _Unlock();
+    final secure = await controller.deviceSecure();
+    if (!m.encrypted || !needKey) {
+      // Opening, changing or deleting needs the user, not the key: the
+      // screen lock is enough, the password the way out for encrypted homes.
+      if (secure) {
+        if (await controller.authenticate(
+          title,
+          subtitle: m.encrypted ? 'Cancel to use the password.' : null,
+        )) {
+          controller.markUnlocked(m);
+          return const _Unlock();
+        }
+        if (!m.encrypted) return null;
+      } else if (!m.encrypted) {
+        // Without a screen lock there is nothing left to check against.
+        return const _Unlock();
+      }
+    } else if (secure && await controller.hasDeviceKey(m)) {
+      if (await controller.authenticate(
+        title,
+        subtitle: 'Cancel to use the password.',
+      )) {
+        if (await controller.checkHomeKey(m) == null) {
+          controller.markUnlocked(m);
+          return const _Unlock();
+        }
+        // The Keystore copy no longer works (screen lock changed).
+      }
+    }
+    String? error;
+    while (true) {
+      if (!context.mounted) return null;
+      final password = await showDialog<String>(
+        context: context,
+        builder: (_) => _PasswordDialog(title: title, error: error),
+      );
+      if (password == null) return null;
+      final code = await controller.checkHomeKey(m, password: password);
+      if (code == null) {
+        controller.markUnlocked(m);
+        return _Unlock(password: password);
+      }
+      error = code == 'WRONG_PASSWORD'
+          ? 'Wrong password.'
+          : 'Could not unlock ($code).';
+    }
+  }
+
+  Future<T> _withProgress<T>(
+    BuildContext context,
+    String text,
+    Future<T> Function() work,
+  ) async {
+    final navigator = Navigator.of(context, rootNavigator: true);
+    unawaited(
+      showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => PopScope(
+          canPop: false,
+          child: AlertDialog(
+            content: Row(
+              children: [
+                const CircularProgressIndicator(),
+                const SizedBox(width: 24),
+                Expanded(child: Text(text)),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    try {
+      return await work();
+    } finally {
+      navigator.pop();
+    }
   }
 
   Future<void> _delete(BuildContext context, Machine m) async {
@@ -42,6 +201,10 @@ class MachineListPage extends StatelessWidget {
       ),
     );
     if (ok != true || !context.mounted) return;
+    if (await _unlock(context, m, 'Unlock to delete "${m.name}"') == null ||
+        !context.mounted) {
+      return;
+    }
     final messenger = ScaffoldMessenger.of(context);
     final error = await controller.delete(m);
     if (error != null) messenger.showSnackBar(SnackBar(content: Text(error)));
@@ -54,6 +217,10 @@ class MachineListPage extends StatelessWidget {
   }
 
   Future<void> _open(BuildContext context, Machine m) async {
+    if (await _unlock(context, m, 'Unlock "${m.name}"') == null ||
+        !context.mounted) {
+      return;
+    }
     final messenger = ScaffoldMessenger.of(context);
     final error = await controller.openDesktop(m);
     if (error != null) messenger.showSnackBar(SnackBar(content: Text(error)));
@@ -66,9 +233,20 @@ class MachineListPage extends StatelessWidget {
       if (!await _checkChildProcessLimit(context) || !context.mounted) return;
       if (!await _checkStorageAccess(context, m) || !context.mounted) return;
     }
+    String? password;
+    if (!wasRunning) {
+      final unlock = await _unlock(
+        context,
+        m,
+        'Unlock to start "${m.name}"',
+        needKey: true,
+      );
+      if (unlock == null || !context.mounted) return;
+      password = unlock.password;
+    }
     final error = wasRunning
         ? await controller.stop(m)
-        : await controller.start(m);
+        : await controller.start(m, password: password);
     if (error != null) {
       messenger.showSnackBar(SnackBar(content: Text(error)));
     } else if (!wasRunning && context.mounted) {
@@ -274,7 +452,25 @@ class _MachineCard extends StatelessWidget {
     final info = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(machine.name, style: theme.textTheme.titleLarge),
+        Row(
+          children: [
+            Flexible(
+              child: Text(machine.name, style: theme.textTheme.titleLarge),
+            ),
+            if (machine.protected) ...[
+              const SizedBox(width: 8),
+              Tooltip(
+                message: machine.encrypted
+                    ? 'Locked, home folder encrypted'
+                    : 'Locked',
+                child: Icon(
+                  machine.encrypted ? Icons.enhanced_encryption : Icons.lock,
+                  size: 20,
+                ),
+              ),
+            ],
+          ],
+        ),
         const SizedBox(height: 4),
         Text(
           '${machine.backend.label} · ${machine.cpuCores} cores · '
@@ -520,4 +716,140 @@ String _installText(InstallProgress p) {
     InstallPhase.done => 'Done',
     InstallPhase.error => 'Setup failed',
   };
+}
+
+/// How a protected machine was unlocked: [password] for an encrypted home
+/// opened with it, else null (fingerprint, face, screen lock or not needed).
+class _Unlock {
+  const _Unlock({this.password});
+
+  final String? password;
+}
+
+/// Asks for the password of an encrypted home.
+class _PasswordDialog extends StatefulWidget {
+  const _PasswordDialog({required this.title, this.error});
+
+  final String title;
+  final String? error;
+
+  @override
+  State<_PasswordDialog> createState() => _PasswordDialogState();
+}
+
+class _PasswordDialogState extends State<_PasswordDialog> {
+  final _password = TextEditingController();
+
+  @override
+  void dispose() {
+    _password.dispose();
+    super.dispose();
+  }
+
+  void _submit() => Navigator.pop(context, _password.text);
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    // Room for the keyboard in landscape.
+    scrollable: true,
+    icon: const Icon(Icons.enhanced_encryption),
+    title: Text(widget.title),
+    content: TextField(
+      controller: _password,
+      autofocus: true,
+      obscureText: true,
+      enableSuggestions: false,
+      autocorrect: false,
+      decoration: InputDecoration(
+        labelText: 'Password of the home folder',
+        errorText: widget.error,
+      ),
+      onSubmitted: (_) => _submit(),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Cancel'),
+      ),
+      FilledButton(onPressed: _submit, child: const Text('Unlock')),
+    ],
+  );
+}
+
+/// Asks for a new password for an encrypted home, twice.
+class _NewPasswordDialog extends StatefulWidget {
+  const _NewPasswordDialog();
+
+  @override
+  State<_NewPasswordDialog> createState() => _NewPasswordDialogState();
+}
+
+class _NewPasswordDialogState extends State<_NewPasswordDialog> {
+  static const _minLength = 6;
+  final _form = GlobalKey<FormState>();
+  final _password = TextEditingController();
+  final _repeat = TextEditingController();
+
+  @override
+  void dispose() {
+    _password.dispose();
+    _repeat.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    if (_form.currentState!.validate()) Navigator.pop(context, _password.text);
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    // Room for the keyboard in landscape.
+    scrollable: true,
+    icon: const Icon(Icons.enhanced_encryption),
+    title: const Text('Encrypt home folder'),
+    content: Form(
+      key: _form,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Text(
+            'Choose a password for the home folder. Keep it safe: if it is '
+            'lost and fingerprint or screen lock unlocking stops working '
+            '(for example after changing the screen lock), the files in the '
+            'home folder cannot be recovered.',
+          ),
+          const SizedBox(height: 16),
+          TextFormField(
+            controller: _password,
+            autofocus: true,
+            obscureText: true,
+            enableSuggestions: false,
+            autocorrect: false,
+            textInputAction: TextInputAction.next,
+            decoration: const InputDecoration(labelText: 'Password'),
+            validator: (v) => (v ?? '').length < _minLength
+                ? 'At least $_minLength characters.'
+                : null,
+          ),
+          TextFormField(
+            controller: _repeat,
+            obscureText: true,
+            enableSuggestions: false,
+            autocorrect: false,
+            decoration: const InputDecoration(labelText: 'Repeat password'),
+            validator: (v) =>
+                v != _password.text ? 'The passwords differ.' : null,
+            onFieldSubmitted: (_) => _submit(),
+          ),
+        ],
+      ),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Cancel'),
+      ),
+      FilledButton(onPressed: _submit, child: const Text('Encrypt')),
+    ],
+  );
 }

@@ -68,6 +68,7 @@ class MainActivity : FlutterActivity() {
                             MachineInstaller.validateId(id)
                             check(!runner.isRunning(id)) { "Stop the machine first." }
                             installer.delete(id)
+                            HomeVault.deleteDeviceKey(id)
                         }
                         main.post {
                             r.onSuccess { result.success(null) }
@@ -76,6 +77,32 @@ class MainActivity : FlutterActivity() {
                     }.start()
                 }
                 "sessions" -> result.success(runner.sessions())
+                "deviceSecure" -> result.success(UserAuth.deviceSecure(this))
+                "authenticate" -> UserAuth.authenticate(
+                    this,
+                    call.argument<String>("title") ?: "Unlock",
+                    call.argument<String>("subtitle"),
+                ) { result.success(it) }
+                "homeInfo" -> {
+                    val id = call.argument<String>("id")!!
+                    MachineInstaller.validateId(id)
+                    result.success(mapOf("encrypted" to runner.isEncrypted(id), "deviceKey" to runner.hasDeviceKey(id)))
+                }
+                "encryptHome" -> {
+                    val id = call.argument<String>("id")!!
+                    val password = call.argument<String>("password")!!
+                    val deviceAuth = call.argument<Boolean>("deviceAuth") ?: false
+                    background(result) { runner.encryptHome(id, password, deviceAuth) }
+                }
+                "decryptHome" -> {
+                    val id = call.argument<String>("id")!!
+                    background(result) { runner.decryptHome(id, call.argument<String>("password")) }
+                }
+                "checkHomeKey" -> {
+                    val id = call.argument<String>("id")!!
+                    MachineInstaller.validateId(id)
+                    background(result) { runner.checkHomeKey(id, call.argument<String>("password")) }
+                }
                 "preview" -> {
                     val id = call.argument<String>("id")!!
                     if (runCatching { MachineInstaller.validateId(id) }.isFailure) {
@@ -104,7 +131,9 @@ class MainActivity : FlutterActivity() {
                         val (w, h) = desktopSize(margin)
                         val share = call.argument<Boolean>("shareStorage") ?: false
                         val gpu = call.argument<Boolean>("useGpu") ?: true
-                        background(result) { runner.start(id, w, h, margin, share, gpu) }
+                        val locked = call.argument<Boolean>("locked") ?: false
+                        val password = call.argument<String>("password")
+                        background(result) { runner.start(id, w, h, margin, share, gpu, locked, password) }
                     }
                 }
                 "openDesktop" -> {
@@ -114,7 +143,8 @@ class MainActivity : FlutterActivity() {
                     } else {
                         startActivity(
                             android.content.Intent(this, DesktopActivity::class.java)
-                                .putExtra(DesktopActivity.EXTRA_MACHINE, id),
+                                .putExtra(DesktopActivity.EXTRA_MACHINE, id)
+                                .putExtra(DesktopActivity.EXTRA_LOCKED, call.argument<Boolean>("locked") ?: false),
                         )
                         result.success(null)
                     }
@@ -258,9 +288,19 @@ class MainActivity : FlutterActivity() {
         val r = runCatching(work)
         main.post {
             r.onSuccess { result.success(null) }
-                .onFailure { result.error("FAILED", it.message ?: it.javaClass.simpleName, null) }
+                .onFailure {
+                    val code = (it as? HomeVault.VaultException)?.code ?: "FAILED"
+                    result.error(code, it.message ?: it.javaClass.simpleName, null)
+                }
         }
     }.start()
+
+    @Deprecated("Needed for the screen lock prompt before Android 11")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
+        if (UserAuth.onActivityResult(requestCode, resultCode)) return
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+    }
 
     override fun onRequestPermissionsResult(
         requestCode: Int,

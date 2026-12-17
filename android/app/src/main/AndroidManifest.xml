@@ -16,6 +16,8 @@
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Locked machines open with fingerprint or face. -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <!-- The phone's shared storage is mounted into machines as a folder; a
          path-based mount needs "All files access" (SAF has no paths). -->
     <uses-permission
@@ -30,7 +32,11 @@
     <application
         android:label="Virtola"
         android:name="${applicationName}"
-        android:icon="@mipmap/ic_launcher">
+        android:icon="@mipmap/ic_launcher"
+        android:allowBackup="false"
+        android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        tools:targetApi="s">
         <activity
             android:name=".MainActivity"
             android:exported="true"
