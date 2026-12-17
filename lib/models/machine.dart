@@ -21,6 +21,24 @@ enum MachineBackend {
   };
 }
 
+/// Free space around the desktop, so panels and menus stay clear of rounded
+/// screen corners. Takes effect when the machine starts.
+enum ScreenMargin {
+  auto,
+  none,
+  small,
+  medium,
+  large;
+
+  String get label => switch (this) {
+    ScreenMargin.auto => 'Auto',
+    ScreenMargin.none => 'None',
+    ScreenMargin.small => 'Small',
+    ScreenMargin.medium => 'Medium',
+    ScreenMargin.large => 'Large',
+  };
+}
+
 enum MachineStatus { stopped, starting, running, stopping, error }
 
 /// Machine configuration. Immutable; change it via [copyWith].
@@ -33,6 +51,7 @@ class Machine {
     required this.ramMb,
     required this.diskGb,
     required this.createdAt,
+    this.screenMargin = ScreenMargin.auto,
   });
 
   final String id;
@@ -42,6 +61,7 @@ class Machine {
   final int ramMb;
   final int diskGb;
   final DateTime createdAt;
+  final ScreenMargin screenMargin;
 
   Machine copyWith({
     String? name,
@@ -49,6 +69,7 @@ class Machine {
     int? cpuCores,
     int? ramMb,
     int? diskGb,
+    ScreenMargin? screenMargin,
   }) => Machine(
     id: id,
     name: name ?? this.name,
@@ -57,6 +78,7 @@ class Machine {
     ramMb: ramMb ?? this.ramMb,
     diskGb: diskGb ?? this.diskGb,
     createdAt: createdAt,
+    screenMargin: screenMargin ?? this.screenMargin,
   );
 
   Map<String, Object?> toJson() => {
@@ -67,6 +89,7 @@ class Machine {
     'ramMb': ramMb,
     'diskGb': diskGb,
     'createdAt': createdAt.toIso8601String(),
+    'screenMargin': screenMargin.name,
   };
 
   factory Machine.fromJson(Map<String, Object?> json) => Machine(
@@ -77,5 +100,9 @@ class Machine {
     ramMb: json['ramMb'] as int,
     diskGb: json['diskGb'] as int,
     createdAt: DateTime.parse(json['createdAt'] as String),
+    // Missing in machines saved by older versions.
+    screenMargin:
+        ScreenMargin.values.asNameMap()[json['screenMargin']] ??
+        ScreenMargin.auto,
   );
 }

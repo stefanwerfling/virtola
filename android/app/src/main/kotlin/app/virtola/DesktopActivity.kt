@@ -214,7 +214,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
 
             val canvas = runCatching { h.lockHardwareCanvas() }.getOrNull() ?: continue
             try {
-                dst = fitRect(fb.width, fb.height, canvas.width, canvas.height)
+                dst = fitRect(fb.width, fb.height, canvas.width, canvas.height, session.margin)
                 canvas.drawColor(Color.BLACK)
                 canvas.drawBitmap(bitmap, null, dst, paint)
             } finally {
@@ -223,8 +223,11 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun fitRect(w: Int, h: Int, viewW: Int, viewH: Int): Rect {
-        val scale = minOf(viewW.toFloat() / w, viewH.toFloat() / h)
+    /** Largest rect of [w] x [h]'s aspect ratio, centered, [margin] away from the edges. */
+    private fun fitRect(w: Int, h: Int, viewW: Int, viewH: Int, margin: Int): Rect {
+        // An external display (DeX) may be smaller than the margin assumes.
+        val m = margin.coerceAtMost(minOf(viewW, viewH) / 8)
+        val scale = minOf((viewW - 2 * m).toFloat() / w, (viewH - 2 * m).toFloat() / h)
         val dw = (w * scale).toInt()
         val dh = (h * scale).toInt()
         val left = (viewW - dw) / 2

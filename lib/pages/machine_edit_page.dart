@@ -22,6 +22,7 @@ class _MachineEditPageState extends State<MachineEditPage> {
   late int _cpu;
   late int _ramMb;
   late int _diskGb;
+  late ScreenMargin _screenMargin;
 
   bool get _isNew => widget.machine == null;
 
@@ -46,6 +47,7 @@ class _MachineEditPageState extends State<MachineEditPage> {
     _cpu = (m?.cpuCores ?? (_maxCpu / 2).ceil()).clamp(1, _maxCpu);
     _ramMb = (m?.ramMb ?? 4096).clamp(1024, _maxRamMb);
     _diskGb = (m?.diskGb ?? 16).clamp(_minDiskGb, _maxDiskGb);
+    _screenMargin = m?.screenMargin ?? ScreenMargin.auto;
   }
 
   @override
@@ -74,6 +76,7 @@ class _MachineEditPageState extends State<MachineEditPage> {
         cpuCores: _cpu,
         ramMb: _ramMb,
         diskGb: _diskGb,
+        screenMargin: _screenMargin,
       ),
     );
   }
@@ -93,82 +96,108 @@ class _MachineEditPageState extends State<MachineEditPage> {
           const SizedBox(width: 12),
         ],
       ),
-      body: Form(
-        key: _formKey,
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 720),
-            child: ListView(
-              padding: const EdgeInsets.all(16),
-              children: [
-                TextFormField(
-                  controller: _name,
-                  autofocus: _isNew,
-                  decoration: const InputDecoration(
-                    labelText: 'Name',
-                    border: OutlineInputBorder(),
+      body: SafeArea(
+        top: false,
+        child: Form(
+          key: _formKey,
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 720),
+              child: ListView(
+                padding: const EdgeInsets.all(16),
+                children: [
+                  TextFormField(
+                    controller: _name,
+                    autofocus: _isNew,
+                    decoration: const InputDecoration(
+                      labelText: 'Name',
+                      border: OutlineInputBorder(),
+                    ),
+                    validator: (v) => (v == null || v.trim().isEmpty)
+                        ? 'Please enter a name'
+                        : null,
                   ),
-                  validator: (v) => (v == null || v.trim().isEmpty)
-                      ? 'Please enter a name'
-                      : null,
-                ),
-                const SizedBox(height: 24),
-                Text('Type', style: theme.textTheme.titleMedium),
-                const SizedBox(height: 8),
-                SegmentedButton<MachineBackend>(
-                  segments: [
-                    for (final b in MachineBackend.values)
-                      ButtonSegment(value: b, label: Text(b.label)),
-                  ],
-                  selected: {_backend},
-                  onSelectionChanged: _isNew
-                      ? (s) => setState(() => _backend = s.first)
-                      : null,
-                ),
-                const SizedBox(height: 8),
-                Text(_backend.description, style: theme.textTheme.bodySmall),
-                if (!_isNew)
+                  const SizedBox(height: 24),
+                  Text('Type', style: theme.textTheme.titleMedium),
+                  const SizedBox(height: 8),
+                  SegmentedButton<MachineBackend>(
+                    segments: [
+                      for (final b in MachineBackend.values)
+                        ButtonSegment(value: b, label: Text(b.label)),
+                    ],
+                    selected: {_backend},
+                    onSelectionChanged: _isNew
+                        ? (s) => setState(() => _backend = s.first)
+                        : null,
+                  ),
+                  const SizedBox(height: 8),
+                  Text(_backend.description, style: theme.textTheme.bodySmall),
+                  if (!_isNew)
+                    Text(
+                      'The type cannot be changed after creation.',
+                      style: theme.textTheme.bodySmall,
+                    ),
+                  const SizedBox(height: 24),
+                  _SliderTile(
+                    label: 'CPU cores',
+                    valueText: '$_cpu of $_maxCpu',
+                    value: _cpu.toDouble(),
+                    min: 1,
+                    max: _maxCpu.toDouble(),
+                    divisions: _maxCpu > 1 ? _maxCpu - 1 : null,
+                    onChanged: (v) => setState(() => _cpu = v.round()),
+                  ),
+                  _SliderTile(
+                    label: 'Memory',
+                    valueText: '${(_ramMb / 1024).toStringAsFixed(1)} GB',
+                    value: _ramMb.toDouble(),
+                    min: 1024,
+                    max: _maxRamMb.toDouble(),
+                    divisions: _maxRamMb > 1024
+                        ? (_maxRamMb - 1024) ~/ 512
+                        : null,
+                    onChanged: (v) => setState(() => _ramMb = v.round()),
+                    hint: _backend == MachineBackend.container
+                        ? 'Container mode: guideline only (monitored).'
+                        : null,
+                  ),
+                  _SliderTile(
+                    label: 'Disk space',
+                    valueText: '$_diskGb GB',
+                    value: _diskGb.toDouble(),
+                    min: _minDiskGb.toDouble(),
+                    max: _maxDiskGb.toDouble(),
+                    divisions: _maxDiskGb - _minDiskGb,
+                    onChanged: (v) => setState(() => _diskGb = v.round()),
+                    hint:
+                        'Free on device: ${widget.host.freeStorageGb} GB'
+                        '${_isNew ? '' : ' - shrinking is not possible'}',
+                  ),
+                  const SizedBox(height: 8),
                   Text(
-                    'The type cannot be changed after creation.',
+                    'Screen edge margin',
+                    style: theme.textTheme.titleMedium,
+                  ),
+                  const SizedBox(height: 8),
+                  SegmentedButton<ScreenMargin>(
+                    showSelectedIcon: false,
+                    segments: [
+                      for (final m in ScreenMargin.values)
+                        ButtonSegment(value: m, label: Text(m.label)),
+                    ],
+                    selected: {_screenMargin},
+                    onSelectionChanged: (s) =>
+                        setState(() => _screenMargin = s.first),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    'Space kept free around the desktop, so the panel is not '
+                    'hidden under rounded screen corners. Auto follows the '
+                    "screen's corners. Takes effect on the next start.",
                     style: theme.textTheme.bodySmall,
                   ),
-                const SizedBox(height: 24),
-                _SliderTile(
-                  label: 'CPU cores',
-                  valueText: '$_cpu of $_maxCpu',
-                  value: _cpu.toDouble(),
-                  min: 1,
-                  max: _maxCpu.toDouble(),
-                  divisions: _maxCpu > 1 ? _maxCpu - 1 : null,
-                  onChanged: (v) => setState(() => _cpu = v.round()),
-                ),
-                _SliderTile(
-                  label: 'Memory',
-                  valueText: '${(_ramMb / 1024).toStringAsFixed(1)} GB',
-                  value: _ramMb.toDouble(),
-                  min: 1024,
-                  max: _maxRamMb.toDouble(),
-                  divisions: _maxRamMb > 1024
-                      ? (_maxRamMb - 1024) ~/ 512
-                      : null,
-                  onChanged: (v) => setState(() => _ramMb = v.round()),
-                  hint: _backend == MachineBackend.container
-                      ? 'Container mode: guideline only (monitored).'
-                      : null,
-                ),
-                _SliderTile(
-                  label: 'Disk space',
-                  valueText: '$_diskGb GB',
-                  value: _diskGb.toDouble(),
-                  min: _minDiskGb.toDouble(),
-                  max: _maxDiskGb.toDouble(),
-                  divisions: _maxDiskGb - _minDiskGb,
-                  onChanged: (v) => setState(() => _diskGb = v.round()),
-                  hint:
-                      'Free on device: ${widget.host.freeStorageGb} GB'
-                      '${_isNew ? '' : ' - shrinking is not possible'}',
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),

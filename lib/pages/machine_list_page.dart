@@ -80,43 +80,48 @@ class MachineListPage extends StatelessWidget {
         icon: const Icon(Icons.add),
         label: const Text('New machine'),
       ),
-      body: ListenableBuilder(
-        listenable: controller,
-        builder: (context, _) {
-          if (!controller.loaded) {
-            return const Center(child: CircularProgressIndicator());
-          }
-          final machines = controller.machines;
-          if (machines.isEmpty) {
-            return const Center(
-              child: Text(
-                'No machines yet.\n'
-                'Tap "New machine" to get started.',
-                textAlign: TextAlign.center,
-              ),
-            );
-          }
-          return ListView(
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 96),
-            children: [
-              for (final m in machines)
-                _MachineCard(
-                  machine: m,
-                  status: controller.statusOf(m),
-                  installed: controller.isInstalled(m),
-                  error: controller.errorOf(m),
-                  install: controller.installProgressOf(m),
-                  onInstall: () => _install(context, m),
-                  onToggle: () => _toggle(context, m),
-                  onOpen: controller.sessionOf(m) == null
-                      ? null
-                      : () => _open(context, m),
-                  onEdit: () => _edit(context, m),
-                  onDelete: () => _delete(context, m),
+      // Android 15 draws edge to edge: keep the cards clear of the
+      // navigation bar (at the side in landscape) and the display cutout.
+      body: SafeArea(
+        top: false,
+        child: ListenableBuilder(
+          listenable: controller,
+          builder: (context, _) {
+            if (!controller.loaded) {
+              return const Center(child: CircularProgressIndicator());
+            }
+            final machines = controller.machines;
+            if (machines.isEmpty) {
+              return const Center(
+                child: Text(
+                  'No machines yet.\n'
+                  'Tap "New machine" to get started.',
+                  textAlign: TextAlign.center,
                 ),
-            ],
-          );
-        },
+              );
+            }
+            return ListView(
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 96),
+              children: [
+                for (final m in machines)
+                  _MachineCard(
+                    machine: m,
+                    status: controller.statusOf(m),
+                    installed: controller.isInstalled(m),
+                    error: controller.errorOf(m),
+                    install: controller.installProgressOf(m),
+                    onInstall: () => _install(context, m),
+                    onToggle: () => _toggle(context, m),
+                    onOpen: controller.sessionOf(m) == null
+                        ? null
+                        : () => _open(context, m),
+                    onEdit: () => _edit(context, m),
+                    onDelete: () => _delete(context, m),
+                  ),
+              ],
+            );
+          },
+        ),
       ),
     );
   }

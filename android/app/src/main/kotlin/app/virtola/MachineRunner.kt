@@ -16,8 +16,12 @@ class MachineRunner(
     private val runtime: ContainerRuntime,
 ) {
     /** A running machine's X display (Xvfb inside the container). */
-    data class Session(val display: Int, val width: Int, val height: Int) {
-        fun toMap() = mapOf("display" to display, "width" to width, "height" to height)
+    /**
+     * A running desktop: X [display] of [width] x [height] pixels, shown with
+     * [margin] device pixels of free space on every side of the screen.
+     */
+    data class Session(val display: Int, val width: Int, val height: Int, val margin: Int = 0) {
+        fun toMap() = mapOf("display" to display, "width" to width, "height" to height, "margin" to margin)
     }
 
     private class Running(
@@ -49,9 +53,12 @@ class MachineRunner(
     fun framebuffer(id: String, s: Session) =
         File(runtime.rootfsDir(id), "tmp/virtola-fb/${s.display}/Xvfb_screen0")
 
-    /** Starts the machine with a [width] x [height] desktop; throws if it cannot start. */
+    /**
+     * Starts the machine with a [width] x [height] desktop, shown [margin] pixels
+     * away from the screen edges; throws if it cannot start.
+     */
     @Synchronized
-    fun start(id: String, width: Int, height: Int) {
+    fun start(id: String, width: Int, height: Int, margin: Int = 0) {
         MachineInstaller.validateId(id)
         if (running.containsKey(id)) return
         val installer = Virtola.installer(context)
@@ -63,7 +70,12 @@ class MachineRunner(
         trimLog(log)
         log.appendText("\n$START_MARKER ${java.util.Date()} ---\n")
 
-        val session = Session(freeDisplay(), width.coerceIn(640, 7680), height.coerceIn(480, 4320))
+        val session = Session(
+            freeDisplay(),
+            width.coerceIn(640, 7680),
+            height.coerceIn(480, 4320),
+            margin.coerceAtLeast(0),
+        )
         val process = runtime.startProcess(
             id,
             "exec /bin/sh $BOOT_SCRIPT",

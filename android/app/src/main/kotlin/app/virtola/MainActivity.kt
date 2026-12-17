@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.StatFs
 import android.util.Log
+import android.view.RoundedCorner
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -54,8 +55,9 @@ class MainActivity : FlutterActivity() {
                         result.error("NOT_SUPPORTED", "Virtual machines are not supported yet.", null)
                     } else {
                         requestNotificationPermission()
-                        val (w, h) = desktopSize()
-                        background(result) { runner.start(id, w, h) }
+                        val margin = screenMargin(call.argument<String>("screenMargin"))
+                        val (w, h) = desktopSize(margin)
+                        background(result) { runner.start(id, w, h, margin) }
                     }
                 }
                 "openDesktop" -> {
@@ -97,18 +99,61 @@ class MainActivity : FlutterActivity() {
      * dense phone screens it is scaled down to about 720 lines so text stays
      * readable; DeX monitors (low density) stay 1:1.
      */
-    private fun desktopSize(): Pair<Int, Int> {
+    private fun desktopSize(margin: Int): Pair<Int, Int> {
         val metrics = resources.displayMetrics
         val (w, h) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             windowManager.maximumWindowMetrics.bounds.let { it.width() to it.height() }
         } else {
             metrics.widthPixels to metrics.heightPixels
         }
-        val long = maxOf(w, h)
-        val short = minOf(w, h)
+        // The margin is kept free on every side, so the X screen is smaller.
+        val long = maxOf(w, h) - 2 * margin
+        val short = minOf(w, h) - 2 * margin
         val scale = if (metrics.density >= 2f) (short / 720f).coerceIn(1f, 2f) else 1f
         // Even sizes keep the framebuffer lines aligned.
         return ((long / scale).toInt() and 1.inv()) to ((short / scale).toInt() and 1.inv())
+    }
+
+    /**
+     * Free space around the desktop in device pixels, so that panels and
+     * menus do not end up under rounded screen corners. "auto" keeps the
+     * corners' curve clear (nothing on displays with square corners).
+     */
+    private fun screenMargin(setting: String?): Int {
+        val density = resources.displayMetrics.density
+        return when (setting) {
+            "none" -> 0
+            "small" -> (12 * density).toInt()
+            "medium" -> (24 * density).toInt()
+            "large" -> (40 * density).toInt()
+            else -> autoScreenMargin()
+        }
+    }
+
+    private fun autoScreenMargin(): Int {
+        val metrics = resources.displayMetrics
+        // Phones have rounded corners even when they do not report them
+        // (Samsung reports radius 0); external monitors (DeX) are square.
+        @Suppress("DEPRECATION")
+        val displayId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display?.displayId
+        } else {
+            windowManager.defaultDisplay.displayId
+        }
+        val builtInPhoneScreen =
+            displayId == android.view.Display.DEFAULT_DISPLAY && metrics.density >= 2f
+        val fallback = if (builtInPhoneScreen) (16 * metrics.density).toInt() else 0
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return fallback
+        val insets = window.decorView.rootWindowInsets ?: return fallback
+        val radius = listOf(
+            RoundedCorner.POSITION_TOP_LEFT,
+            RoundedCorner.POSITION_TOP_RIGHT,
+            RoundedCorner.POSITION_BOTTOM_LEFT,
+            RoundedCorner.POSITION_BOTTOM_RIGHT,
+        ).maxOf { insets.getRoundedCorner(it)?.radius ?: 0 }
+        if (radius == 0) return fallback
+        // A square inset by 1 - 1/sqrt(2) of the radius touches the curve.
+        return (radius * 0.3f).toInt()
     }
 
     /** Runs [work] off the UI thread and answers [result] on it. */

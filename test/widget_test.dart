@@ -34,6 +34,13 @@ void main() {
     expect(copy.toJson(), sample.toJson());
   });
 
+  test('Screen margin survives JSON and defaults for older machines', () {
+    final json = sample.copyWith(screenMargin: ScreenMargin.large).toJson();
+    expect(Machine.fromJson(json).screenMargin, ScreenMargin.large);
+    final old = sample.toJson()..remove('screenMargin');
+    expect(Machine.fromJson(old).screenMargin, ScreenMargin.auto);
+  });
+
   test('Repository saves and loads', () async {
     expect(await repo.loadAll(), isEmpty);
     await repo.saveAll([sample]);
