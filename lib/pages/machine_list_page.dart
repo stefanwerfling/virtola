@@ -52,14 +52,22 @@ class MachineListPage extends StatelessWidget {
     if (error != null) messenger.showSnackBar(SnackBar(content: Text(error)));
   }
 
+  Future<void> _open(BuildContext context, Machine m) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final error = await controller.openDesktop(m);
+    if (error != null) messenger.showSnackBar(SnackBar(content: Text(error)));
+  }
+
   Future<void> _toggle(BuildContext context, Machine m) async {
     final messenger = ScaffoldMessenger.of(context);
-    final running = controller.statusOf(m) == MachineStatus.running;
-    final error = running
+    final wasRunning = controller.statusOf(m) == MachineStatus.running;
+    final error = wasRunning
         ? await controller.stop(m)
         : await controller.start(m);
     if (error != null) {
       messenger.showSnackBar(SnackBar(content: Text(error)));
+    } else if (!wasRunning && context.mounted) {
+      _open(context, m);
     }
   }
 
@@ -100,6 +108,9 @@ class MachineListPage extends StatelessWidget {
                   install: controller.installProgressOf(m),
                   onInstall: () => _install(context, m),
                   onToggle: () => _toggle(context, m),
+                  onOpen: controller.sessionOf(m) == null
+                      ? null
+                      : () => _open(context, m),
                   onEdit: () => _edit(context, m),
                   onDelete: () => _delete(context, m),
                 ),
@@ -120,6 +131,7 @@ class _MachineCard extends StatelessWidget {
     required this.install,
     required this.onInstall,
     required this.onToggle,
+    required this.onOpen,
     required this.onEdit,
     required this.onDelete,
   });
@@ -131,6 +143,7 @@ class _MachineCard extends StatelessWidget {
   final InstallProgress? install;
   final VoidCallback onInstall;
   final VoidCallback onToggle;
+  final VoidCallback? onOpen;
   final VoidCallback onEdit;
   final VoidCallback onDelete;
 
@@ -197,6 +210,14 @@ class _MachineCard extends StatelessWidget {
           icon: const Icon(Icons.delete_outline),
         ),
         const SizedBox(width: 8),
+        if (running && onOpen != null) ...[
+          FilledButton.tonalIcon(
+            onPressed: onOpen,
+            icon: const Icon(Icons.desktop_windows_outlined),
+            label: const Text('Open'),
+          ),
+          const SizedBox(width: 8),
+        ],
         if (installed)
           FilledButton.icon(
             onPressed: busy ? null : onToggle,
@@ -263,6 +284,8 @@ String _installText(InstallProgress p) {
     InstallPhase.verifying => 'Verifying download ...',
     InstallPhase.extracting => 'Extracting$percent',
     InstallPhase.configuring => 'Configuring ...',
+    InstallPhase.provisioning =>
+      'Installing desktop: ${p.message ?? '...'}$percent',
     InstallPhase.done => 'Done',
     InstallPhase.error => 'Setup failed',
   };

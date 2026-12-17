@@ -42,22 +42,36 @@ class ContainerRuntime(private val context: Context) {
     }
 
     /** Runs [command] with /bin/sh -c inside the machine's root filesystem. */
-    fun exec(machineId: String, command: String, timeoutMinutes: Long = 5): Result =
-        run(containerCommand(machineId, command), timeoutMinutes)
+    fun exec(
+        machineId: String,
+        command: String,
+        timeoutMinutes: Long = 5,
+        env: Map<String, String> = emptyMap(),
+        onLine: (String) -> Unit = {},
+    ): Result = run(containerCommand(machineId, command, env), timeoutMinutes, onLine = onLine)
 
     /**
      * Starts a long-running [command] inside the machine. Output goes to
      * [log]; the caller owns the returned process.
      */
-    fun startProcess(machineId: String, command: String, log: File): Process {
+    fun startProcess(
+        machineId: String,
+        command: String,
+        log: File,
+        env: Map<String, String> = emptyMap(),
+    ): Process {
         log.parentFile?.mkdirs()
-        return processBuilder(containerCommand(machineId, command))
+        return processBuilder(containerCommand(machineId, command, env))
             .redirectOutput(ProcessBuilder.Redirect.appendTo(log))
             .start()
             .also { it.outputStream.close() }
     }
 
-    private fun containerCommand(machineId: String, command: String): List<String> {
+    private fun containerCommand(
+        machineId: String,
+        command: String,
+        env: Map<String, String> = emptyMap(),
+    ): List<String> {
         MachineInstaller.validateId(machineId)
         return listOf(
             proot.path,
@@ -74,8 +88,7 @@ class ContainerRuntime(private val context: Context) {
             "LANG=C.UTF-8",
             "TERM=xterm-256color",
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-            "/bin/sh", "-c", command,
-        )
+        ) + env.map { (k, v) -> "$k=$v" } + listOf("/bin/sh", "-c", command)
     }
 
     private fun processBuilder(cmd: List<String>): ProcessBuilder {
@@ -95,13 +108,21 @@ class ContainerRuntime(private val context: Context) {
         cmd: List<String>,
         timeoutMinutes: Long,
         stdin: ((java.io.OutputStream) -> Unit)? = null,
+        onLine: (String) -> Unit = {},
     ): Result {
         val process = processBuilder(cmd)
             .start()
-        val output = StringBuilder()
+        // Only the tail is kept: provisioning prints many megabytes.
+        val output = ArrayDeque<String>()
         val reader = Thread {
             process.inputStream.bufferedReader().useLines { lines ->
-                lines.forEach { synchronized(output) { output.appendLine(it) } }
+                lines.forEach {
+                    synchronized(output) {
+                        output.addLast(it)
+                        if (output.size > MAX_OUTPUT_LINES) output.removeFirst()
+                    }
+                    onLine(it)
+                }
             }
         }.apply { start() }
         val writer = Thread {
@@ -113,6 +134,10 @@ class ContainerRuntime(private val context: Context) {
         writer.join(5000)
         reader.join(5000)
         val code = runCatching { process.exitValue() }.getOrDefault(-1)
-        return Result(code, synchronized(output) { output.toString() })
+        return Result(code, synchronized(output) { output.joinToString("\n") })
+    }
+
+    companion object {
+        private const val MAX_OUTPUT_LINES = 500
     }
 }

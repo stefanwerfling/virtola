@@ -1,0 +1,158 @@
+#!/bin/sh
+# Virtola desktop provisioning. Runs inside the container as (fake) root.
+# Idempotent: safe to run again after a failure.
+#
+# Environment (set by MachineInstaller):
+#   VIRTOLA_LOCALE   e.g. de_DE.UTF-8
+#   VIRTOLA_TZ       e.g. Europe/Berlin
+#   VIRTOLA_USER     desktop user name
+set -eu
+
+LOCALE="${VIRTOLA_LOCALE:-en_US.UTF-8}"
+TZ_NAME="${VIRTOLA_TZ:-UTC}"
+USER_NAME="${VIRTOLA_USER:-dev}"
+
+export DEBIAN_FRONTEND=noninteractive
+APT="apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
+
+step() { echo "VIRTOLA_STEP $*"; }
+
+step "Updating package lists"
+apt-get update
+
+step "Upgrading the system"
+$APT full-upgrade
+
+step "Installing base packages"
+$APT install sudo locales tzdata ca-certificates curl wget unzip xz-utils \
+    dbus-x11 x11-xkb-utils x11-xserver-utils xdg-utils \
+    fonts-dejavu fonts-noto-core nano
+
+step "Setting language and time zone"
+if ! grep -q "^${LOCALE} " /etc/locale.gen 2>/dev/null; then
+    sed -i "s/^# *\(${LOCALE} \)/\1/" /etc/locale.gen
+    grep -q "^${LOCALE} " /etc/locale.gen || echo "${LOCALE} UTF-8" >> /etc/locale.gen
+fi
+locale-gen
+update-locale LANG="$LOCALE"
+if [ -e "/usr/share/zoneinfo/$TZ_NAME" ]; then
+    ln -sf "/usr/share/zoneinfo/$TZ_NAME" /etc/localtime
+    echo "$TZ_NAME" > /etc/timezone
+fi
+
+step "Creating user $USER_NAME"
+if ! id "$USER_NAME" >/dev/null 2>&1; then
+    useradd -m -s /bin/bash -G sudo "$USER_NAME"
+    passwd -d "$USER_NAME"
+fi
+echo "$USER_NAME ALL=(ALL) NOPASSWD:ALL" > "/etc/sudoers.d/$USER_NAME"
+chmod 440 "/etc/sudoers.d/$USER_NAME"
+
+step "Installing the desktop"
+$APT install cinnamon-core nemo xfce4-terminal firefox-esr xvfb
+
+# Machines set up with Virtola 0.1 used VNC; the display now goes through Xvfb.
+$APT purge tigervnc-standalone-server tigervnc-tools novnc python3-websockify \
+    2>/dev/null || true
+$APT autoremove
+
+# Mint themes are architecture independent (_all.deb), straight from Linux Mint.
+install_mint_pkg() {
+    name="$1"
+    base="http://packages.linuxmint.com/pool/main/m/$name/"
+    deb="$(curl -fsSL "$base" | grep -o "${name}_[^\"]*_all\.deb" | sort -uV | tail -1)" || true
+    if [ -z "$deb" ]; then
+        echo "warning: $name not found"
+        return 0
+    fi
+    curl -fsSL -o "/tmp/$deb" "$base$deb"
+    $APT install "/tmp/$deb" || echo "warning: $name could not be installed"
+    rm -f "/tmp/$deb"
+}
+
+step "Installing Mint themes"
+install_mint_pkg mint-x-icons
+install_mint_pkg mint-y-icons
+install_mint_pkg mint-themes
+
+step "Configuring the desktop"
+USER_HOME="$(getent passwd "$USER_NAME" | cut -d: -f6)"
+mkdir -p "$USER_HOME/.config/autostart"
+# gsettings needs a running session, so the theme is applied on first login.
+cat > "$USER_HOME/.config/virtola-first-run.sh" <<'EOF'
+#!/bin/sh
+if command -v gsettings >/dev/null; then
+    gsettings set org.cinnamon.desktop.interface gtk-theme 'Mint-Y-Dark-Aqua'
+    gsettings set org.cinnamon.desktop.interface icon-theme 'Mint-Y-Aqua'
+    gsettings set org.cinnamon.theme name 'Mint-Y-Dark-Aqua'
+    gsettings set org.cinnamon.desktop.wm.preferences theme 'Mint-Y-Dark-Aqua'
+    gsettings set org.gnome.desktop.interface gtk-theme 'Mint-Y-Dark-Aqua'
+    gsettings set org.gnome.desktop.interface icon-theme 'Mint-Y-Aqua'
+    # No screen locking: Android already locks the device.
+    gsettings set org.cinnamon.desktop.screensaver lock-enabled false
+    gsettings set org.cinnamon.desktop.session idle-delay 0
+fi 2>/dev/null
+rm -f "$HOME/.config/autostart/virtola-first-run.desktop"
+EOF
+chmod +x "$USER_HOME/.config/virtola-first-run.sh"
+cat > "$USER_HOME/.config/autostart/virtola-first-run.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Virtola first run
+Exec=$USER_HOME/.config/virtola-first-run.sh
+X-GNOME-Autostart-enabled=true
+EOF
+chown -R "$USER_NAME:$USER_NAME" "$USER_HOME/.config"
+
+step "Installing the desktop boot script"
+mkdir -p /usr/local/lib/virtola
+cat > /usr/local/lib/virtola/boot.sh <<'EOF'
+#!/bin/sh
+# Virtola boot script: runs while the machine is running; the machine stops
+# when it exits. Started by Virtola with:
+#   VIRTOLA_DISPLAY   X display number
+#   VIRTOLA_WIDTH     screen width in pixels
+#   VIRTOLA_HEIGHT    screen height in pixels
+#   VIRTOLA_USER      desktop user
+# Virtola shows the framebuffer from /tmp/virtola-fb/$VIRTOLA_DISPLAY and
+# sends input through the X socket. Only the socket file is used (no TCP, no
+# abstract socket), so other Android apps cannot connect.
+set -eu
+D="$VIRTOLA_DISPLAY"
+U="${VIRTOLA_USER:-dev}"
+HOME_DIR="$(getent passwd "$U" | cut -d: -f6)"
+FB="/tmp/virtola-fb/$D"
+
+rm -rf "/tmp/.X$D-lock" "/tmp/.X11-unix/X$D" "$FB"
+# .ICE-unix: cinnamon-session's XSMP socket; a non-root user cannot create it,
+# and without it no session component can register (the session then aborts).
+mkdir -p /tmp/.X11-unix /tmp/.ICE-unix "$FB"
+chmod 1777 /tmp/.X11-unix /tmp/.ICE-unix
+
+Xvfb ":$D" -screen 0 "${VIRTOLA_WIDTH}x${VIRTOLA_HEIGHT}x24" -dpi 96 \
+    -fbdir "$FB" -nolisten tcp -nolisten local +extension RANDR &
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [ -S "/tmp/.X11-unix/X$D" ] && break
+    sleep 0.5
+done
+
+# No systemd here: start the system D-Bus the session needs ourselves.
+mkdir -p /run/dbus
+rm -f /run/dbus/pid
+dbus-daemon --system --fork
+
+echo "VIRTOLA_READY display=:$D"
+# cinnamon2d: Cinnamon's software-rendering session, there is no GPU here.
+# Without logind the session type must come from the environment: otherwise
+# muffin exits ("Unsupported session type") and the session aborts.
+exec su "$U" -s /bin/sh -c "cd '$HOME_DIR' && \
+    DISPLAY=:$D XDG_SESSION_TYPE=x11 XDG_SESSION_DESKTOP=cinnamon \
+    DESKTOP_SESSION=cinnamon XDG_CURRENT_DESKTOP=X-Cinnamon \
+    exec dbus-launch --exit-with-session cinnamon-session --session cinnamon2d"
+EOF
+chmod +x /usr/local/lib/virtola/boot.sh
+
+step "Cleaning up"
+apt-get clean
+
+step "Done"

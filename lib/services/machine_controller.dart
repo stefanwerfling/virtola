@@ -21,7 +21,8 @@ class MachineController extends ChangeNotifier {
   final Map<String, InstallProgress> _install = {};
   final Map<String, String> _errors = {};
   StreamSubscription<(String, InstallProgress)>? _events;
-  StreamSubscription<(String, bool, String?)>? _statusEvents;
+  StreamSubscription<StatusEvent>? _statusEvents;
+  final Map<String, DesktopSession> _sessions = {};
   HostInfo hostInfo = HostInfo.fallback;
   bool loaded = false;
 
@@ -30,6 +31,9 @@ class MachineController extends ChangeNotifier {
   MachineStatus statusOf(Machine m) => _status[m.id] ?? MachineStatus.stopped;
 
   bool isInstalled(Machine m) => _installed.contains(m.id);
+
+  /// Desktop session of a running machine.
+  DesktopSession? sessionOf(Machine m) => _sessions[m.id];
 
   /// Why the machine last stopped unexpectedly, if it did.
   String? errorOf(Machine m) => _errors[m.id];
@@ -43,8 +47,10 @@ class MachineController extends ChangeNotifier {
     hostInfo = await _host.hostInfo();
     _machines = await _repository.loadAll();
     _installed = await _host.installedIds();
-    for (final id in await _host.runningIds()) {
+    for (final MapEntry(key: id, value: session)
+        in (await _host.sessions()).entries) {
       _status[id] = MachineStatus.running;
+      _sessions[id] = session;
     }
     _events ??= _host.installEvents().listen(_onInstallEvent);
     _statusEvents ??= _host.statusEvents().listen(_onStatusEvent);
@@ -63,8 +69,13 @@ class MachineController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void _onStatusEvent((String, bool, String?) event) {
-    final (id, running, message) = event;
+  void _onStatusEvent(StatusEvent event) {
+    final StatusEvent(:id, :running, :message) = event;
+    if (running && event.session != null) {
+      _sessions[id] = event.session!;
+    } else if (!running) {
+      _sessions.remove(id);
+    }
     final current = _status[id];
     // Ignore the "running" echo while start() is still waiting, and the
     // "stopped" echo while stop() is; _transition sets the final state.
@@ -178,6 +189,18 @@ class MachineController extends ChangeNotifier {
       return 'Native runtime not available.';
     } finally {
       notifyListeners();
+    }
+  }
+
+  /// Opens the desktop of a running machine. Returns an error message or null.
+  Future<String?> openDesktop(Machine machine) async {
+    try {
+      await _host.openDesktop(machine);
+      return null;
+    } on PlatformException catch (e) {
+      return e.message ?? e.code;
+    } on MissingPluginException {
+      return 'Native runtime not available.';
     }
   }
 

@@ -31,6 +31,7 @@ enum InstallPhase {
   verifying,
   extracting,
   configuring,
+  provisioning,
   done,
   error;
 
@@ -46,6 +47,40 @@ class InstallProgress {
   /// 0..1 within [phase], or null if unknown.
   final double? fraction;
   final String? message;
+}
+
+/// X display of a running machine.
+class DesktopSession {
+  const DesktopSession({
+    required this.display,
+    required this.width,
+    required this.height,
+  });
+
+  factory DesktopSession.fromMap(Map<Object?, Object?> m) => DesktopSession(
+    display: m['display'] as int,
+    width: m['width'] as int,
+    height: m['height'] as int,
+  );
+
+  final int display;
+  final int width;
+  final int height;
+}
+
+/// Machine status change from the native side.
+class StatusEvent {
+  const StatusEvent(
+    this.id, {
+    required this.running,
+    this.message,
+    this.session,
+  });
+
+  final String id;
+  final bool running;
+  final String? message;
+  final DesktopSession? session;
 }
 
 /// Bridge to the native Android side (MainActivity.kt).
@@ -74,19 +109,28 @@ class HostPlatform {
         ),
       );
 
-  /// Status changes of machines: (id, running, error message).
-  Stream<(String, bool, String?)> statusEvents() => _eventStream
+  /// Status changes of machines.
+  Stream<StatusEvent> statusEvents() => _eventStream
       .where((e) => e['type'] == 'status')
       .map(
-        (e) =>
-            (e['id'] as String, e['running'] as bool, e['message'] as String?),
+        (e) => StatusEvent(
+          e['id'] as String,
+          running: e['running'] as bool,
+          message: e['message'] as String?,
+          session: e['session'] == null
+              ? null
+              : DesktopSession.fromMap(e['session'] as Map),
+        ),
       );
 
-  /// Ids of machines that are currently running.
-  Future<Set<String>> runningIds() async {
+  /// Running machines and their desktop sessions, keyed by machine id.
+  Future<Map<String, DesktopSession>> sessions() async {
     try {
-      final ids = await _channel.invokeListMethod<String>('runningIds');
-      return {...?ids};
+      final list = await _channel.invokeListMethod<Map>('sessions');
+      return {
+        for (final m in list ?? const <Map>[])
+          m['id'] as String: DesktopSession.fromMap(m),
+      };
     } on MissingPluginException {
       return {};
     }
@@ -128,6 +172,10 @@ class HostPlatform {
   /// Starts a machine. Throws [PlatformException] if it cannot be started.
   Future<void> start(Machine machine) =>
       _channel.invokeMethod('start', machine.toJson());
+
+  /// Shows the desktop of a running machine (native DesktopActivity).
+  Future<void> openDesktop(Machine machine) =>
+      _channel.invokeMethod('openDesktop', {'id': machine.id});
 
   Future<void> stop(Machine machine) =>
       _channel.invokeMethod('stop', {'id': machine.id});

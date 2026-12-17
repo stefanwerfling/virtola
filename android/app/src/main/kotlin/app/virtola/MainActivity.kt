@@ -47,14 +47,27 @@ class MainActivity : FlutterActivity() {
                         }
                     }.start()
                 }
-                "runningIds" -> result.success(runner.runningIds())
+                "sessions" -> result.success(runner.sessions())
                 "start" -> {
                     val id = call.argument<String>("id")!!
                     if (call.argument<String>("backend") != "container") {
                         result.error("NOT_SUPPORTED", "Virtual machines are not supported yet.", null)
                     } else {
                         requestNotificationPermission()
-                        background(result) { runner.start(id) }
+                        val (w, h) = desktopSize()
+                        background(result) { runner.start(id, w, h) }
+                    }
+                }
+                "openDesktop" -> {
+                    val id = call.argument<String>("id")!!
+                    if (!runner.isRunning(id)) {
+                        result.error("NOT_RUNNING", "The machine is not running.", null)
+                    } else {
+                        startActivity(
+                            android.content.Intent(this, DesktopActivity::class.java)
+                                .putExtra(DesktopActivity.EXTRA_MACHINE, id),
+                        )
+                        result.success(null)
                     }
                 }
                 "stop" -> {
@@ -77,6 +90,25 @@ class MainActivity : FlutterActivity() {
                 unsubscribe = null
             }
         })
+    }
+
+    /**
+     * Desktop size for a new session: the current display in landscape. On
+     * dense phone screens it is scaled down to about 720 lines so text stays
+     * readable; DeX monitors (low density) stay 1:1.
+     */
+    private fun desktopSize(): Pair<Int, Int> {
+        val metrics = resources.displayMetrics
+        val (w, h) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            windowManager.maximumWindowMetrics.bounds.let { it.width() to it.height() }
+        } else {
+            metrics.widthPixels to metrics.heightPixels
+        }
+        val long = maxOf(w, h)
+        val short = minOf(w, h)
+        val scale = if (metrics.density >= 2f) (short / 720f).coerceIn(1f, 2f) else 1f
+        // Even sizes keep the framebuffer lines aligned.
+        return ((long / scale).toInt() and 1.inv()) to ((short / scale).toInt() and 1.inv())
     }
 
     /** Runs [work] off the UI thread and answers [result] on it. */

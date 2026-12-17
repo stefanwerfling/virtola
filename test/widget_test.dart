@@ -137,7 +137,8 @@ void main() {
     });
 
     test('a crash right after start is not overwritten', () async {
-      host.onStart = (m) => host.status.add((m.id, false, 'exit 1'));
+      host.onStart = (m) =>
+          host.status.add(StatusEvent(m.id, running: false, message: 'exit 1'));
       await controller.start(m);
       expect(controller.statusOf(m), MachineStatus.error);
       expect(controller.errorOf(m), 'exit 1');
@@ -145,7 +146,7 @@ void main() {
 
     test('a crash while running shows the error', () async {
       await controller.start(m);
-      host.status.add((m.id, false, 'killed'));
+      host.status.add(StatusEvent(m.id, running: false, message: 'killed'));
       await Future<void>.delayed(Duration.zero);
       expect(controller.statusOf(m), MachineStatus.error);
       expect(controller.errorOf(m), 'killed');
@@ -154,6 +155,18 @@ void main() {
       await controller.start(m);
       expect(controller.errorOf(m), isNull);
       expect(controller.statusOf(m), MachineStatus.running);
+    });
+
+    test('the desktop session follows the status', () async {
+      const session = DesktopSession(display: 1, width: 1920, height: 1080);
+      host.status.add(StatusEvent(m.id, running: true, session: session));
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.statusOf(m), MachineStatus.running);
+      expect(controller.sessionOf(m)?.width, 1920);
+
+      host.status.add(StatusEvent(m.id, running: false));
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.sessionOf(m), isNull);
     });
 
     test('machines that are not set up cannot start', () async {
@@ -194,7 +207,7 @@ class _MemoryRepository extends MachineRepository {
 /// platform call would block the test forever.
 class _FakeHost extends HostPlatform {
   final events = StreamController<(String, InstallProgress)>.broadcast();
-  final status = StreamController<(String, bool, String?)>.broadcast();
+  final status = StreamController<StatusEvent>.broadcast();
   final installCalls = <String>[];
   Set<String> installed = {};
 
@@ -208,13 +221,13 @@ class _FakeHost extends HostPlatform {
   Stream<(String, InstallProgress)> installEvents() => events.stream;
 
   @override
-  Stream<(String, bool, String?)> statusEvents() => status.stream;
+  Stream<StatusEvent> statusEvents() => status.stream;
 
   @override
   Future<Set<String>> installedIds() async => installed;
 
   @override
-  Future<Set<String>> runningIds() async => {};
+  Future<Map<String, DesktopSession>> sessions() async => {};
 
   @override
   Future<void> start(Machine machine) async {
@@ -224,6 +237,11 @@ class _FakeHost extends HostPlatform {
 
   @override
   Future<void> stop(Machine machine) async {}
+
+  final openCalls = <String>[];
+
+  @override
+  Future<void> openDesktop(Machine machine) async => openCalls.add(machine.id);
 
   @override
   Future<void> install(Machine machine) async => installCalls.add(machine.id);

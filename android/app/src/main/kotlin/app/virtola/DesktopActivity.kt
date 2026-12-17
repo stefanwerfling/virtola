@@ -1,0 +1,422 @@
+package app.virtola
+
+import android.app.Activity
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
+import android.view.PointerIcon
+import android.graphics.Rect
+import android.os.Bundle
+import android.util.Log
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
+import android.widget.Toast
+import java.io.File
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.channels.FileChannel
+
+/**
+ * Shows a running machine's X display. The picture comes straight from the
+ * Xvfb framebuffer file (shared memory, no encoding); input goes to the X
+ * server through [X11Client] (XTEST).
+ */
+class DesktopActivity : Activity(), SurfaceHolder.Callback {
+
+    private lateinit var surface: SurfaceView
+    private lateinit var machineId: String
+    private lateinit var session: MachineRunner.Session
+    private lateinit var socketFile: File
+    private lateinit var fbFile: File
+
+    @Volatile private var x: X11Client? = null
+    @Volatile private var holder: SurfaceHolder? = null
+    @Volatile private var running = false
+    private val lock = Object()
+    @Volatile private var dirty = true
+
+    /** Where the X screen is drawn inside the view (letterboxed). */
+    @Volatile private var dst = Rect()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        machineId = intent.getStringExtra(EXTRA_MACHINE) ?: return finish()
+        val runner = Virtola.runner(this)
+        session = runner.session(machineId) ?: run {
+            Toast.makeText(this, "The machine is not running.", Toast.LENGTH_SHORT).show()
+            return finish()
+        }
+        socketFile = runner.xSocket(machineId, session)
+        fbFile = runner.framebuffer(machineId, session)
+
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        surface = SurfaceView(this).apply {
+            isFocusable = true
+            isFocusableInTouchMode = true
+            // The X server draws its own cursor into the framebuffer.
+            pointerIcon = PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL)
+            holder.addCallback(this@DesktopActivity)
+            setOnTouchListener { _, e -> onPointer(e) }
+            setOnGenericMotionListener { _, e -> onPointer(e) }
+        }
+        setContentView(surface)
+        surface.requestFocus()
+        hideSystemBars()
+    }
+
+    private fun hideSystemBars() {
+        window.insetsController?.apply {
+            hide(WindowInsets.Type.systemBars())
+            systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        running = true
+        Thread(::renderLoop).apply { name = "desktop-render" }.start()
+    }
+
+    override fun onPause() {
+        running = false
+        synchronized(lock) { lock.notifyAll() }
+        releaseAllInput()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        x?.close()
+        x = null
+        super.onDestroy()
+    }
+
+    // --- Surface -----------------------------------------------------------
+
+    override fun surfaceCreated(h: SurfaceHolder) {
+        holder = h
+        markDirty()
+    }
+
+    override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) {
+        holder = h
+        markDirty()
+    }
+
+    override fun surfaceDestroyed(h: SurfaceHolder) {
+        holder = null
+    }
+
+    private fun markDirty() {
+        dirty = true
+        synchronized(lock) { lock.notifyAll() }
+    }
+
+    // --- Rendering ---------------------------------------------------------
+
+    private class Framebuffer(val width: Int, val height: Int, val pixels: ByteBuffer)
+
+    /** Maps the Xvfb framebuffer (XWD file: big-endian header, then BGRX pixels). */
+    private fun mapFramebuffer(): Framebuffer? {
+        if (!fbFile.exists()) return null
+        RandomAccessFile(fbFile, "r").use { file ->
+            val map = file.channel.map(FileChannel.MapMode.READ_ONLY, 0, file.length())
+            val h = map.duplicate().order(ByteOrder.BIG_ENDIAN)
+            val headerSize = h.getInt(0)
+            val width = h.getInt(4 * 4)
+            val height = h.getInt(5 * 4)
+            val bitsPerPixel = h.getInt(11 * 4)
+            val bytesPerLine = h.getInt(12 * 4)
+            val colors = h.getInt(19 * 4)
+            val offset = headerSize + colors * 12
+            if (bitsPerPixel != 32 || bytesPerLine != width * 4) {
+                Log.w(TAG, "Unsupported framebuffer: ${bitsPerPixel}bpp, $bytesPerLine bytes/line")
+                return null
+            }
+            if (offset + bytesPerLine.toLong() * height > file.length()) return null
+            val pixels = map.duplicate().apply {
+                position(offset)
+                limit(offset + bytesPerLine * height)
+            }.slice()
+            return Framebuffer(width, height, pixels)
+        }
+    }
+
+    private fun connectX(): X11Client? = runCatching {
+        X11Client.connect(socketFile.path).also { client ->
+            client.onDamage = { markDirty() }
+            client.onClosed = { runOnUiThread { finish() } }
+            client.startEvents()
+        }
+    }.onFailure { Log.w(TAG, "X not ready", it) }.getOrNull()
+
+    private fun renderLoop() {
+        // BGRX -> RGBA: swap red and blue, force opaque. Done by the GPU.
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+            colorFilter = ColorMatrixColorFilter(
+                ColorMatrix(
+                    floatArrayOf(
+                        0f, 0f, 1f, 0f, 0f,
+                        0f, 1f, 0f, 0f, 0f,
+                        1f, 0f, 0f, 0f, 0f,
+                        0f, 0f, 0f, 0f, 255f,
+                    ),
+                ),
+            )
+        }
+        var fb: Framebuffer? = null
+        var bitmap: Bitmap? = null
+        var lastFrame = 0L
+
+        val runner = Virtola.runner(this)
+        while (running) {
+            if (!runner.isRunning(machineId)) {
+                runOnUiThread { finish() }
+                break
+            }
+            // Xvfb and the session need a moment after the machine starts.
+            if (fb == null) fb = mapFramebuffer()
+            if (x == null && socketFile.exists()) x = connectX()
+            val client = x
+            if (fb == null || client == null) {
+                Thread.sleep(250)
+                continue
+            }
+            if (bitmap == null) {
+                bitmap = Bitmap.createBitmap(fb.width, fb.height, Bitmap.Config.ARGB_8888)
+                    .apply { setHasAlpha(false) }
+            }
+
+            synchronized(lock) {
+                // Without DAMAGE events this falls back to ~10 fps polling.
+                if (!dirty && running) lock.wait(100)
+            }
+            val h = holder ?: continue
+            if (!running) break
+
+            // Cap at ~60 fps; damage arriving meanwhile is picked up next frame.
+            val wait = 16 - (System.currentTimeMillis() - lastFrame)
+            if (wait > 0) Thread.sleep(wait)
+            lastFrame = System.currentTimeMillis()
+
+            dirty = false
+            client.damageSubtract()
+            fb.pixels.rewind()
+            bitmap.copyPixelsFromBuffer(fb.pixels)
+
+            val canvas = runCatching { h.lockHardwareCanvas() }.getOrNull() ?: continue
+            try {
+                dst = fitRect(fb.width, fb.height, canvas.width, canvas.height)
+                canvas.drawColor(Color.BLACK)
+                canvas.drawBitmap(bitmap, null, dst, paint)
+            } finally {
+                h.unlockCanvasAndPost(canvas)
+            }
+        }
+    }
+
+    private fun fitRect(w: Int, h: Int, viewW: Int, viewH: Int): Rect {
+        val scale = minOf(viewW.toFloat() / w, viewH.toFloat() / h)
+        val dw = (w * scale).toInt()
+        val dh = (h * scale).toInt()
+        val left = (viewW - dw) / 2
+        val top = (viewH - dh) / 2
+        return Rect(left, top, left + dw, top + dh)
+    }
+
+    // --- Pointer input -----------------------------------------------------
+
+    private var buttons = 0
+    private var touchDown = false
+
+    private fun onPointer(e: MotionEvent): Boolean {
+        val client = x ?: return true
+        val r = dst
+        if (r.width() == 0) return true
+        val px = ((e.x - r.left) * session.width / r.width()).toInt().coerceIn(0, session.width - 1)
+        val py = ((e.y - r.top) * session.height / r.height()).toInt().coerceIn(0, session.height - 1)
+
+        if (e.actionMasked == MotionEvent.ACTION_SCROLL) {
+            val v = e.getAxisValue(MotionEvent.AXIS_VSCROLL)
+            val hs = e.getAxisValue(MotionEvent.AXIS_HSCROLL)
+            client.motion(px, py)
+            if (v != 0f) click(client, if (v > 0) 4 else 5)
+            if (hs != 0f) click(client, if (hs > 0) 7 else 6)
+            return true
+        }
+
+        val finger = e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER
+        if (finger) {
+            // Touch: move the pointer and press the left button.
+            client.motion(px, py)
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> if (!touchDown) {
+                    touchDown = true
+                    client.button(1, true)
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (touchDown) {
+                    touchDown = false
+                    client.button(1, false)
+                }
+            }
+            return true
+        }
+
+        // Mouse, touchpad or stylus: absolute position plus button state.
+        client.motion(px, py)
+        val state = e.buttonState
+        for ((mask, xButton) in BUTTONS) {
+            val was = buttons and mask != 0
+            val now = state and mask != 0
+            if (was != now) client.button(xButton, now)
+        }
+        buttons = state
+        return true
+    }
+
+    private fun click(client: X11Client, button: Int) {
+        client.button(button, true)
+        client.button(button, false)
+    }
+
+    // --- Keyboard ----------------------------------------------------------
+
+    /** Android keycodes currently held down -> X keycode sent for them. */
+    private val heldKeys = HashMap<Int, Int>()
+    private var xShift = false
+
+    override fun dispatchKeyEvent(e: KeyEvent): Boolean {
+        // A mouse right click arrives as BACK; it is handled as a button.
+        if (e.keyCode == KeyEvent.KEYCODE_BACK && e.isFromSource(InputDevice.SOURCE_MOUSE)) return true
+        // The system back key/gesture leaves the desktop; the machine keeps running.
+        if (e.keyCode == KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(e)
+        val client = x ?: return true
+        val down = e.action == KeyEvent.ACTION_DOWN
+        if (e.action == KeyEvent.ACTION_MULTIPLE) return true
+
+        // Modifiers and special keys go through as keys.
+        val special = Keysyms.special(e.keyCode)
+        if (special != null) {
+            if (special == 0) return true // deliberately ignored (AltGr, Caps Lock)
+            val (code, _) = client.keycodeFor(special) ?: return true
+            if (down) {
+                if (e.keyCode !in Keysyms.MODIFIERS) syncShift(client, e.isShiftPressed)
+                heldKeys[e.keyCode] = code
+                client.key(code, true)
+                if (special == Keysyms.SHIFT_L || special == Keysyms.SHIFT_R) xShift = true
+            } else {
+                heldKeys.remove(e.keyCode)
+                client.key(code, false)
+                if (special == Keysyms.SHIFT_L || special == Keysyms.SHIFT_R) xShift = false
+            }
+            return true
+        }
+
+        // Printable: send the character Android produced for the user's
+        // layout; Shift is set to whatever the X keymap needs for it.
+        if (!down) return true
+        val meta = e.metaState and (KeyEvent.META_CTRL_MASK or KeyEvent.META_ALT_LEFT_ON or
+            KeyEvent.META_META_MASK).inv()
+        val unicode = e.getUnicodeChar(meta)
+        if (unicode == 0 || unicode and KeyCharacterMapCombining != 0) return true
+        val (code, needShift) = client.keycodeFor(Keysyms.fromUnicode(unicode)) ?: return true
+        syncShift(client, needShift)
+        client.key(code, true)
+        client.key(code, false)
+        syncShift(client, e.isShiftPressed)
+        return true
+    }
+
+    private fun syncShift(client: X11Client, wanted: Boolean) {
+        if (xShift == wanted) return
+        val (code, _) = client.keycodeFor(Keysyms.SHIFT_L) ?: return
+        client.key(code, wanted)
+        xShift = wanted
+    }
+
+    /** Avoids keys or buttons stuck down in X when the activity loses focus. */
+    private fun releaseAllInput() {
+        val client = x ?: return
+        Thread {
+            heldKeys.values.forEach { client.key(it, false) }
+            heldKeys.clear()
+            if (xShift) syncShift(client, false)
+            for ((mask, b) in BUTTONS) if (buttons and mask != 0) client.button(b, false)
+            buttons = 0
+            if (touchDown) client.button(1, false)
+            touchDown = false
+        }.start()
+    }
+
+    companion object {
+        const val EXTRA_MACHINE = "machine"
+        private const val TAG = "VirtolaDesktop"
+        private const val KeyCharacterMapCombining = 0x80000000.toInt()
+
+        private val BUTTONS = listOf(
+            MotionEvent.BUTTON_PRIMARY to 1,
+            MotionEvent.BUTTON_TERTIARY to 2,
+            MotionEvent.BUTTON_SECONDARY to 3,
+            MotionEvent.BUTTON_BACK to 8,
+            MotionEvent.BUTTON_FORWARD to 9,
+        )
+    }
+}
+
+/** Android key codes and characters to X keysyms. */
+object Keysyms {
+    const val SHIFT_L = 0xffe1
+    const val SHIFT_R = 0xffe2
+
+    val MODIFIERS = setOf(
+        KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_SHIFT_RIGHT,
+        KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_CTRL_RIGHT,
+        KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_META_RIGHT,
+    )
+
+    /** Keysym for a non-printable key, 0 to ignore it, null if it is printable. */
+    fun special(keyCode: Int): Int? = when (keyCode) {
+        KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> 0xff0d
+        KeyEvent.KEYCODE_DEL -> 0xff08
+        KeyEvent.KEYCODE_FORWARD_DEL -> 0xffff
+        KeyEvent.KEYCODE_TAB -> 0xff09
+        KeyEvent.KEYCODE_ESCAPE -> 0xff1b
+        KeyEvent.KEYCODE_DPAD_LEFT -> 0xff51
+        KeyEvent.KEYCODE_DPAD_UP -> 0xff52
+        KeyEvent.KEYCODE_DPAD_RIGHT -> 0xff53
+        KeyEvent.KEYCODE_DPAD_DOWN -> 0xff54
+        KeyEvent.KEYCODE_MOVE_HOME -> 0xff50
+        KeyEvent.KEYCODE_MOVE_END -> 0xff57
+        KeyEvent.KEYCODE_PAGE_UP -> 0xff55
+        KeyEvent.KEYCODE_PAGE_DOWN -> 0xff56
+        KeyEvent.KEYCODE_INSERT -> 0xff63
+        KeyEvent.KEYCODE_SYSRQ -> 0xff61
+        KeyEvent.KEYCODE_BREAK -> 0xff13
+        KeyEvent.KEYCODE_MENU -> 0xff67
+        in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12 -> 0xffbe + (keyCode - KeyEvent.KEYCODE_F1)
+        KeyEvent.KEYCODE_SHIFT_LEFT -> SHIFT_L
+        KeyEvent.KEYCODE_SHIFT_RIGHT -> SHIFT_R
+        KeyEvent.KEYCODE_CTRL_LEFT -> 0xffe3
+        KeyEvent.KEYCODE_CTRL_RIGHT -> 0xffe4
+        KeyEvent.KEYCODE_ALT_LEFT -> 0xffe9
+        KeyEvent.KEYCODE_META_LEFT -> 0xffeb
+        KeyEvent.KEYCODE_META_RIGHT -> 0xffec
+        // AltGr and Caps Lock already shape the characters Android reports.
+        KeyEvent.KEYCODE_ALT_RIGHT, KeyEvent.KEYCODE_CAPS_LOCK -> 0
+        else -> null
+    }
+
+    /** Latin-1 characters are their own keysym; others use the Unicode range. */
+    fun fromUnicode(c: Int): Int = when (c) {
+        in 0x20..0x7e, in 0xa0..0xff -> c
+        else -> 0x01000000 or c
+    }
+}

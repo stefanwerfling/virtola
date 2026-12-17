@@ -17,14 +17,15 @@ import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Downloads and sets up container root filesystems. Work runs on background
- * threads; progress is reported through [listener].
+ * Sets up container machines in two stages: the Debian root filesystem
+ * (download, verify, extract) and the desktop (provision.sh inside the
+ * container). Work runs on background threads; progress goes to [EventBus].
  */
 class MachineInstaller(
     private val context: Context,
     private val runtime: ContainerRuntime,
 ) {
-    enum class Phase { DOWNLOADING, VERIFYING, EXTRACTING, CONFIGURING, DONE, ERROR }
+    enum class Phase { DOWNLOADING, VERIFYING, EXTRACTING, CONFIGURING, PROVISIONING, DONE, ERROR }
 
     data class Progress(
         val machineId: String,
@@ -37,15 +38,22 @@ class MachineInstaller(
     private val running = ConcurrentHashMap.newKeySet<String>()
 
     fun machineDir(id: String) = File(context.filesDir, "machines/$id")
-    private fun marker(id: String) = File(machineDir(id), ".installed")
+    private fun installedMarker(id: String) = File(machineDir(id), ".installed")
+    private fun rootfsMarker(id: String) = File(machineDir(id), ".rootfs")
 
-    fun isInstalled(id: String) = marker(id).exists()
+    /** Fully set up with the current setup version (older ones need provisioning). */
+    fun isInstalled(id: String) =
+        runCatching { installedMarker(id).readText().trim() == SETUP_VERSION }.getOrDefault(false)
+
+    /** The root filesystem is extracted (v1 machines only had ".installed"). */
+    private fun isRootfsReady(id: String) = rootfsMarker(id).exists() || installedMarker(id).exists()
+
     fun isInstalling(id: String) = id in running
 
     fun installedIds(): List<String> =
         File(context.filesDir, "machines").listFiles()
-            ?.filter { File(it, ".installed").exists() }
             ?.map { it.name }
+            ?.filter { isInstalled(it) }
             .orEmpty()
 
     /** Starts installing in the background. Returns false if already running. */
@@ -74,6 +82,12 @@ class MachineInstaller(
 
     private fun installBlocking(id: String) {
         validateId(id)
+        if (!isRootfsReady(id)) installRootfs(id)
+        provision(id)
+        installedMarker(id).writeText(SETUP_VERSION + "\n")
+    }
+
+    private fun installRootfs(id: String) {
         val dir = machineDir(id)
         deleteTree(dir.toPath()) // leftovers of a failed attempt
         dir.mkdirs()
@@ -103,7 +117,72 @@ class MachineInstaller(
         emit(Progress(id, Phase.CONFIGURING, null))
         configure(runtime.rootfsDir(id))
         File(dir, "image.txt").writeText(image.rootfsUrl + "\n")
-        marker(id).createNewFile()
+        rootfsMarker(id).createNewFile()
+    }
+
+    /**
+     * Runs provision.sh (from the APK assets) inside the container. Progress
+     * comes from apt: "N newly installed" sets the total, every "Setting up"
+     * line counts one package.
+     */
+    private fun provision(id: String) {
+        emit(Progress(id, Phase.PROVISIONING, null, "Starting"))
+        val script = File(runtime.rootfsDir(id), PROVISION_SCRIPT.removePrefix("/"))
+        script.parentFile?.mkdirs()
+        context.assets.open("provision.sh").use { input ->
+            script.outputStream().use { input.copyTo(it) }
+        }
+
+        var step = "Starting"
+        var total = 0
+        var done = 0
+        var lastEmit = 0L
+        val counts = Regex("([0-9]+) upgraded, ([0-9]+) newly installed")
+        val log = File(machineDir(id), "provision.log")
+        val result = log.bufferedWriter().use { writer ->
+            runtime.exec(
+                id,
+                "exec /bin/sh $PROVISION_SCRIPT",
+                timeoutMinutes = 120,
+                env = mapOf(
+                    "VIRTOLA_LOCALE" to androidLocale(),
+                    "VIRTOLA_TZ" to java.util.TimeZone.getDefault().id,
+                    "VIRTOLA_USER" to DESKTOP_USER,
+                ),
+            ) { line ->
+                writer.appendLine(line)
+                val isStep = line.startsWith("VIRTOLA_STEP ")
+                val match = counts.find(line)
+                when {
+                    isStep -> {
+                        step = line.removePrefix("VIRTOLA_STEP ")
+                        total = 0
+                        done = 0
+                    }
+                    match != null -> {
+                        total = match.groupValues[1].toInt() + match.groupValues[2].toInt()
+                        done = 0
+                    }
+                    line.startsWith("Setting up ") -> done++
+                }
+                val now = System.currentTimeMillis()
+                if (now - lastEmit > 300 || isStep) {
+                    lastEmit = now
+                    val fraction = if (total > 0) (done.toDouble() / total).coerceAtMost(1.0) else null
+                    emit(Progress(id, Phase.PROVISIONING, fraction, step))
+                }
+            }
+        }
+        if (result.exitCode != 0) {
+            val tail = result.output.lines().filter { it.isNotBlank() }.takeLast(3).joinToString(" | ")
+            throw IOException("Desktop setup failed at \"$step\" (exit ${result.exitCode}): $tail")
+        }
+    }
+
+    /** Android locale as a glibc locale name, e.g. de_DE.UTF-8. */
+    private fun androidLocale(): String {
+        val l = java.util.Locale.getDefault()
+        return if (l.country.isNotEmpty()) "${l.language}_${l.country}.UTF-8" else "en_US.UTF-8"
     }
 
     private fun download(id: String, url: String, target: File, sha256: String) {
@@ -173,6 +252,10 @@ class MachineInstaller(
     fun activeCount() = running.size
 
     companion object {
+        /** Bump when provisioning changes; older machines are set up again. */
+        const val SETUP_VERSION = "6"
+        const val DESKTOP_USER = "dev"
+        private const val PROVISION_SCRIPT = "/usr/local/lib/virtola/provision.sh"
         private val ID_PATTERN = Regex("^[A-Za-z0-9_-]{1,64}$")
 
         fun validateId(id: String) = require(ID_PATTERN.matches(id)) { "Invalid machine id" }

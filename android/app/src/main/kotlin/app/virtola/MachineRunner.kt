@@ -15,20 +15,43 @@ class MachineRunner(
     private val context: Context,
     private val runtime: ContainerRuntime,
 ) {
-    private class Running(val process: Process, @Volatile var stopRequested: Boolean = false)
+    /** A running machine's X display (Xvfb inside the container). */
+    data class Session(val display: Int, val width: Int, val height: Int) {
+        fun toMap() = mapOf("display" to display, "width" to width, "height" to height)
+    }
+
+    private class Running(
+        val process: Process,
+        val session: Session,
+        @Volatile var stopRequested: Boolean = false,
+    )
 
     private val running = ConcurrentHashMap<String, Running>()
 
     fun runningIds(): List<String> = running.keys.toList()
+
+    /** Running machines with their desktop session, for Flutter. */
+    fun sessions(): List<Map<String, Any>> =
+        running.map { (id, r) -> r.session.toMap() + ("id" to id) }
     fun activeCount() = running.size
     fun isRunning(id: String) = running.containsKey(id)
 
     private fun machineDir(id: String) = File(context.filesDir, "machines/$id")
     fun consoleLog(id: String) = File(machineDir(id), "console.log")
 
-    /** Starts the machine; throws if it cannot be started. */
+    fun session(id: String): Session? = running[id]?.session
+
+    /** Unix socket of the machine's X server, as seen from Android. */
+    fun xSocket(id: String, s: Session) =
+        File(runtime.rootfsDir(id), "tmp/.X11-unix/X${s.display}")
+
+    /** Xvfb framebuffer (XWD format), as seen from Android. */
+    fun framebuffer(id: String, s: Session) =
+        File(runtime.rootfsDir(id), "tmp/virtola-fb/${s.display}/Xvfb_screen0")
+
+    /** Starts the machine with a [width] x [height] desktop; throws if it cannot start. */
     @Synchronized
-    fun start(id: String) {
+    fun start(id: String, width: Int, height: Int) {
         MachineInstaller.validateId(id)
         if (running.containsKey(id)) return
         val installer = Virtola.installer(context)
@@ -40,10 +63,21 @@ class MachineRunner(
         trimLog(log)
         log.appendText("\n$START_MARKER ${java.util.Date()} ---\n")
 
-        val process = runtime.startProcess(id, "exec /bin/sh $BOOT_SCRIPT", log)
-        val entry = Running(process)
+        val session = Session(freeDisplay(), width.coerceIn(640, 7680), height.coerceIn(480, 4320))
+        val process = runtime.startProcess(
+            id,
+            "exec /bin/sh $BOOT_SCRIPT",
+            log,
+            env = mapOf(
+                "VIRTOLA_DISPLAY" to session.display.toString(),
+                "VIRTOLA_WIDTH" to session.width.toString(),
+                "VIRTOLA_HEIGHT" to session.height.toString(),
+                "VIRTOLA_USER" to MachineInstaller.DESKTOP_USER,
+            ),
+        )
+        val entry = Running(process, session)
         running[id] = entry
-        emitStatus(id, running = true)
+        emitStatus(id, running = true, session = session)
         ContainerService.update(context)
 
         Thread {
@@ -112,11 +146,29 @@ class MachineRunner(
         process.javaClass.getDeclaredField("pid").apply { isAccessible = true }.getInt(process)
     }.getOrNull()
 
-    private fun emitStatus(id: String, running: Boolean, message: String? = null) {
+    private fun emitStatus(
+        id: String,
+        running: Boolean,
+        message: String? = null,
+        session: Session? = null,
+    ) {
         EventBus.emit(
-            mapOf("type" to "status", "id" to id, "running" to running, "message" to message),
+            mapOf(
+                "type" to "status",
+                "id" to id,
+                "running" to running,
+                "message" to message,
+                "session" to session?.toMap(),
+            ),
         )
     }
+
+    /** Lowest display number not used by a running machine. */
+    private fun freeDisplay(): Int {
+        val used = running.values.map { it.session.display }.toSet()
+        return (1..99).first { it !in used }
+    }
+
 
     /**
      * The boot script runs for as long as the machine is "running". Users may
