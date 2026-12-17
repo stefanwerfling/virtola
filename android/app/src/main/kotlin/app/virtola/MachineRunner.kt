@@ -71,6 +71,8 @@ class MachineRunner(
 
         ensureBootScript(runtime.rootfsDir(id))
         GuestFiles.install(context, runtime.rootfsDir(id))
+        // Shared memory does not outlive the machine, as on a real system.
+        MachineInstaller.deleteTree(runtime.shmDir(id).toPath())
         val log = consoleLog(id)
         trimLog(log)
         log.appendText("\n$START_MARKER ${java.util.Date()} ---\n")
@@ -95,7 +97,7 @@ class MachineRunner(
                 "VIRTOLA_WIDTH" to session.width.toString(),
                 "VIRTOLA_HEIGHT" to session.height.toString(),
                 "VIRTOLA_USER" to MachineInstaller.DESKTOP_USER,
-            ),
+            ) + FIREFOX_ENV,
         )
         val entry = Running(
             process,
@@ -323,6 +325,15 @@ class MachineRunner(
     }.getOrDefault("")
 
     companion object {
+        /**
+         * Firefox's sandboxes rely on seccomp and namespaces, which do not work
+         * under proot: its content processes crash and pages stay blank. Passed
+         * to the whole session (su keeps the environment).
+         */
+        private val FIREFOX_ENV = listOf(
+            "CONTENT", "GMP", "RDD", "SOCKET_PROCESS", "UTILITY",
+        ).associate { "MOZ_DISABLE_${it}_SANDBOX" to "1" }
+
         const val BOOT_SCRIPT = "/usr/local/lib/virtola/boot.sh"
         private const val START_MARKER = "--- start"
 

@@ -21,6 +21,12 @@ class ContainerRuntime(private val context: Context) {
     fun rootfsDir(machineId: String) = File(context.filesDir, "machines/$machineId/rootfs")
 
     /**
+     * The machine's /dev/shm. Android has none, but programs like Firefox
+     * and PulseAudio create shared memory there.
+     */
+    fun shmDir(machineId: String) = File(context.filesDir, "machines/$machineId/shm")
+
+    /**
      * Extracts a .tar.xz root filesystem. XZ is decoded here and streamed into
      * tar; proot fakes root so ownership and hardlinks work.
      */
@@ -91,6 +97,7 @@ class ContainerRuntime(private val context: Context) {
             "-b", "/dev",
             "-b", "/proc",
             "-b", "/sys",
+            "-b", "${shmDir(machineId).apply { mkdirs() }.path}:/dev/shm",
         ) + extraBinds + listOf(
             "-w", "/root",
             "/usr/bin/env", "-i",
