@@ -53,6 +53,16 @@ class MachineRunner(
 
     fun session(id: String): Session? = running[id]?.session
 
+    /**
+     * A picture of the machine's desktop as JPEG: taken now while it runs,
+     * else the one saved when it last ran; null if there is none.
+     */
+    fun preview(id: String): ByteArray? {
+        val s = session(id)
+        if (s != null) DesktopPreview.capture(framebuffer(id, s), machineDir(id))?.let { return it }
+        return DesktopPreview.saved(machineDir(id)).takeIf { it.exists() }?.readBytes()
+    }
+
     /** Unix socket of the machine's X server, as seen from Android. */
     fun xSocket(id: String, s: Session) =
         File(runtime.rootfsDir(id), "tmp/.X11-unix/X${s.display}")
@@ -164,6 +174,8 @@ class MachineRunner(
     fun stop(id: String) {
         val entry = running[id] ?: return
         entry.stopRequested = true
+        // The last picture of the desktop stays in the machine list.
+        runCatching { DesktopPreview.capture(framebuffer(id, entry.session), machineDir(id)) }
         val root = pidOf(entry.process)
         if (root == null) {
             entry.process.destroy()

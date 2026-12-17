@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../models/machine.dart';
@@ -196,6 +197,7 @@ class MachineListPage extends StatelessWidget {
                     error: controller.errorOf(m),
                     stats: controller.statsOf(m),
                     diskMb: controller.diskMbOf(m),
+                    preview: controller.previewOf(m),
                     install: controller.installProgressOf(m),
                     onInstall: () => _install(context, m),
                     onToggle: () => _toggle(context, m),
@@ -223,6 +225,7 @@ class _MachineCard extends StatelessWidget {
     required this.install,
     this.stats,
     this.diskMb,
+    this.preview,
     required this.onInstall,
     required this.onToggle,
     required this.onOpen,
@@ -237,6 +240,7 @@ class _MachineCard extends StatelessWidget {
   final InstallProgress? install;
   final MachineStats? stats;
   final int? diskMb;
+  final Uint8List? preview;
   final VoidCallback onInstall;
   final VoidCallback onToggle;
   final VoidCallback? onOpen;
@@ -329,12 +333,18 @@ class _MachineCard extends StatelessWidget {
           ),
       ],
     );
-    final icon = Icon(
-      machine.backend == MachineBackend.vm
-          ? Icons.memory
-          : Icons.inventory_2_outlined,
-      size: 40,
-    );
+    final icon = preview == null
+        ? Icon(
+            machine.backend == MachineBackend.vm
+                ? Icons.memory
+                : Icons.inventory_2_outlined,
+            size: 40,
+          )
+        : _Preview(
+            jpeg: preview!,
+            live: running,
+            onTap: running ? onOpen : null,
+          );
 
     return Card(
       margin: const EdgeInsets.only(bottom: 12),
@@ -367,6 +377,38 @@ class _MachineCard extends StatelessWidget {
                 ),
         ),
       ),
+    );
+  }
+}
+
+/// Picture of a machine's desktop; dimmed when it is not running.
+class _Preview extends StatelessWidget {
+  const _Preview({required this.jpeg, required this.live, this.onTap});
+
+  final Uint8List jpeg;
+  final bool live;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final width = MediaQuery.sizeOf(context).width < 600 ? 120.0 : 160.0;
+    final image = Image.memory(
+      jpeg,
+      width: width,
+      fit: BoxFit.contain,
+      // Keep showing the old picture while the new one decodes.
+      gaplessPlayback: true,
+      filterQuality: FilterQuality.medium,
+      semanticLabel: live ? 'Desktop' : 'Desktop when last running',
+    );
+    final picture = ClipRRect(
+      borderRadius: BorderRadius.circular(8),
+      child: live ? image : Opacity(opacity: 0.45, child: image),
+    );
+    if (onTap == null) return picture;
+    return Tooltip(
+      message: 'Open desktop',
+      child: GestureDetector(onTap: onTap, child: picture),
     );
   }
 }

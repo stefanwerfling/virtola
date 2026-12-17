@@ -76,6 +76,17 @@ class MainActivity : FlutterActivity() {
                     }.start()
                 }
                 "sessions" -> result.success(runner.sessions())
+                "preview" -> {
+                    val id = call.argument<String>("id")!!
+                    if (runCatching { MachineInstaller.validateId(id) }.isFailure) {
+                        result.success(null)
+                    } else {
+                        Thread {
+                            val jpeg = runCatching { runner.preview(id) }.getOrNull()
+                            main.post { result.success(jpeg) }
+                        }.start()
+                    }
+                }
                 "refreshDisk" -> {
                     val monitor = Virtola.monitor(this)
                     call.argument<List<String>>("ids").orEmpty()

@@ -179,6 +179,16 @@ class HostPlatform {
     }
   }
 
+  /// A JPEG picture of the machine's desktop: current while it runs, else
+  /// the last one; null if there is none.
+  Future<Uint8List?> preview(String id) async {
+    try {
+      return await _channel.invokeMethod<Uint8List>('preview', {'id': id});
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
   /// Ids of machines whose root filesystem is fully set up.
   Future<Set<String>> installedIds() async {
     try {

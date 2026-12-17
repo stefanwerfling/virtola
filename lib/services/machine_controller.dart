@@ -3,6 +3,7 @@ import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 
 import '../models/machine.dart';
 import 'host_platform.dart';
@@ -27,6 +28,12 @@ class MachineController extends ChangeNotifier {
   final Map<String, int> _diskMb = {};
   StreamSubscription<(String, MachineStats)>? _statsEvents;
   StreamSubscription<(String, int)>? _diskEvents;
+  final Map<String, Uint8List> _previews = {};
+  Timer? _previewTimer;
+  AppLifecycleListener? _lifecycle;
+
+  /// How often pictures of running desktops are renewed while the list shows.
+  static const previewInterval = Duration(seconds: 3);
   HostInfo hostInfo = HostInfo.fallback;
   bool loaded = false;
 
@@ -41,6 +48,10 @@ class MachineController extends ChangeNotifier {
 
   /// Current resource usage of a running machine, once measured.
   MachineStats? statsOf(Machine m) => _stats[m.id];
+
+  /// Picture of the machine's desktop (JPEG): live while it runs, else the
+  /// last one it showed.
+  Uint8List? previewOf(Machine m) => _previews[m.id];
 
   /// Disk space the machine uses in MB, once measured.
   int? diskMbOf(Machine m) => _diskMb[m.id];
@@ -77,6 +88,35 @@ class MachineController extends ChangeNotifier {
     loaded = true;
     notifyListeners();
     unawaited(_host.refreshDisk(_installed));
+    for (final id in _installed) {
+      unawaited(_refreshPreview(id));
+    }
+    // Only while the app (the machine list) is in front: taking pictures
+    // costs time the desktop, when shown, needs more.
+    _lifecycle ??= AppLifecycleListener(
+      onResume: _startPreviews,
+      onPause: () => _previewTimer?.cancel(),
+    );
+    _startPreviews();
+  }
+
+  void _startPreviews() {
+    void refreshRunning() {
+      for (final MapEntry(key: id, value: status) in _status.entries) {
+        if (status == MachineStatus.running) unawaited(_refreshPreview(id));
+      }
+    }
+
+    _previewTimer?.cancel();
+    _previewTimer = Timer.periodic(previewInterval, (_) => refreshRunning());
+    refreshRunning();
+  }
+
+  Future<void> _refreshPreview(String id) async {
+    final jpeg = await _host.preview(id);
+    if (jpeg == null || !_installed.contains(id)) return;
+    _previews[id] = jpeg;
+    notifyListeners();
   }
 
   void _onInstallEvent((String, InstallProgress) event) {
@@ -98,6 +138,8 @@ class MachineController extends ChangeNotifier {
     } else if (!running) {
       _sessions.remove(id);
       _stats.remove(id);
+      // The picture saved when it stopped.
+      unawaited(_refreshPreview(id));
     }
     final current = _status[id];
     // Ignore the "running" echo while start() is still waiting, and the
@@ -168,6 +210,7 @@ class MachineController extends ChangeNotifier {
     _installed.remove(machine.id);
     _stats.remove(machine.id);
     _diskMb.remove(machine.id);
+    _previews.remove(machine.id);
     await _repository.saveAll(_machines);
     notifyListeners();
     return null;
@@ -245,6 +288,8 @@ class MachineController extends ChangeNotifier {
     _statusEvents?.cancel();
     _statsEvents?.cancel();
     _diskEvents?.cancel();
+    _previewTimer?.cancel();
+    _lifecycle?.dispose();
     super.dispose();
   }
 
