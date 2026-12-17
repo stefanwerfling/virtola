@@ -1,0 +1,6 @@
+# Installed by Virtola. NetworkManager cannot run in a machine (Android owns
+# the network interfaces), so a stand-in reports how the phone is connected.
+[D-BUS Service]
+Name=org.freedesktop.NetworkManager
+Exec=/usr/bin/python3 /usr/local/lib/virtola/network-bridge.py
+User=root

@@ -80,8 +80,10 @@ class MachineRunner(
             height.coerceIn(480, 4320),
             margin.coerceAtLeast(0),
         )
+        File(runtime.rootfsDir(id), NetworkBridge.GUEST_PATH.removePrefix("/")).mkdirs()
         val binds = (if (shareStorage) sharedStorageBinds(id) else emptyList()) +
-            ContainerRuntime.Bind(BatteryBridge.directory(context).path, BatteryBridge.GUEST_PATH)
+            ContainerRuntime.Bind(BatteryBridge.directory(context).path, BatteryBridge.GUEST_PATH) +
+            ContainerRuntime.Bind(NetworkBridge.directory(context).path, NetworkBridge.GUEST_PATH)
         val process = runtime.startProcess(
             id,
             "exec /bin/sh $BOOT_SCRIPT",

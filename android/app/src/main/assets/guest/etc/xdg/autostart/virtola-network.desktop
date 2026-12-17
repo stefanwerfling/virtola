@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Virtola network status
+Comment=Starts the network status service (NetworkManager stand-in)
+Exec=dbus-send --system --type=method_call --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.StartServiceByName string:org.freedesktop.NetworkManager uint32:0
+NoDisplay=true
+X-GNOME-Autostart-Phase=Initialization
