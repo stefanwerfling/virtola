@@ -57,15 +57,15 @@ class ContainerService : Service() {
             return
         }
         val special = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-        // With the microphone type, machines can keep recording while
-        // Virtola is in the background. Android only grants it while the app
-        // is in the foreground, so it is added again whenever the desktop
-        // shows (see allowMicrophone).
-        if (AudioBridge.hasMicrophonePermission(this)) {
-            val ok = runCatching {
-                startForeground(NOTIFICATION_ID, notification, special or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-            }.isSuccess
-            if (ok) return
+        // With the microphone and camera types, machines can keep using them
+        // while Virtola is in the background. Android only grants them while
+        // the app is in the foreground, so they are added again whenever the
+        // desktop shows (see allowDevices).
+        var devices = 0
+        if (AudioBridge.hasMicrophonePermission(this)) devices = devices or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        if (CameraBridge.hasPermission(this)) devices = devices or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+        if (devices != 0 && runCatching { startForeground(NOTIFICATION_ID, notification, special or devices) }.isSuccess) {
+            return
         }
         startForeground(NOTIFICATION_ID, notification, special)
     }
@@ -125,10 +125,10 @@ class ContainerService : Service() {
         private var pendingStart = false
 
         /**
-         * Lets machines record from the microphone in the background too.
-         * Call while Virtola is in the foreground and has microphone access.
+         * Lets machines use the microphone and camera in the background too.
+         * Call while Virtola is in the foreground and has access to them.
          */
-        fun allowMicrophone(context: Context) {
+        fun allowDevices(context: Context) {
             val service = instance ?: return
             val (machines, installs) = activity(context)
             if (machines == 0 && installs == 0) return

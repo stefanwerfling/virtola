@@ -1,0 +1,304 @@
+package app.virtola
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.ImageFormat
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
+import android.hardware.display.DisplayManager
+import android.media.Image
+import android.media.ImageReader
+import android.net.LocalServerSocket
+import android.net.LocalSocket
+import android.net.LocalSocketAddress
+import android.os.Handler
+import android.os.HandlerThread
+import android.system.Os
+import android.system.OsConstants
+import android.util.Log
+import android.util.Range
+import android.util.Size
+import android.view.Display
+import android.view.Surface
+import java.io.Closeable
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Lends the phone's cameras to a machine. libvirtola-camera.so in the machine
+ * emulates /dev/video0 (front) and /dev/video1 (back); when a program starts
+ * streaming, it connects to a Unix socket in the machine's /tmp and asks for
+ * "START <front|back> <width> <height> <fps>". This answers "OK" and then
+ * sends frames (a 4-byte header, then I420), or "ERR <reason>". The camera is
+ * on exactly as long as the connection lasts.
+ */
+object CameraBridge {
+    private const val TAG = "VirtolaCamera"
+
+    /** Relative to the root filesystem (see virtola-camera.c). */
+    private const val SOCKET = "tmp/virtola-camera.sock"
+    private const val HEADER_BYTES = 4
+    private const val PERMISSION_WAIT_MS = 25_000L
+    private const val OPEN_TIMEOUT_S = 10L
+
+    /**
+     * Asks the user for camera access; set by the visible desktop, since only
+     * an activity can ask. Called on a background thread.
+     */
+    @Volatile var askForCamera: (() -> Unit)? = null
+
+    fun hasPermission(context: Context) =
+        context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+    /** Serves camera requests from the machine until the result is closed. */
+    fun start(context: Context, machineId: String, rootfs: File): Closeable {
+        val app = context.applicationContext
+        val file = File(rootfs, SOCKET)
+        file.delete()
+        val listener = LocalSocket(LocalSocket.SOCKET_STREAM)
+        listener.bind(LocalSocketAddress(file.path, LocalSocketAddress.Namespace.FILESYSTEM))
+        val server = LocalServerSocket(listener.fileDescriptor)
+        val open = AtomicBoolean(true)
+        Thread {
+            while (open.get()) {
+                val client = runCatching { server.accept() }.getOrNull() ?: break
+                Thread { serve(app, client) }.apply { name = "camera-client"; isDaemon = true }.start()
+            }
+        }.apply { name = "camera-$machineId"; isDaemon = true }.start()
+        return Closeable {
+            open.set(false)
+            // Closing alone does not wake accept(); shutting the socket down does.
+            runCatching { Os.shutdown(listener.fileDescriptor, OsConstants.SHUT_RDWR) }
+            runCatching { listener.close() }
+            file.delete()
+        }
+    }
+
+    private fun serve(context: Context, client: LocalSocket) {
+        client.use { serveRequest(context, it) }
+    }
+
+    private fun serveRequest(context: Context, client: LocalSocket) {
+        val input = client.inputStream
+        val out = client.outputStream
+        val request = readLine(input)?.split(' ')
+        if (request == null || request.size != 5 || request[0] != "START") {
+            out.write("ERR bad request\n".toByteArray())
+            return
+        }
+        val facing = if (request[1] == "back") {
+            CameraCharacteristics.LENS_FACING_BACK
+        } else {
+            CameraCharacteristics.LENS_FACING_FRONT
+        }
+        val width = request[2].toIntOrNull() ?: 0
+        val height = request[3].toIntOrNull() ?: 0
+        val fps = request[4].toIntOrNull() ?: 30
+
+        if (!awaitPermission(context)) {
+            out.write("ERR Virtola may not use the camera\n".toByteArray())
+            return
+        }
+        val stream = runCatching { CameraStream(context, facing, width, height, fps, out) }
+            .getOrElse {
+                Log.w(TAG, "Cannot start camera", it)
+                out.write("ERR ${it.message ?: "camera unavailable"}\n".toByteArray())
+                return
+            }
+        stream.use {
+            out.write("OK\n".toByteArray())
+            stream.start()
+            // The machine ends streaming by closing the connection.
+            val buf = ByteArray(64)
+            try {
+                while (input.read(buf) >= 0 && !stream.failed) Unit
+            } catch (_: java.io.IOException) {
+                // Connection closed.
+            }
+        }
+    }
+
+    private fun awaitPermission(context: Context): Boolean {
+        if (hasPermission(context)) return true
+        askForCamera?.invoke()
+        val end = System.currentTimeMillis() + PERMISSION_WAIT_MS
+        while (System.currentTimeMillis() < end) {
+            Thread.sleep(250)
+            if (hasPermission(context)) {
+                ContainerService.allowDevices(context)
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun readLine(input: InputStream): String? {
+        val sb = StringBuilder()
+        while (sb.length < 128) {
+            val c = input.read()
+            if (c < 0) return null
+            if (c == '\n'.code) return sb.toString()
+            sb.append(c.toChar())
+        }
+        return null
+    }
+
+    /** One open camera sending I420 frames of [width] x [height] to [out]. */
+    @SuppressLint("MissingPermission") // checked by awaitPermission
+    private class CameraStream(
+        private val context: Context,
+        facing: Int,
+        private val width: Int,
+        private val height: Int,
+        fps: Int,
+        private val out: OutputStream,
+    ) : Closeable {
+        private val manager = context.getSystemService(CameraManager::class.java)
+        private val thread = HandlerThread("camera-frames").apply { start() }
+        private val handler = Handler(thread.looper)
+        private val executor = Executor { handler.post(it) }
+        private val cameraId: String
+        private val sensorOrientation: Int
+        private val isFront = facing == CameraCharacteristics.LENS_FACING_FRONT
+        private val fpsRange: Range<Int>?
+        private val reader = ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, 3)
+        private val frame = ByteArray(HEADER_BYTES + width * height * 3 / 2)
+        private var device: CameraDevice? = null
+        private var session: CameraCaptureSession? = null
+        @Volatile var failed = false
+            private set
+
+        init {
+            cameraId = manager.cameraIdList.firstOrNull {
+                manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == facing
+            } ?: run { close(); throw IllegalStateException("no such camera") }
+            val chars = manager.getCameraCharacteristics(cameraId)
+            sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+            val sizes = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                ?.getOutputSizes(ImageFormat.YUV_420_888).orEmpty()
+            if (Size(width, height) !in sizes) {
+                close()
+                throw IllegalStateException("camera cannot deliver ${width}x$height")
+            }
+            // Prefer a range ending at the wanted rate that may drop lower in the dark.
+            fpsRange = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                ?.filter { it.upper == fps }?.minByOrNull { it.lower }
+        }
+
+        fun start() {
+            val opened = CountDownLatch(1)
+            reader.setOnImageAvailableListener({ r ->
+                r.acquireLatestImage()?.use(::send)
+            }, handler)
+            manager.openCamera(cameraId, executor, object : CameraDevice.StateCallback() {
+                override fun onOpened(camera: CameraDevice) {
+                    device = camera
+                    configure(camera)
+                    opened.countDown()
+                }
+
+                override fun onDisconnected(camera: CameraDevice) {
+                    failed = true
+                    camera.close()
+                    opened.countDown()
+                }
+
+                override fun onError(camera: CameraDevice, error: Int) {
+                    Log.w(TAG, "Camera error $error")
+                    failed = true
+                    camera.close()
+                    opened.countDown()
+                }
+            })
+            opened.await(OPEN_TIMEOUT_S, TimeUnit.SECONDS)
+        }
+
+        private fun configure(camera: CameraDevice) {
+            val config = SessionConfiguration(
+                SessionConfiguration.SESSION_REGULAR,
+                listOf(OutputConfiguration(reader.surface)),
+                executor,
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(s: CameraCaptureSession) {
+                        session = s
+                        val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                            addTarget(reader.surface)
+                            fpsRange?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+                        }
+                        runCatching { s.setRepeatingRequest(request.build(), null, handler) }
+                            .onFailure { failed = true }
+                    }
+
+                    override fun onConfigureFailed(s: CameraCaptureSession) {
+                        failed = true
+                    }
+                },
+            )
+            camera.createCaptureSession(config)
+        }
+
+        /** Whether the picture has to be turned by 180° to be upright. */
+        private fun upsideDown(): Boolean {
+            val rotation = when (context.getSystemService(DisplayManager::class.java)
+                .getDisplay(Display.DEFAULT_DISPLAY)?.rotation) {
+                Surface.ROTATION_90 -> 90
+                Surface.ROTATION_180 -> 180
+                Surface.ROTATION_270 -> 270
+                else -> 0
+            }
+            val turn = if (isFront) (sensorOrientation + rotation) % 360 else (sensorOrientation - rotation + 360) % 360
+            return turn == 180
+        }
+
+        private fun send(image: Image) {
+            if (failed) return
+            frame[0] = if (upsideDown()) 1 else 0
+            var o = HEADER_BYTES
+            val planes = image.planes
+            // Y: full resolution, one byte per pixel.
+            val y = planes[0].buffer
+            val yStride = planes[0].rowStride
+            for (row in 0 until height) {
+                y.position(row * yStride)
+                y.get(frame, o, width)
+                o += width
+            }
+            // U, then V: quarter resolution, possibly interleaved (pixel stride 2).
+            for (p in 1..2) {
+                val buf = planes[p].buffer
+                val rowStride = planes[p].rowStride
+                val pixelStride = planes[p].pixelStride
+                for (row in 0 until height / 2) {
+                    val base = row * rowStride
+                    if (pixelStride == 1) {
+                        buf.position(base)
+                        buf.get(frame, o, width / 2)
+                        o += width / 2
+                    } else {
+                        for (col in 0 until width / 2) frame[o++] = buf.get(base + col * pixelStride)
+                    }
+                }
+            }
+            runCatching { out.write(frame) }.onFailure { failed = true }
+        }
+
+        override fun close() {
+            runCatching { session?.close() }
+            runCatching { device?.close() }
+            runCatching { reader.close() }
+            thread.quitSafely()
+        }
+    }
+}
