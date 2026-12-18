@@ -37,6 +37,8 @@ object MachineArchive {
     const val FORMAT = 1
     private val TOP_LEVEL = setOf(CONFIG, "image.txt", "rootfs", "vault")
     private const val BLOCK = 512
+    /** Free space left on the phone after an import. */
+    private const val SPACE_RESERVE = 512L * 1024 * 1024
 
     /** Packs the stopped machine in [machineDir] with its [config] into [out]. */
     fun export(machineDir: File, config: JSONObject, out: OutputStream, onProgress: (Double) -> Unit) {
@@ -139,7 +141,10 @@ object MachineArchive {
                         onProgress((read.toDouble() / size).coerceAtMost(0.99))
                     }
                 }
-                GZIPInputStream(counted, 1 shl 16).use { copyChecked(it, out) }
+                // Leave room on the phone: a crafted file could unpack to far
+                // more than its own size.
+                val limit = (machineDir.parentFile ?: machineDir).usableSpace - SPACE_RESERVE
+                GZIPInputStream(counted, 1 shl 16).use { copyChecked(it, out, limit) }
             } catch (e: Exception) {
                 failure = e
                 throw e
@@ -184,11 +189,22 @@ object MachineArchive {
 
     // --- Checking the tar stream -------------------------------------------
 
-    /** Copies a tar stream, refusing entries outside the expected names. */
-    private fun copyChecked(input: InputStream, out: OutputStream) {
+    /**
+     * Copies a tar stream, refusing anything that could write outside the
+     * machine: names outside the expected folders, paths through a symlink
+     * the archive itself created (tar would follow it, wherever it points),
+     * and hardlinks to files outside the archive. Symlinks themselves may
+     * point anywhere; a Debian root filesystem is full of absolute ones, and
+     * they are only followed inside the machine. Stops when the content gets
+     * larger than [limit] bytes.
+     */
+    internal fun copyChecked(input: InputStream, out: OutputStream, limit: Long = Long.MAX_VALUE) {
         val header = ByteArray(BLOCK)
         val buf = ByteArray(1 shl 16)
         var nextName: String? = null
+        var nextLink: String? = null
+        val symlinks = HashSet<String>()
+        var total = 0L
         while (readBlock(input, header)) {
             out.write(header)
             if (header.all { it == 0.toByte() }) continue // end of archive (and padding)
@@ -204,13 +220,34 @@ object MachineArchive {
                     val text = String(data, 0, size.toInt(), Charsets.UTF_8)
                     when (type) {
                         'L' -> nextName = text.trimEnd('\u0000')
-                        'x' -> text.lineSequence().firstOrNull { it.contains(" path=") }
-                            ?.let { nextName = it.substringAfter(" path=") }
+                        'K' -> nextLink = text.trimEnd('\u0000')
+                        'x' -> for (line in text.lineSequence()) {
+                            if (line.contains(" path=")) nextName = line.substringAfter(" path=")
+                            if (line.contains(" linkpath=")) nextLink = line.substringAfter(" linkpath=")
+                        }
                     }
                 }
                 else -> {
-                    checkName(nextName ?: entryName(header))
+                    val name = checkName(nextName ?: entryName(header))
+                    val link = nextLink ?: field(header, 157, 100)
                     nextName = null
+                    nextLink = null
+                    // A parent folder (or the entry itself) that is a symlink
+                    // from this archive would lead the write elsewhere.
+                    if ((1..name.size).any { name.subList(0, it).joinToString("/") in symlinks }) {
+                        throw IOException("The file holds unexpected content: ${name.joinToString("/")}")
+                    }
+                    when (type) {
+                        '2' -> symlinks += name.joinToString("/")
+                        '1' -> {
+                            val target = checkName(link)
+                            if ((1..target.size).any { target.subList(0, it).joinToString("/") in symlinks }) {
+                                throw IOException("The file holds unexpected content: $link")
+                            }
+                        }
+                    }
+                    total += size
+                    if (total > limit) throw IOException("The machine in the file is too large for the free space")
                     var left = padded
                     while (left > 0) {
                         val n = input.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
@@ -224,19 +261,23 @@ object MachineArchive {
         out.flush()
     }
 
-    private fun checkName(raw: String) {
+    /** The parts of an allowed entry name ("." parts dropped); throws for others. */
+    private fun checkName(raw: String): List<String> {
         val name = raw.removePrefix("./")
-        val parts = name.split('/').filter { it.isNotEmpty() }
+        val parts = name.split('/').filter { it.isNotEmpty() && it != "." }
         if (name.startsWith("/") || ".." in parts || parts.firstOrNull() !in TOP_LEVEL) {
             throw IOException("The file holds unexpected content: $raw")
         }
+        return parts
     }
 
+    private fun field(h: ByteArray, from: Int, len: Int) =
+        String(h, from, len, Charsets.UTF_8).substringBefore('\u0000')
+
     private fun entryName(h: ByteArray): String {
-        fun field(from: Int, len: Int) = String(h, from, len, Charsets.UTF_8).substringBefore('\u0000')
-        val name = field(0, 100)
+        val name = field(h, 0, 100)
         val ustar = String(h, 257, 5, Charsets.US_ASCII) == "ustar"
-        val prefix = if (ustar) field(345, 155) else ""
+        val prefix = if (ustar) field(h, 345, 155) else ""
         return if (prefix.isEmpty()) name else "$prefix/$name"
     }
 

@@ -61,4 +61,6 @@ dependencies {
     implementation("org.tukaani:xz:1.13")
     // Drivers for USB serial adapters (CDC-ACM, CH34x, CP210x, FTDI, PL2303).
     implementation("com.github.mik3y:usb-serial-for-android:3.12.0")
+
+    testImplementation("junit:junit:4.13.2")
 }

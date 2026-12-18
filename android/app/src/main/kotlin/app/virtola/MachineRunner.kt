@@ -120,31 +120,35 @@ class MachineRunner(
             val key = homeKey(id, password)
             HomeVault.unseal(id, machineDir(id), runtime.rootfsDir(id), key)
         }
-        // A picture of a screen that is now protected must not stay around.
-        if (locked || encrypted) DesktopPreview.saved(machineDir(id)).delete()
+        // From here on, a failure must undo every step taken so far: no
+        // helper left running, no home left decrypted.
+        val opened = ArrayList<java.io.Closeable>()
+        var started: Process? = null
+        val (entry, log) = try {
+            // A picture of a screen that is now protected must not stay around.
+            if (locked || encrypted) DesktopPreview.saved(machineDir(id)).delete()
 
-        ensureBootScript(runtime.rootfsDir(id))
-        GuestFiles.install(context, runtime.rootfsDir(id))
-        // Shared memory does not outlive the machine, as on a real system.
-        MachineInstaller.deleteTree(runtime.shmDir(id).toPath())
-        val log = consoleLog(id)
-        trimLog(log)
-        log.appendText("\n$START_MARKER ${java.util.Date()} ---\n")
+            ensureBootScript(runtime.rootfsDir(id))
+            GuestFiles.install(context, runtime.rootfsDir(id))
+            // Shared memory does not outlive the machine, as on a real system.
+            MachineInstaller.deleteTree(runtime.shmDir(id).toPath())
+            val log = consoleLog(id)
+            trimLog(log)
+            log.appendText("\n$START_MARKER ${java.util.Date()} ---\n")
 
-        val session = Session(
-            freeDisplay(),
-            width.coerceIn(640, 7680),
-            height.coerceIn(480, 4320),
-            margin.coerceAtLeast(0),
-        )
-        File(runtime.rootfsDir(id), NetworkBridge.GUEST_PATH.removePrefix("/")).mkdirs()
-        val binds = (if (shareStorage) sharedStorageBinds(id) else emptyList()) +
-            ContainerRuntime.Bind(BatteryBridge.directory(context).path, BatteryBridge.GUEST_PATH) +
-            ContainerRuntime.Bind(NetworkBridge.directory(context).path, NetworkBridge.GUEST_PATH)
-        val gpu = if (useGpu) GpuBridge.start(context, id, runtime.rootfsDir(id)) else null
-        val serial = SerialBridge.start(context, id)
-        val process = try {
-            runtime.startProcess(
+            val session = Session(
+                freeDisplay(),
+                width.coerceIn(640, 7680),
+                height.coerceIn(480, 4320),
+                margin.coerceAtLeast(0),
+            )
+            File(runtime.rootfsDir(id), NetworkBridge.GUEST_PATH.removePrefix("/")).mkdirs()
+            val binds = (if (shareStorage) sharedStorageBinds(id) else emptyList()) +
+                ContainerRuntime.Bind(BatteryBridge.directory(context).path, BatteryBridge.GUEST_PATH) +
+                ContainerRuntime.Bind(NetworkBridge.directory(context).path, NetworkBridge.GUEST_PATH)
+            val gpu = if (useGpu) GpuBridge.start(context, id, runtime.rootfsDir(id))?.also { opened += it } else null
+            val serial = SerialBridge.start(context, id).also { opened += it }
+            val process = runtime.startProcess(
                 id,
                 "exec /bin/sh $BOOT_SCRIPT",
                 log,
@@ -155,23 +159,27 @@ class MachineRunner(
                     "VIRTOLA_HEIGHT" to session.height.toString(),
                     "VIRTOLA_USER" to MachineInstaller.DESKTOP_USER,
                 ) + FIREFOX_ENV + (if (gpu != null) GpuBridge.SESSION_ENV else emptyMap()),
-            )
+            ).also { started = it }
+            val outbox = FileTransfer.watchOutbox(context, runtime.rootfsDir(id))
+            opened += java.io.Closeable { outbox.stopWatching() }
+            val camera = CameraBridge.start(context, id, runtime.rootfsDir(id)).also { opened += it }
+            val usb = UsbBridge.start(context, id, runtime.rootfsDir(id)).also { opened += it }
+            Running(process, session, outbox, camera, usb, gpu, serial, locked || encrypted) to log
         } catch (e: Exception) {
-            gpu?.close()
-            serial.close()
-            if (encrypted) runCatching { HomeVault.seal(id, machineDir(id), runtime.rootfsDir(id)) }
+            started?.let { p ->
+                pidOf(p)?.let { root -> (guestProcesses(root) + root).forEach { signal(it, OsConstants.SIGKILL) } }
+                    ?: p.destroy()
+                p.waitFor(5, TimeUnit.SECONDS)
+            }
+            opened.asReversed().forEach { runCatching { it.close() } }
+            if (encrypted) {
+                runCatching { HomeVault.seal(id, machineDir(id), runtime.rootfsDir(id)) }
+                    .onFailure { android.util.Log.e(TAG, "Cannot seal the home of $id after a failed start", it) }
+            }
             throw e
         }
-        val entry = Running(
-            process,
-            session,
-            FileTransfer.watchOutbox(context, runtime.rootfsDir(id)),
-            CameraBridge.start(context, id, runtime.rootfsDir(id)),
-            UsbBridge.start(context, id, runtime.rootfsDir(id)),
-            gpu,
-            serial,
-            locked || encrypted,
-        )
+        val process = entry.process
+        val session = entry.session
         running[id] = entry
         emitStatus(id, running = true, session = session)
         ContainerService.update(context)
