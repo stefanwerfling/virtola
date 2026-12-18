@@ -210,6 +210,15 @@ class HostPlatform {
       .where((e) => e['type'] == 'disk')
       .map((e) => (e['id'] as String, e['diskMb'] as int));
 
+  /// The end of a machine's setup log, or null if there is none.
+  Future<String?> setupLog(String id) async {
+    try {
+      return await _channel.invokeMethod<String>('setupLog', {'id': id});
+    } on MissingPluginException {
+      return null; // No native side (tests).
+    }
+  }
+
   /// Asks for the disk usage of [ids]; answers arrive via [diskEvents].
   Future<void> refreshDisk(Iterable<String> ids) async {
     try {
@@ -253,8 +262,10 @@ class HostPlatform {
   }
 
   /// Starts downloading and setting up the machine in the background.
-  Future<void> install(Machine machine) =>
-      _channel.invokeMethod('install', {'id': machine.id});
+  Future<void> install(Machine machine) => _channel.invokeMethod('install', {
+    'id': machine.id,
+    'language': machine.language,
+  });
 
   /// Removes all files of the machine.
   Future<void> deleteFiles(Machine machine) =>
@@ -300,6 +311,19 @@ class HostPlatform {
       _channel.invokeMethod('requestStorageAccess');
 
   /// Opens Android's developer options. Returns false if that is not possible.
+  /// Whether Android may put Virtola to sleep when the screen is off.
+  Future<bool> batteryOptimized() async {
+    try {
+      return await _channel.invokeMethod<bool>('batteryOptimized') ?? false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  /// Shows Android's dialog to leave Virtola out of battery optimization.
+  Future<bool> requestBatteryExemption() async =>
+      await _channel.invokeMethod<bool>('requestBatteryExemption') ?? false;
+
   Future<bool> openDeveloperOptions() async =>
       await _channel.invokeMethod<bool>('openDeveloperOptions') ?? false;
 

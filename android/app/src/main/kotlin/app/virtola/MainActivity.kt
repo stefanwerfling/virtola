@@ -43,6 +43,22 @@ class MainActivity : FlutterActivity() {
                     requestStorageAccess()
                     result.success(null)
                 }
+                "batteryOptimized" -> {
+                    val power = getSystemService(android.os.PowerManager::class.java)
+                    result.success(!power.isIgnoringBatteryOptimizations(packageName))
+                }
+                "requestBatteryExemption" -> {
+                    // Android's own dialog: "Let app always run in background?"
+                    val opened = runCatching {
+                        startActivity(
+                            android.content.Intent(
+                                android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                android.net.Uri.parse("package:$packageName"),
+                            ),
+                        )
+                    }.isSuccess
+                    result.success(opened)
+                }
                 "openDeveloperOptions" -> {
                     val opened = runCatching {
                         startActivity(
@@ -57,7 +73,10 @@ class MainActivity : FlutterActivity() {
                 "install" -> {
                     val id = call.argument<String>("id")!!
                     runCatching { MachineInstaller.validateId(id) }
-                        .onSuccess { result.success(installer.install(id)) }
+                        .onSuccess {
+                            val locale = MachineInstaller.checkedLocale(call.argument<String>("language"))
+                            result.success(installer.install(id, locale))
+                        }
                         .onFailure { result.error("INVALID", it.message, null) }
                 }
                 "delete" -> {
@@ -159,6 +178,17 @@ class MainActivity : FlutterActivity() {
                         }.start()
                     }
                 }
+                "setupLog" -> {
+                    val id = call.argument<String>("id")!!
+                    if (runCatching { MachineInstaller.validateId(id) }.isFailure) {
+                        result.success(null)
+                    } else {
+                        Thread {
+                            val text = runCatching { installer.setupLog(id) }.getOrNull()
+                            main.post { result.success(text) }
+                        }.start()
+                    }
+                }
                 "refreshDisk" -> {
                     val monitor = Virtola.monitor(this)
                     call.argument<List<String>>("ids").orEmpty()
@@ -178,7 +208,11 @@ class MainActivity : FlutterActivity() {
                         val gpu = call.argument<Boolean>("useGpu") ?: true
                         val locked = call.argument<Boolean>("locked") ?: false
                         val password = call.argument<String>("password")
-                        background(result) { runner.start(id, w, h, margin, share, gpu, locked, password) }
+                        val locale = MachineInstaller.checkedLocale(call.argument<String>("language"))
+                        background(result) {
+                            val name = call.argument<String>("name")?.take(80) ?: id
+                            runner.start(id, w, h, margin, share, gpu, locked, password, locale, name)
+                        }
                     }
                 }
                 "openDesktop" -> {

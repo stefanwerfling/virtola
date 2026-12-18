@@ -95,6 +95,11 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
             ),
         )
         locked = intent.getBooleanExtra(EXTRA_LOCKED, false)
+        // Opened from the notification: a locked machine was not unlocked in
+        // the app first, so it asks right away (see onStart).
+        if (locked && intent.getBooleanExtra(EXTRA_UNLOCK_FIRST, false)) {
+            awaySince = android.os.SystemClock.elapsedRealtime() - RELOCK_AFTER_MS
+        }
         shield = android.view.View(this).apply {
             setBackgroundColor(android.graphics.Color.BLACK)
             visibility = android.view.View.GONE
@@ -128,6 +133,15 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     override fun onStop() {
         if (locked) awaySince = android.os.SystemClock.elapsedRealtime()
         super.onStop()
+    }
+
+    /** From the notification while showing: another machine shows anew. */
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        if (intent.getStringExtra(EXTRA_MACHINE) != machineId) {
+            setIntent(intent)
+            recreate()
+        }
     }
 
     override fun onStart() {
@@ -835,6 +849,20 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     companion object {
         const val EXTRA_MACHINE = "machine"
         const val EXTRA_LOCKED = "locked"
+        /** Ask to unlock a locked machine before showing it. */
+        const val EXTRA_UNLOCK_FIRST = "unlockFirst"
+
+        /** Opens the desktop of a running machine, e.g. from the notification. */
+        fun intent(context: android.content.Context, machine: MachineRunner.Active) =
+            android.content.Intent(context, DesktopActivity::class.java)
+                .putExtra(EXTRA_MACHINE, machine.id)
+                .putExtra(EXTRA_LOCKED, machine.locked)
+                .putExtra(EXTRA_UNLOCK_FIRST, true)
+                .addFlags(
+                    android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
+                        android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP,
+                )
         /** Time away after which a locked machine asks for unlocking again. */
         private const val RELOCK_AFTER_MS = 60_000L
         private const val REQUEST_DEVICE = 1

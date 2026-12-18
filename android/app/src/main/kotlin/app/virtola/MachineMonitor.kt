@@ -28,6 +28,8 @@ class MachineMonitor(
     /** Last CPU time (ticks) per pid, per machine, to compute the load. */
     private val lastTicks = ConcurrentHashMap<String, Map<Int, Long>>()
     private val lastSample = ConcurrentHashMap<String, Long>()
+    /** When memory was last measured, and the result, per machine. */
+    private val lastMemory = ConcurrentHashMap<String, Pair<Long, Long>>()
     private val lastDisk = ConcurrentHashMap<String, Long>()
 
     /** Walking a whole root filesystem takes a while: one at a time. */
@@ -59,6 +61,7 @@ class MachineMonitor(
                 // A load averaged over the pause would mislead.
                 lastTicks.clear()
                 lastSample.clear()
+                lastMemory.clear()
                 Thread.sleep(INTERVAL_MS)
                 continue
             }
@@ -69,6 +72,7 @@ class MachineMonitor(
             }
             lastTicks.keys.retainAll(ids.toSet())
             lastSample.keys.retainAll(ids.toSet())
+            lastMemory.keys.retainAll(ids.toSet())
             Thread.sleep(INTERVAL_MS)
         }
     }
@@ -76,12 +80,16 @@ class MachineMonitor(
     private fun sample(id: String, now: Long) {
         val pids = runner.processIds(id)
         if (pids.isEmpty()) return
+        // smaps_rollup makes the kernel walk all of a process's memory, so
+        // memory is measured less often than CPU load.
+        val measureMemory = now - (lastMemory[id]?.first ?: 0) >= MEMORY_INTERVAL_MS
         var memoryKb = 0L
         val ticks = HashMap<Int, Long>(pids.size)
         for (pid in pids) {
-            memoryKb += memoryKb(pid)
+            if (measureMemory) memoryKb += memoryKb(pid)
             cpuTicks(pid)?.let { ticks[pid] = it }
         }
+        if (measureMemory) lastMemory[id] = now to memoryKb else memoryKb = lastMemory[id]?.second ?: 0
         // Load since the last sample; processes that ended meanwhile are lost.
         val previous = lastTicks[id]
         val since = lastSample[id]
@@ -160,5 +168,6 @@ class MachineMonitor(
     companion object {
         private const val INTERVAL_MS = 2000L
         private const val DISK_INTERVAL_MS = 60_000L
+        private const val MEMORY_INTERVAL_MS = 10_000L
     }
 }

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Status bar icon: the launcher icon's monitor with the V, in one colour. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="56"
+    android:viewportHeight="56">
+    <group android:translateX="-26" android:translateY="-28">
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:fillType="evenOdd"
+            android:pathData="M33,34h42a5,5 0,0 1,5 5v26a5,5 0,0 1,-5 5h-42a5,5 0,0 1,-5 -5v-26a5,5 0,0 1,5 -5z M34,38h40a2,2 0,0 1,2 2v22a2,2 0,0 1,-2 2h-40a2,2 0,0 1,-2 -2v-22a2,2 0,0 1,2 -2z" />
+        <path
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="4.5"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:pathData="M44,44L54,58L64,44" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M50,70h8v5h-8z M44,75h20a1.5,1.5 0,0 1,1.5 1.5v0a1.5,1.5 0,0 1,-1.5 1.5h-20a1.5,1.5 0,0 1,-1.5 -1.5v0a1.5,1.5 0,0 1,1.5 -1.5z" />
+    </group>
+</vector>

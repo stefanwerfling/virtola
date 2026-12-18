@@ -61,6 +61,15 @@ void main() {
     expect((sealed.encrypted, sealed.protected), (true, true));
   });
 
+  test('Language follows the phone unless set, and can be reset', () {
+    expect(Machine.fromJson(sample.toJson()).language, isNull);
+    final german = sample.copyWith(language: 'de_DE.UTF-8');
+    expect(Machine.fromJson(german.toJson()).language, 'de_DE.UTF-8');
+    // copyWith without the argument keeps it; null resets to the phone's.
+    expect(german.copyWith(cpuCores: 2).language, 'de_DE.UTF-8');
+    expect(german.copyWith(language: null).language, isNull);
+  });
+
   test('Repository saves and loads', () async {
     expect(await repo.loadAll(), isEmpty);
     await repo.saveAll([sample]);
@@ -370,6 +379,9 @@ class _MemoryRepository extends MachineRepository {
 /// No MethodChannel: in the widget test's fake-async zone an unanswered
 /// platform call would block the test forever.
 class _FakeHost extends HostPlatform {
+  @override
+  Future<bool> batteryOptimized() async => false;
+
   @override
   Future<({bool encrypted, bool deviceKey})> homeInfo(String id) async =>
       (encrypted: false, deviceKey: false);

@@ -35,6 +35,9 @@ class MachineListPage extends StatelessWidget {
       ),
     );
     if (result == null || !context.mounted) return;
+    // A new machine is set up right after saving.
+    if (machine == null) await _checkBatteryOptimization(context);
+    if (!context.mounted) return;
     if (machine != null && result.encrypted != machine.encrypted) {
       result = await _changeEncryption(context, machine, result);
     }
@@ -269,6 +272,7 @@ class MachineListPage extends StatelessWidget {
 
   Future<void> _install(BuildContext context, Machine m) async {
     final messenger = ScaffoldMessenger.of(context);
+    await _checkBatteryOptimization(context);
     final error = await controller.install(m);
     if (error != null) messenger.showSnackBar(SnackBar(content: Text(error)));
   }
@@ -344,6 +348,37 @@ class MachineListPage extends StatelessWidget {
       return false;
     }
     return choice == 'start';
+  }
+
+  /// Before a setup: asks to be left out of battery optimization, so the
+  /// setup goes on with the screen off. Never stops the setup.
+  Future<void> _checkBatteryOptimization(BuildContext context) async {
+    if (!await controller.batteryOptimized() || !context.mounted) return;
+    final allow = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        icon: const Icon(Icons.battery_charging_full),
+        title: const Text('Keep running with the screen off?'),
+        content: const Text(
+          'Setting up a machine takes a while. Android may pause Virtola to '
+          'save battery when the screen is off, which can break the setup '
+          'and stop running machines.\n\n'
+          'Allow Virtola to run in the background without restrictions? You '
+          'can change this later in the app settings under "Battery".',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Not now'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Allow'),
+          ),
+        ],
+      ),
+    );
+    if (allow == true) await controller.requestBatteryExemption();
   }
 
   /// Warns when Android would kill the desktop for using too many processes.
@@ -446,6 +481,7 @@ class MachineListPage extends StatelessWidget {
                       diskMb: controller.diskMbOf(m),
                       preview: controller.previewOf(m),
                       install: controller.installProgressOf(m),
+                      loadSetupLog: () => controller.setupLog(m),
                       onInstall: () => _install(context, m),
                       onToggle: () => _toggle(context, m),
                       onOpen: controller.sessionOf(m) == null
@@ -474,6 +510,7 @@ class _MachineCard extends StatelessWidget {
     required this.installed,
     required this.error,
     required this.install,
+    required this.loadSetupLog,
     this.stats,
     this.diskMb,
     this.preview,
@@ -492,6 +529,7 @@ class _MachineCard extends StatelessWidget {
   final bool installed;
   final String? error;
   final InstallProgress? install;
+  final Future<String?> Function() loadSetupLog;
   final MachineStats? stats;
   final int? diskMb;
   final Uint8List? preview;
@@ -635,43 +673,163 @@ class _MachineCard extends StatelessWidget {
             onTap: running ? onOpen : null,
           );
 
+    final layout = LayoutBuilder(
+      builder: (context, c) => c.maxWidth < 560
+          ? Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    icon,
+                    const SizedBox(width: 16),
+                    Expanded(child: info),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                // Running machines have one button more; on the
+                // narrowest phones the row shrinks a little instead of
+                // overflowing.
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: FittedBox(fit: BoxFit.scaleDown, child: actions),
+                ),
+              ],
+            )
+          : Row(
+              children: [
+                icon,
+                const SizedBox(width: 16),
+                Expanded(child: info),
+                actions,
+              ],
+            ),
+    );
+
     return Card(
       margin: const EdgeInsets.only(bottom: 12),
       child: Padding(
         padding: const EdgeInsets.all(16),
         // Narrow (phone portrait): actions below the text; wide (DeX): beside it.
-        child: LayoutBuilder(
-          builder: (context, c) => c.maxWidth < 560
-              ? Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Row(
-                      children: [
-                        icon,
-                        const SizedBox(width: 16),
-                        Expanded(child: info),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    // Running machines have one button more; on the
-                    // narrowest phones the row shrinks a little instead of
-                    // overflowing.
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: FittedBox(fit: BoxFit.scaleDown, child: actions),
-                    ),
-                  ],
-                )
-              : Row(
-                  children: [
-                    icon,
-                    const SizedBox(width: 16),
-                    Expanded(child: info),
-                    actions,
-                  ],
-                ),
-        ),
+        child: installing || installFailed
+            ? Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  layout,
+                  _SetupLog(load: loadSetupLog, live: installing),
+                ],
+              )
+            : layout,
       ),
+    );
+  }
+}
+
+/// The setup's output, folded away until asked for. While the setup runs
+/// it is read again every second and follows the end, unless the user has
+/// scrolled up to read.
+class _SetupLog extends StatefulWidget {
+  const _SetupLog({required this.load, required this.live});
+
+  final Future<String?> Function() load;
+  final bool live;
+
+  @override
+  State<_SetupLog> createState() => _SetupLogState();
+}
+
+class _SetupLogState extends State<_SetupLog> {
+  static const _maxLines = 400;
+
+  final _scroll = ScrollController();
+  bool _open = false;
+  String _text = '';
+  Timer? _timer;
+
+  @override
+  void didUpdateWidget(_SetupLog old) {
+    super.didUpdateWidget(old);
+    if (old.live != widget.live) _follow();
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  void _toggle() {
+    setState(() => _open = !_open);
+    _follow();
+  }
+
+  /// Reads the log now and, while open and the setup runs, every second.
+  void _follow() {
+    _timer?.cancel();
+    _timer = null;
+    if (!_open) return;
+    _refresh();
+    if (widget.live) {
+      _timer = Timer.periodic(const Duration(seconds: 1), (_) => _refresh());
+    }
+  }
+
+  Future<void> _refresh() async {
+    final text = await widget.load();
+    if (!mounted || text == null || text == _text) return;
+    final atEnd =
+        !_scroll.hasClients ||
+        _scroll.position.pixels >= _scroll.position.maxScrollExtent - 24;
+    final lines = text.trimRight().split('\n');
+    setState(() {
+      _text = lines.length > _maxLines
+          ? lines.sublist(lines.length - _maxLines).join('\n')
+          : lines.join('\n');
+    });
+    if (atEnd) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_scroll.hasClients) {
+          _scroll.jumpTo(_scroll.position.maxScrollExtent);
+        }
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton.icon(
+            onPressed: _toggle,
+            icon: Icon(_open ? Icons.expand_less : Icons.expand_more),
+            label: Text(_open ? 'Hide setup log' : 'Show setup log'),
+          ),
+        ),
+        if (_open)
+          Container(
+            height: 260,
+            padding: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              color: theme.colorScheme.surfaceContainerHighest,
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: SingleChildScrollView(
+              controller: _scroll,
+              child: SelectableText(
+                _text.isEmpty ? 'No output yet.' : _text,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  fontFamily: 'monospace',
+                  fontSize: 11,
+                  height: 1.3,
+                ),
+              ),
+            ),
+          ),
+      ],
     );
   }
 }

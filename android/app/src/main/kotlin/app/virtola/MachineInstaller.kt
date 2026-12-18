@@ -38,6 +38,21 @@ class MachineInstaller(
     private val running = ConcurrentHashMap.newKeySet<String>()
 
     fun machineDir(id: String) = File(context.filesDir, "machines/$id")
+
+    /** The end of a machine's setup log (at most [maxBytes]), or null if there is none. */
+    fun setupLog(id: String, maxBytes: Int = 64 * 1024): String? {
+        val log = File(machineDir(id), "provision.log")
+        if (!log.isFile) return null
+        java.io.RandomAccessFile(log, "r").use { f ->
+            val start = (f.length() - maxBytes).coerceAtLeast(0)
+            val bytes = ByteArray((f.length() - start).toInt())
+            f.seek(start)
+            f.readFully(bytes)
+            val text = String(bytes, Charsets.UTF_8)
+            // Do not start in the middle of a line.
+            return if (start > 0) text.substringAfter('\n') else text
+        }
+    }
     private fun installedMarker(id: String) = File(machineDir(id), ".installed")
     private fun rootfsMarker(id: String) = File(machineDir(id), ".rootfs")
 
@@ -57,12 +72,13 @@ class MachineInstaller(
             .orEmpty()
 
     /** Starts installing in the background. Returns false if already running. */
-    fun install(id: String): Boolean {
+    /** Sets up machine [id]; [locale] is Linux's language, null for the phone's. */
+    fun install(id: String, locale: String? = null): Boolean {
         if (!running.add(id)) return false
         ContainerService.update(context)
         Thread {
             try {
-                installBlocking(id)
+                installBlocking(id, locale)
                 emit(Progress(id, Phase.DONE, 1.0))
             } catch (e: Exception) {
                 emit(Progress(id, Phase.ERROR, null, e.message ?: e.javaClass.simpleName))
@@ -80,10 +96,10 @@ class MachineInstaller(
         deleteTree(machineDir(id).toPath())
     }
 
-    private fun installBlocking(id: String) {
+    private fun installBlocking(id: String, locale: String?) {
         validateId(id)
         if (!isRootfsReady(id)) installRootfs(id)
-        provision(id)
+        provision(id, locale)
         installedMarker(id).writeText(SETUP_VERSION + "\n")
     }
 
@@ -125,7 +141,7 @@ class MachineInstaller(
      * comes from apt: "N newly installed" sets the total, every "Setting up"
      * line counts one package.
      */
-    private fun provision(id: String) {
+    private fun provision(id: String, locale: String?) {
         emit(Progress(id, Phase.PROVISIONING, null, "Starting"))
         val script = File(runtime.rootfsDir(id), PROVISION_SCRIPT.removePrefix("/"))
         script.parentFile?.mkdirs()
@@ -145,7 +161,7 @@ class MachineInstaller(
                 "exec /bin/sh $PROVISION_SCRIPT",
                 timeoutMinutes = 120,
                 env = mapOf(
-                    "VIRTOLA_LOCALE" to androidLocale(),
+                    "VIRTOLA_LOCALE" to (locale ?: androidLocale()),
                     "VIRTOLA_TZ" to java.util.TimeZone.getDefault().id,
                     "VIRTOLA_USER" to DESKTOP_USER,
                 ),
@@ -168,6 +184,8 @@ class MachineInstaller(
                 val now = System.currentTimeMillis()
                 if (now - lastEmit > 300 || isStep) {
                     lastEmit = now
+                    // So the log the app shows (setupLog) keeps up.
+                    writer.flush()
                     val fraction = if (total > 0) (done.toDouble() / total).coerceAtMost(1.0) else null
                     emit(Progress(id, Phase.PROVISIONING, fraction, step))
                 }
@@ -180,10 +198,6 @@ class MachineInstaller(
     }
 
     /** Android locale as a glibc locale name, e.g. de_DE.UTF-8. */
-    private fun androidLocale(): String {
-        val l = java.util.Locale.getDefault()
-        return if (l.country.isNotEmpty()) "${l.language}_${l.country}.UTF-8" else "en_US.UTF-8"
-    }
 
     private fun download(id: String, url: String, target: File, sha256: String) {
         emit(Progress(id, Phase.DOWNLOADING, 0.0))
@@ -332,6 +346,16 @@ class MachineInstaller(
     }
 
     companion object {
+        /** The phone's language as a Linux locale, e.g. "de_DE.UTF-8". */
+        fun androidLocale(): String {
+            val l = java.util.Locale.getDefault()
+            return if (l.country.isNotEmpty()) "${l.language}_${l.country}.UTF-8" else "en_US.UTF-8"
+        }
+
+        /** [locale] if it is a plain locale name like "de_DE.UTF-8", else null. */
+        fun checkedLocale(locale: String?): String? =
+            locale?.takeIf { Regex("[a-z]{2,3}_[A-Z]{2}\\.UTF-8").matches(it) }
+
         /** Bump when provisioning changes; older machines are set up again. */
         const val SETUP_VERSION = "6"
         const val DESKTOP_USER = "dev"

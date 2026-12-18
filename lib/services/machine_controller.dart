@@ -72,6 +72,12 @@ class MachineController extends ChangeNotifier {
   /// Current or last failed install of [m], or null if none.
   InstallProgress? installProgressOf(Machine m) => _install[m.id];
 
+  Future<bool> batteryOptimized() => _host.batteryOptimized();
+  Future<bool> requestBatteryExemption() => _host.requestBatteryExemption();
+
+  /// The end of [m]'s setup log, for following the setup.
+  Future<String?> setupLog(Machine m) => _host.setupLog(m.id);
+
   bool isInstalling(Machine m) => _install[m.id]?.phase.active ?? false;
 
   /// Whether the machine is being exported.

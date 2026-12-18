@@ -56,10 +56,10 @@ class ContainerService : Service() {
     }
 
     private fun refresh() {
-        val (machines, installs) = activity(this)
+        val (_, installs) = activity(this)
         keepAwake(installs > 0)
         getSystemService(NotificationManager::class.java)
-            .notify(NOTIFICATION_ID, buildNotification(machines, installs))
+            .notify(NOTIFICATION_ID, buildNotification())
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -70,11 +70,11 @@ class ContainerService : Service() {
         val (machines, installs) = activity(this)
         if (machines == 0 && installs == 0 && intent?.action != ACTION_STOP_ALL) {
             // Must still call startForeground after startForegroundService.
-            startInForeground(buildNotification(0, 0))
+            startInForeground(buildNotification())
             stopSelf()
             return START_NOT_STICKY
         }
-        startInForeground(buildNotification(machines, installs))
+        startInForeground(buildNotification())
         keepAwake(installs > 0)
         return START_NOT_STICKY
     }
@@ -98,20 +98,39 @@ class ContainerService : Service() {
         startForeground(NOTIFICATION_ID, notification, special)
     }
 
-    private fun buildNotification(machines: Int, installs: Int): Notification {
+    /**
+     * Lists the running machines by name. Tapping opens the desktop when one
+     * runs (the machine list otherwise); each machine has an "Open" button.
+     */
+    private fun buildNotification(): Notification {
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(
             NotificationChannel(CHANNEL_ID, "Running machines", NotificationManager.IMPORTANCE_LOW),
         )
+        val machines = Virtola.runner(this).active()
+        val installs = Virtola.installer(this).activeCount()
+        val setup = if (installs > 0) "$installs being set up" else null
+        val title = when (machines.size) {
+            0 -> "Virtola"
+            1 -> machines.single().name
+            else -> "${machines.size} machines running"
+        }
         val text = listOfNotNull(
-            if (machines > 0) "$machines machine${if (machines == 1) "" else "s"} running" else null,
-            if (installs > 0) "$installs being set up" else null,
+            if (machines.size == 1) "Running · tap to open the desktop" else null,
+            if (machines.size > 1) machines.joinToString(", ") { it.name } else null,
+            setup,
         ).joinToString(" · ").ifEmpty { "Idle" }
 
-        val open = PendingIntent.getActivity(
+        val list = PendingIntent.getActivity(
             this, 0,
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE,
+        )
+        fun desktop(m: MachineRunner.Active) = PendingIntent.getActivity(
+            // One request code per machine, so the intents stay apart.
+            this, 100 + (m.id.hashCode() and 0xffff),
+            DesktopActivity.intent(this, m),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val stopAll = PendingIntent.getService(
             this, 1,
@@ -119,16 +138,30 @@ class ContainerService : Service() {
             PendingIntent.FLAG_IMMUTABLE,
         )
         return Notification.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentTitle("Virtola")
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(title)
             .setContentText(text)
-            .setContentIntent(open)
+            .setContentIntent(machines.singleOrNull()?.let(::desktop) ?: list)
             .setOngoing(true)
             .apply {
-                if (machines > 0) {
-                    addAction(
-                        Notification.Action.Builder(null, "Stop all", stopAll).build(),
+                if (machines.size > 1) {
+                    setStyle(
+                        Notification.InboxStyle().also { style ->
+                            machines.forEach { style.addLine(it.name) }
+                            setup?.let(style::addLine)
+                        },
                     )
+                }
+                // Notifications show at most three buttons.
+                val opens = if (machines.size == 1) emptyList() else machines.take(2)
+                for (m in opens) {
+                    addAction(Notification.Action.Builder(null, "Open ${m.name}", desktop(m)).build())
+                }
+                if (machines.size == 1) {
+                    addAction(Notification.Action.Builder(null, "Open", desktop(machines.single())).build())
+                }
+                if (machines.isNotEmpty()) {
+                    addAction(Notification.Action.Builder(null, "Stop all", stopAll).build())
                 }
             }
             .build()
@@ -162,7 +195,7 @@ class ContainerService : Service() {
             val service = instance ?: return
             val (machines, installs) = activity(context)
             if (machines == 0 && installs == 0) return
-            service.startInForeground(service.buildNotification(machines, installs))
+            service.startInForeground(service.buildNotification())
         }
 
         /** Starts, refreshes or stops the service to match current activity. */

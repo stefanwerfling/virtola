@@ -41,10 +41,19 @@ class _MachineEditPageState extends State<MachineEditPage> {
   late ScreenMargin _screenMargin;
   late bool _shareStorage;
   late bool _useGpu;
+  late String? _language;
   late bool _locked;
   late bool _encrypted;
 
   bool get _isNew => widget.machine == null;
+
+  /// The phone's language as a Linux locale name, for the default entry.
+  String get _phoneLocale {
+    final l = WidgetsBinding.instance.platformDispatcher.locale;
+    return l.countryCode == null || l.countryCode!.isEmpty
+        ? l.languageCode
+        : '${l.languageCode}_${l.countryCode}';
+  }
 
   // Derive limits from the hardware; Android itself needs RAM too.
   int get _maxCpu => widget.host.cpuCores.clamp(1, 64);
@@ -70,6 +79,7 @@ class _MachineEditPageState extends State<MachineEditPage> {
     _screenMargin = m?.screenMargin ?? ScreenMargin.auto;
     _shareStorage = m?.shareStorage ?? true;
     _useGpu = m?.useGpu ?? true;
+    _language = m?.language;
     _locked = m?.locked ?? false;
     _encrypted = m?.encrypted ?? false;
   }
@@ -103,6 +113,7 @@ class _MachineEditPageState extends State<MachineEditPage> {
         screenMargin: _screenMargin,
         shareStorage: _shareStorage,
         useGpu: _useGpu,
+        language: _language,
         locked: _locked,
         encrypted: _encrypted,
       ),
@@ -248,6 +259,34 @@ class _MachineEditPageState extends State<MachineEditPage> {
                       ),
                       value: _useGpu,
                       onChanged: (v) => setState(() => _useGpu = v),
+                    ),
+                    const SizedBox(height: 8),
+                    DropdownButtonFormField<String?>(
+                      initialValue: _language,
+                      isExpanded: true,
+                      decoration: const InputDecoration(
+                        labelText: 'Language',
+                        helperText:
+                            'Language and formats of Linux. Changes take '
+                            'effect on the next start.',
+                        helperMaxLines: 2,
+                      ),
+                      items: [
+                        DropdownMenuItem(
+                          value: null,
+                          child: Text('Phone language ($_phoneLocale)'),
+                        ),
+                        for (final (locale, name) in machineLanguages)
+                          DropdownMenuItem(value: locale, child: Text(name)),
+                        // A language set elsewhere, e.g. in an imported machine.
+                        if (_language != null &&
+                            machineLanguages.every((l) => l.$1 != _language))
+                          DropdownMenuItem(
+                            value: _language,
+                            child: Text(_language!),
+                          ),
+                      ],
+                      onChanged: (v) => setState(() => _language = v),
                     ),
                     const SizedBox(height: 16),
                     Text('Security', style: theme.textTheme.titleMedium),

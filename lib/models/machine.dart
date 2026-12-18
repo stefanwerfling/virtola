@@ -41,6 +41,36 @@ enum ScreenMargin {
 
 enum MachineStatus { stopped, starting, running, stopping, error }
 
+/// Marks a [Machine.copyWith] argument that was not given (null is a value).
+const Object _keep = Object();
+
+/// Languages offered for Linux, as locale and the language's own name.
+const machineLanguages = <(String, String)>[
+  ('en_US.UTF-8', 'English (US)'),
+  ('en_GB.UTF-8', 'English (UK)'),
+  ('de_DE.UTF-8', 'Deutsch (Deutschland)'),
+  ('de_AT.UTF-8', 'Deutsch (Österreich)'),
+  ('de_CH.UTF-8', 'Deutsch (Schweiz)'),
+  ('fr_FR.UTF-8', 'Français'),
+  ('es_ES.UTF-8', 'Español'),
+  ('it_IT.UTF-8', 'Italiano'),
+  ('nl_NL.UTF-8', 'Nederlands'),
+  ('pt_PT.UTF-8', 'Português (Portugal)'),
+  ('pt_BR.UTF-8', 'Português (Brasil)'),
+  ('pl_PL.UTF-8', 'Polski'),
+  ('cs_CZ.UTF-8', 'Čeština'),
+  ('da_DK.UTF-8', 'Dansk'),
+  ('sv_SE.UTF-8', 'Svenska'),
+  ('nb_NO.UTF-8', 'Norsk bokmål'),
+  ('fi_FI.UTF-8', 'Suomi'),
+  ('tr_TR.UTF-8', 'Türkçe'),
+  ('ru_RU.UTF-8', 'Русский'),
+  ('uk_UA.UTF-8', 'Українська'),
+  ('ja_JP.UTF-8', '日本語'),
+  ('ko_KR.UTF-8', '한국어'),
+  ('zh_CN.UTF-8', '中文（简体）'),
+];
+
 /// Machine configuration. Immutable; change it via [copyWith].
 class Machine {
   const Machine({
@@ -54,6 +84,7 @@ class Machine {
     this.screenMargin = ScreenMargin.auto,
     this.shareStorage = true,
     this.useGpu = true,
+    this.language,
     this.locked = false,
     this.encrypted = false,
   });
@@ -72,6 +103,10 @@ class Machine {
 
   /// Draw OpenGL on the phone's GPU instead of the CPU (container only).
   final bool useGpu;
+
+  /// Linux's language as a locale such as "de_DE.UTF-8"; null follows the
+  /// phone's language.
+  final String? language;
 
   /// Ask for fingerprint, face or the screen lock before starting, opening,
   /// changing or deleting the machine.
@@ -93,6 +128,7 @@ class Machine {
     ScreenMargin? screenMargin,
     bool? shareStorage,
     bool? useGpu,
+    Object? language = _keep,
     bool? locked,
     bool? encrypted,
   }) => Machine(
@@ -106,6 +142,7 @@ class Machine {
     screenMargin: screenMargin ?? this.screenMargin,
     shareStorage: shareStorage ?? this.shareStorage,
     useGpu: useGpu ?? this.useGpu,
+    language: identical(language, _keep) ? this.language : language as String?,
     locked: locked ?? this.locked,
     encrypted: encrypted ?? this.encrypted,
   );
@@ -121,6 +158,7 @@ class Machine {
     'screenMargin': screenMargin.name,
     'shareStorage': shareStorage,
     'useGpu': useGpu,
+    'language': language,
     'locked': locked,
     'encrypted': encrypted,
   };
@@ -139,6 +177,7 @@ class Machine {
         ScreenMargin.auto,
     shareStorage: json['shareStorage'] as bool? ?? true,
     useGpu: json['useGpu'] as bool? ?? true,
+    language: json['language'] as String?,
     locked: json['locked'] as bool? ?? false,
     encrypted: json['encrypted'] as bool? ?? false,
   );

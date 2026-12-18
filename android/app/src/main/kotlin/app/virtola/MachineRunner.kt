@@ -35,6 +35,8 @@ class MachineRunner(
         val serial: java.io.Closeable,
         /** Locked machines leave no pictures of their screen behind. */
         val locked: Boolean,
+        /** The machine's name, for the notification. */
+        val name: String,
         @Volatile var stopRequested: Boolean = false,
         /** Counted down once the machine has ended and its home is sealed. */
         val ended: java.util.concurrent.CountDownLatch = java.util.concurrent.CountDownLatch(1),
@@ -64,6 +66,12 @@ class MachineRunner(
     fun sessions(): List<Map<String, Any>> =
         running.map { (id, r) -> r.session.toMap() + ("id" to id) }
     fun activeCount() = running.size
+
+    /** A running machine as the notification shows it. */
+    data class Active(val id: String, val name: String, val locked: Boolean)
+
+    fun active(): List<Active> = running.map { (id, r) -> Active(id, r.name, r.locked) }
+        .sortedBy { it.name.lowercase() }
     fun isRunning(id: String) = running.containsKey(id)
 
     private fun machineDir(id: String) = File(context.filesDir, "machines/$id")
@@ -108,6 +116,9 @@ class MachineRunner(
         useGpu: Boolean = true,
         locked: Boolean = false,
         password: String? = null,
+        /** Linux's language, e.g. "de_DE.UTF-8"; null for the phone's. */
+        locale: String? = null,
+        machineName: String = id,
     ) {
         MachineInstaller.validateId(id)
         if (running.containsKey(id)) return
@@ -150,7 +161,9 @@ class MachineRunner(
             val serial = SerialBridge.start(context, id).also { opened += it }
             val process = runtime.startProcess(
                 id,
-                "exec /bin/sh $BOOT_SCRIPT",
+                // Language and time zone first, if they changed (a few
+                // seconds the first time a language is used).
+                "/bin/sh $SETTINGS_SCRIPT; exec /bin/sh $BOOT_SCRIPT",
                 log,
                 binds = binds + serial.binds,
                 env = mapOf(
@@ -158,13 +171,16 @@ class MachineRunner(
                     "VIRTOLA_WIDTH" to session.width.toString(),
                     "VIRTOLA_HEIGHT" to session.height.toString(),
                     "VIRTOLA_USER" to MachineInstaller.DESKTOP_USER,
+                    "VIRTOLA_LOCALE" to (locale ?: MachineInstaller.androidLocale()),
+                    // The time zone always follows the phone's.
+                    "VIRTOLA_TZ" to java.util.TimeZone.getDefault().id,
                 ) + FIREFOX_ENV + (if (gpu != null) GpuBridge.SESSION_ENV else emptyMap()),
             ).also { started = it }
             val outbox = FileTransfer.watchOutbox(context, runtime.rootfsDir(id))
             opened += java.io.Closeable { outbox.stopWatching() }
             val camera = CameraBridge.start(context, id, runtime.rootfsDir(id)).also { opened += it }
             val usb = UsbBridge.start(context, id, runtime.rootfsDir(id)).also { opened += it }
-            Running(process, session, outbox, camera, usb, gpu, serial, locked || encrypted) to log
+            Running(process, session, outbox, camera, usb, gpu, serial, locked || encrypted, machineName) to log
         } catch (e: Exception) {
             started?.let { p ->
                 pidOf(p)?.let { root -> (guestProcesses(root) + root).forEach { signal(it, OsConstants.SIGKILL) } }
@@ -370,9 +386,13 @@ class MachineRunner(
     private fun guestProcesses(root: Int): List<Int> {
         val parentOf = HashMap<Int, Int>()
         val traced = mutableListOf<Int>()
+        // Guest processes run as this app; skipping the phone's other
+        // processes by owner (one stat, no read) saves most of the work.
+        val uid = android.os.Process.myUid()
         for (dir in File("/proc").listFiles().orEmpty()) {
             val pid = dir.name.toIntOrNull() ?: continue
             if (pid == root) continue
+            if (runCatching { Os.stat(dir.path).st_uid }.getOrNull() != uid) continue
             val status = runCatching { File(dir, "status").readLines() }.getOrNull() ?: continue
             fun field(name: String) =
                 status.firstOrNull { it.startsWith(name) }?.substringAfter(':')?.trim()?.toIntOrNull()
@@ -472,6 +492,7 @@ class MachineRunner(
         ).associate { "MOZ_DISABLE_${it}_SANDBOX" to "1" }
 
         const val BOOT_SCRIPT = "/usr/local/lib/virtola/boot.sh"
+        private const val SETTINGS_SCRIPT = "/usr/local/lib/virtola/apply-settings.sh"
         private const val START_MARKER = "--- start"
 
         /** Where the phone's shared storage appears inside machines. */
