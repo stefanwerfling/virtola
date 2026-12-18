@@ -13,12 +13,17 @@ TZ_NAME="${VIRTOLA_TZ:-UTC}"
 USER_NAME="${VIRTOLA_USER:-dev}"
 
 export DEBIAN_FRONTEND=noninteractive
-APT="apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
+# Mobile networks drop connections now and then; retry instead of failing.
+NET="-o Acquire::Retries=5 -o Acquire::http::Timeout=60"
+APT="apt-get -y $NET -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
+CURL="curl -fsSL --retry 5 --retry-delay 3 --connect-timeout 30"
 
 step() { echo "VIRTOLA_STEP $*"; }
 
 step "Updating package lists"
-apt-get update
+# A setup broken off while dpkg ran leaves packages half configured.
+dpkg --configure -a || true
+apt-get $NET update
 
 step "Upgrading the system"
 $APT full-upgrade
@@ -60,12 +65,12 @@ $APT autoremove
 install_mint_pkg() {
     name="$1"
     base="http://packages.linuxmint.com/pool/main/m/$name/"
-    deb="$(curl -fsSL "$base" | grep -o "${name}_[^\"]*_all\.deb" | sort -uV | tail -1)" || true
+    deb="$($CURL "$base" | grep -o "${name}_[^\"]*_all\.deb" | sort -uV | tail -1)" || true
     if [ -z "$deb" ]; then
         echo "warning: $name not found"
         return 0
     fi
-    curl -fsSL -o "/tmp/$deb" "$base$deb"
+    $CURL -o "/tmp/$deb" "$base$deb"
     $APT install "/tmp/$deb" || echo "warning: $name could not be installed"
     rm -f "/tmp/$deb"
 }

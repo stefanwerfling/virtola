@@ -26,11 +26,38 @@ class ContainerService : Service() {
 
     override fun onDestroy() {
         instance = null
+        keepAwake(false)
         super.onDestroy()
+    }
+
+    // Setting up downloads hundreds of packages for half an hour or more. A
+    // foreground service alone does not stop the phone from sleeping when the
+    // screen goes off; apt then stalls and its downloads time out.
+    private var wakeLock: android.os.PowerManager.WakeLock? = null
+    private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
+
+    private fun keepAwake(awake: Boolean) {
+        if (awake && wakeLock == null) {
+            wakeLock = getSystemService(android.os.PowerManager::class.java)
+                .newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "Virtola:setup")
+                .apply { setReferenceCounted(false); acquire(WAKE_TIMEOUT_MS) }
+            wifiLock = runCatching {
+                @Suppress("DEPRECATION")
+                getSystemService(android.net.wifi.WifiManager::class.java)
+                    .createWifiLock(android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF, "Virtola:setup")
+                    .apply { setReferenceCounted(false); acquire() }
+            }.getOrNull()
+        } else if (!awake) {
+            wakeLock?.takeIf { it.isHeld }?.release()
+            wakeLock = null
+            wifiLock?.takeIf { it.isHeld }?.release()
+            wifiLock = null
+        }
     }
 
     private fun refresh() {
         val (machines, installs) = activity(this)
+        keepAwake(installs > 0)
         getSystemService(NotificationManager::class.java)
             .notify(NOTIFICATION_ID, buildNotification(machines, installs))
     }
@@ -48,6 +75,7 @@ class ContainerService : Service() {
             return START_NOT_STICKY
         }
         startInForeground(buildNotification(machines, installs))
+        keepAwake(installs > 0)
         return START_NOT_STICKY
     }
 
@@ -110,6 +138,8 @@ class ContainerService : Service() {
         private const val CHANNEL_ID = "machines"
         private const val NOTIFICATION_ID = 1
         private const val ACTION_STOP_ALL = "app.virtola.STOP_ALL"
+        /** Upper bound in case a setup hangs for good. */
+        private const val WAKE_TIMEOUT_MS = 3 * 60 * 60 * 1000L
 
         private fun activity(context: Context) =
             Virtola.runner(context).activeCount() to Virtola.installer(context).activeCount()

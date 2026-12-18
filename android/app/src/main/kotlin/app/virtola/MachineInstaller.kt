@@ -237,7 +237,16 @@ class MachineInstaller(
         )
     }
 
+    /** Latest progress of each running setup, for a machine list opened meanwhile. */
+    private val latest = ConcurrentHashMap<String, Progress>()
+
+    /** Sends the progress of running setups again (the list was reopened). */
+    fun replayProgress() {
+        latest.filterKeys { it in running }.values.forEach(::emit)
+    }
+
     private fun emit(p: Progress) {
+        if (p.phase == Phase.DONE || p.phase == Phase.ERROR) latest.remove(p.machineId) else latest[p.machineId] = p
         EventBus.emit(
             mapOf(
                 "type" to "install",

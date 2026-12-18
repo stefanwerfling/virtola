@@ -16,6 +16,8 @@
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Setting up a machine takes long; the phone must not fall asleep meanwhile. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- Locked machines open with fingerprint or face. -->
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <!-- The phone's shared storage is mounted into machines as a folder; a

@@ -23,7 +23,6 @@ import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
-import android.view.SurfaceView
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
@@ -41,7 +40,9 @@ import java.nio.channels.FileChannel
  */
 class DesktopActivity : Activity(), SurfaceHolder.Callback {
 
-    private lateinit var surface: SurfaceView
+    private lateinit var surface: DesktopSurface
+    private lateinit var toolbar: DesktopToolbar
+    private lateinit var extraKeys: ExtraKeysBar
     private lateinit var machineId: String
     private lateinit var session: MachineRunner.Session
     private lateinit var socketFile: File
@@ -53,7 +54,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     private val lock = Object()
     @Volatile private var dirty = true
 
-    /** Where the X screen is drawn inside the view (letterboxed). */
+    /** Where the X screen is drawn inside the view (letterboxed, zoomed, moved). */
     @Volatile private var dst = Rect()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -68,7 +69,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         fbFile = runner.framebuffer(machineId, session)
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        surface = SurfaceView(this).apply {
+        surface = DesktopSurface(this).apply {
             isFocusable = true
             isFocusableInTouchMode = true
             // The X server draws its own cursor into the framebuffer.
@@ -76,7 +77,23 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
             holder.addCallback(this@DesktopActivity)
             setOnTouchListener { _, e -> onPointer(e) }
             setOnGenericMotionListener { _, e -> onPointer(e) }
+            typingTarget = typing
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> relayout() }
         }
+        extraKeys = ExtraKeysBar(this) { keysym -> x?.let { tapKeysym(it, keysym) } }
+            .apply { visibility = android.view.View.GONE }
+        toolbar = DesktopToolbar(
+            this,
+            listOf(
+                DesktopToolbar.Action(R.drawable.ic_desktop_keyboard, "Keyboard", { keyboardShown }) {
+                    toggleKeyboard()
+                },
+                DesktopToolbar.Action(R.drawable.ic_desktop_move, "Zoom and move", { moveMode }) {
+                    toggleMoveMode()
+                },
+                DesktopToolbar.Action(R.drawable.ic_desktop_fit, "Fit to screen") { fitToScreen() },
+            ),
+        )
         locked = intent.getBooleanExtra(EXTRA_LOCKED, false)
         shield = android.view.View(this).apply {
             setBackgroundColor(android.graphics.Color.BLACK)
@@ -85,12 +102,14 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
             setOnTouchListener { _, _ -> true }
             setOnGenericMotionListener { _, _ -> true }
         }
-        setContentView(
-            android.widget.FrameLayout(this).apply {
-                addView(surface)
-                addView(shield)
-            },
-        )
+        val root = android.widget.FrameLayout(this).apply {
+            addView(surface, matchParent())
+            addView(toolbar, matchParent())
+            addView(extraKeys, bottomBar())
+            addView(shield, matchParent())
+        }
+        setContentView(root)
+        watchKeyboard(root)
         if (locked && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
             // No picture of the desktop in the recent apps screen.
             setRecentsScreenshotEnabled(false)
@@ -224,7 +243,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
 
     override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) {
         holder = h
-        markDirty()
+        relayout()
     }
 
     override fun surfaceDestroyed(h: SurfaceHolder) {
@@ -334,7 +353,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
 
             val canvas = runCatching { h.lockHardwareCanvas() }.getOrNull() ?: continue
             try {
-                dst = fitRect(fb.width, fb.height, canvas.width, canvas.height, session.margin)
+                if (dst.isEmpty) runOnUiThread(::relayout)
                 canvas.drawColor(Color.BLACK)
                 canvas.drawBitmap(bitmap, null, dst, paint)
             } finally {
@@ -355,6 +374,187 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         return Rect(left, top, left + dw, top + dh)
     }
 
+    // --- Zoom and moving ----------------------------------------------------
+
+    /** 1 = the whole desktop fits the screen. */
+    private var zoom = 1f
+    /** Top left corner of the (zoomed) desktop in view pixels. */
+    private var viewLeft = 0f
+    private var viewTop = 0f
+    /** Screen space at the bottom taken by the on-screen keyboard and the extra keys. */
+    private var bottomInset = 0
+    /** One finger moves the desktop instead of the mouse (toolbar switch). */
+    private var moveMode = false
+
+    /** Recomputes [dst] after the view, zoom, position or keyboard changed. */
+    private fun relayout() {
+        val vw = surface.width
+        val vh = surface.height
+        if (vw == 0 || vh == 0 || !::session.isInitialized) return
+        val base = fitRect(session.width, session.height, vw, vh, session.margin)
+        val dw = base.width() * zoom
+        val dh = base.height() * zoom
+        viewLeft = clampAxis(viewLeft, dw, vw.toFloat())
+        viewTop = clampAxis(viewTop, dh, (vh - bottomInset).toFloat())
+        dst = Rect(viewLeft.toInt(), viewTop.toInt(), (viewLeft + dw).toInt(), (viewTop + dh).toInt())
+        markDirty()
+    }
+
+    /** Centered if it fits into [space], else no gap at either edge. */
+    private fun clampAxis(pos: Float, size: Float, space: Float): Float =
+        if (size <= space) (space - size) / 2 else pos.coerceIn(space - size, 0f)
+
+    /** Zooms by [factor], keeping the desktop point under ([fx], [fy]) in place. */
+    private fun zoomBy(factor: Float, fx: Float, fy: Float) {
+        val r = dst
+        if (r.isEmpty) return
+        val newZoom = (zoom * factor).coerceIn(1f, MAX_ZOOM)
+        val scale = newZoom / zoom
+        viewLeft = fx - (fx - r.left) * scale
+        viewTop = fy - (fy - r.top) * scale
+        zoom = newZoom
+        relayout()
+    }
+
+    private fun moveBy(dx: Float, dy: Float) {
+        viewLeft += dx
+        viewTop += dy
+        relayout()
+    }
+
+    /** Whether part of the desktop is off screen (zoomed, or under the keyboard). */
+    private fun canMove(): Boolean {
+        val r = dst
+        return r.width() > surface.width || r.height() > surface.height - bottomInset
+    }
+
+    private fun toggleMoveMode() {
+        moveMode = !moveMode
+        if (moveMode && !canMove()) zoomBy(2f, surface.width / 2f, surface.height / 2f)
+        Toast.makeText(
+            this,
+            if (moveMode) "Drag to move, pinch to zoom" else "Touch controls the mouse again",
+            Toast.LENGTH_SHORT,
+        ).show()
+    }
+
+    private fun fitToScreen() {
+        moveMode = false
+        zoom = 1f
+        relayout()
+    }
+
+    // --- On-screen keyboard --------------------------------------------------
+
+    private val inputMethods by lazy { getSystemService(android.view.inputmethod.InputMethodManager::class.java) }
+    private var keyboardShown = false
+    /** Last touched point, kept visible when the keyboard opens. */
+    private var lastTouchY = -1f
+
+    private fun toggleKeyboard() {
+        if (keyboardShown) {
+            inputMethods.hideSoftInputFromWindow(surface.windowToken, 0)
+        } else {
+            surface.requestFocus()
+            inputMethods.restartInput(surface)
+            inputMethods.showSoftInput(surface, 0)
+        }
+    }
+
+    /** Follows the on-screen keyboard: extra keys above it, desktop moved up. */
+    private fun watchKeyboard(root: android.view.View) {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            // The window keeps its size; the keyboard only covers part of it.
+            window.setDecorFitsSystemWindows(false)
+        }
+        root.setOnApplyWindowInsetsListener { _, insets ->
+            val ime = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                insets.getInsets(WindowInsets.Type.ime()).bottom
+            } else {
+                0
+            }
+            onKeyboardChanged(ime)
+            insets
+        }
+    }
+
+    private fun onKeyboardChanged(imeHeight: Int) {
+        val shown = imeHeight > 0
+        if (shown != keyboardShown) {
+            keyboardShown = shown
+            extraKeys.visibility = if (shown) android.view.View.VISIBLE else android.view.View.GONE
+            if (!shown) extraKeys.clearModifiers()
+        }
+        extraKeys.translationY = -imeHeight.toFloat()
+        val barHeight = if (shown) extraKeys.height.takeIf { it > 0 } ?: dp(50) else 0
+        val inset = if (shown) imeHeight + barHeight else 0
+        if (inset == bottomInset) return
+        bottomInset = inset
+        // Keep what was touched last (e.g. a terminal prompt) above the keyboard.
+        val visibleBottom = surface.height - inset - dp(24)
+        if (shown && lastTouchY > visibleBottom) viewTop -= lastTouchY - visibleBottom
+        relayout()
+    }
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private val typing = object : TypingTarget {
+        override fun type(text: String) {
+            val client = x ?: return
+            text.codePoints().forEach { c ->
+                when (c) {
+                    '\n'.code -> tapKeysym(client, 0xff0d)
+                    '\t'.code -> tapKeysym(client, 0xff09)
+                    else -> tapKeysym(client, Keysyms.fromUnicode(c))
+                }
+            }
+        }
+
+        override fun backspace(count: Int) {
+            val client = x ?: return
+            repeat(count) { tapKeysym(client, 0xff08) }
+        }
+
+        override fun forwardDelete(count: Int) {
+            val client = x ?: return
+            repeat(count) { tapKeysym(client, 0xffff) }
+        }
+
+        override fun enter() {
+            x?.let { tapKeysym(it, 0xff0d) }
+        }
+
+        override fun key(event: KeyEvent) {
+            if (event.action != KeyEvent.ACTION_DOWN) return
+            val client = x ?: return
+            val special = Keysyms.special(event.keyCode)
+            when {
+                special != null && special != 0 && event.keyCode !in Keysyms.MODIFIERS -> tapKeysym(client, special)
+                special == null -> {
+                    val unicode = event.unicodeChar
+                    if (unicode != 0) tapKeysym(client, Keysyms.fromUnicode(unicode))
+                }
+            }
+        }
+    }
+
+    /**
+     * Presses and releases one key, with the sticky modifiers of the extra
+     * keys row; Shift is set to whatever the X keymap needs for the keysym.
+     */
+    private fun tapKeysym(client: X11Client, keysym: Int) {
+        if (shielded) return
+        val (code, needShift) = client.keycodeFor(keysym) ?: return
+        val modifiers = extraKeys.modifiers.mapNotNull { client.keycodeFor(it)?.first }
+        modifiers.forEach { client.key(it, true) }
+        syncShift(client, needShift)
+        client.key(code, true)
+        client.key(code, false)
+        syncShift(client, false)
+        modifiers.reversed().forEach { client.key(it, false) }
+        extraKeys.clearModifiers()
+    }
+
     // --- Pointer input -----------------------------------------------------
 
     private var buttons = 0
@@ -362,6 +562,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
 
     // Touch: a tap is a left click, moving drags with the left button, and
     // holding still is a right click (touch has no other way to open menus).
+    // Two fingers zoom (pinch) and move the zoomed desktop; on the unzoomed
+    // desktop, moving two fingers up or down scrolls.
     private val touchSlop by lazy { ViewConfiguration.get(this).scaledTouchSlop }
     private val handler = Handler(Looper.getMainLooper())
     /** Finger down, not yet decided between tap, drag and long press. */
@@ -371,6 +573,19 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     private var downY = 0f
     private var downPx = 0
     private var downPy = 0
+    /** One finger is moving the desktop (move mode). */
+    private var panning = false
+    private var lastX = 0f
+    private var lastY = 0f
+
+    /** Two-finger gesture in progress; lasts until all fingers are up. */
+    private var gesture = false
+    private var gestureZooming = false
+    private var startSpan = 0f
+    private var lastSpan = 0f
+    private var lastFocusX = 0f
+    private var lastFocusY = 0f
+    private var scrollRest = 0f
 
     private val longPress = Runnable {
         if (!touchPending) return@Runnable
@@ -383,43 +598,132 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         surface.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
     }
 
-    private fun onTouch(client: X11Client, e: MotionEvent, px: Int, py: Int) {
+    private fun span(e: MotionEvent): Float =
+        if (e.pointerCount < 2) 0f else hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1))
+
+    private fun focusX(e: MotionEvent) = if (e.pointerCount < 2) e.x else (e.getX(0) + e.getX(1)) / 2
+    private fun focusY(e: MotionEvent) = if (e.pointerCount < 2) e.y else (e.getY(0) + e.getY(1)) / 2
+
+    private fun onTwoFingers(client: X11Client, e: MotionEvent) {
         when (e.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                touchPending = true
-                longPressed = false
-                downX = e.x
-                downY = e.y
-                downPx = px
-                downPy = py
-                client.motion(px, py)
-                handler.postDelayed(longPress, ViewConfiguration.getLongPressTimeout().toLong())
-            }
-            MotionEvent.ACTION_MOVE -> {
-                if (touchPending && hypot(e.x - downX, e.y - downY) > touchSlop) {
-                    // A drag: press where the finger went down, then follow it.
-                    touchPending = false
-                    handler.removeCallbacks(longPress)
-                    touchDown = true
-                    client.button(1, true)
-                }
-                if (touchDown) client.motion(px, py)
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+            MotionEvent.ACTION_POINTER_DOWN -> if (e.pointerCount == 2) {
+                // Whatever the first finger started is called off.
                 handler.removeCallbacks(longPress)
-                if (touchPending) {
-                    touchPending = false
-                    if (e.actionMasked == MotionEvent.ACTION_UP) click(client, 1)
-                } else if (touchDown) {
+                touchPending = false
+                panning = false
+                if (touchDown) {
                     touchDown = false
-                    client.motion(px, py)
                     client.button(1, false)
+                }
+                gesture = true
+                gestureZooming = false
+                startSpan = span(e)
+                lastSpan = startSpan
+                lastFocusX = focusX(e)
+                lastFocusY = focusY(e)
+                scrollRest = 0f
+            }
+            MotionEvent.ACTION_MOVE -> if (e.pointerCount >= 2) {
+                val sp = span(e)
+                val fx = focusX(e)
+                val fy = focusY(e)
+                if (!gestureZooming && kotlin.math.abs(sp - startSpan) > touchSlop * 2) gestureZooming = true
+                if (gestureZooming && lastSpan > 0f && sp > 0f) zoomBy(sp / lastSpan, fx, fy)
+                if (canMove()) {
+                    moveBy(fx - lastFocusX, fy - lastFocusY)
+                } else if (!gestureZooming) {
+                    scrollRest += fy - lastFocusY
+                    val step = dp(SCROLL_STEP_DP).toFloat()
+                    while (kotlin.math.abs(scrollRest) >= step) {
+                        // Fingers moving up scroll the content down, as on Android.
+                        click(client, if (scrollRest < 0) 5 else 4)
+                        scrollRest -= kotlin.math.sign(scrollRest) * step
+                    }
+                }
+                lastSpan = sp
+                lastFocusX = fx
+                lastFocusY = fy
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                // The remaining finger continues the gesture from where it is.
+                val up = e.actionIndex
+                val rest = (0 until e.pointerCount).filter { it != up }
+                if (rest.size >= 2) {
+                    lastFocusX = (e.getX(rest[0]) + e.getX(rest[1])) / 2
+                    lastFocusY = (e.getY(rest[0]) + e.getY(rest[1])) / 2
+                    lastSpan = hypot(e.getX(rest[0]) - e.getX(rest[1]), e.getY(rest[0]) - e.getY(rest[1]))
                 }
             }
         }
     }
 
+    private fun onTouch(client: X11Client, e: MotionEvent, px: Int, py: Int) {
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+            gesture = false
+            lastTouchY = e.y
+        }
+        if (gesture || e.pointerCount > 1 || e.actionMasked == MotionEvent.ACTION_POINTER_DOWN ||
+            e.actionMasked == MotionEvent.ACTION_POINTER_UP
+        ) {
+            if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL) {
+                gesture = false
+            } else {
+                onTwoFingers(client, e)
+            }
+            return
+        }
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                touchPending = true
+                longPressed = false
+                panning = false
+                downX = e.x
+                downY = e.y
+                lastX = e.x
+                lastY = e.y
+                downPx = px
+                downPy = py
+                if (!moveMode) client.motion(px, py)
+                handler.postDelayed(longPress, ViewConfiguration.getLongPressTimeout().toLong())
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (touchPending && hypot(e.x - downX, e.y - downY) > touchSlop) {
+                    touchPending = false
+                    handler.removeCallbacks(longPress)
+                    if (moveMode) {
+                        panning = true
+                    } else {
+                        // A drag: press where the finger went down, then follow it.
+                        touchDown = true
+                        client.button(1, true)
+                    }
+                }
+                if (panning) moveBy(e.x - lastX, e.y - lastY)
+                if (touchDown) client.motion(px, py)
+                lastX = e.x
+                lastY = e.y
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                handler.removeCallbacks(longPress)
+                if (touchPending) {
+                    touchPending = false
+                    if (e.actionMasked == MotionEvent.ACTION_UP) {
+                        client.motion(px, py)
+                        click(client, 1)
+                    }
+                } else if (touchDown) {
+                    touchDown = false
+                    client.motion(px, py)
+                    client.button(1, false)
+                }
+                panning = false
+                lastTouchY = e.y
+            }
+        }
+    }
+
     private fun onPointer(e: MotionEvent): Boolean {
+        if (toolbar.isMenuOpen && e.actionMasked == MotionEvent.ACTION_DOWN) toolbar.closeMenu()
         val client = x ?: return true
         val r = dst
         if (r.width() == 0) return true
@@ -536,6 +840,9 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         private const val REQUEST_DEVICE = 1
         private const val TAG = "VirtolaDesktop"
         private const val KeyCharacterMapCombining = 0x80000000.toInt()
+        private const val MAX_ZOOM = 5f
+        /** Finger travel for one scroll wheel step. */
+        private const val SCROLL_STEP_DP = 24
 
         private val BUTTONS = listOf(
             MotionEvent.BUTTON_PRIMARY to 1,

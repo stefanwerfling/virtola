@@ -653,7 +653,13 @@ class _MachineCard extends StatelessWidget {
                       ],
                     ),
                     const SizedBox(height: 8),
-                    Align(alignment: Alignment.centerRight, child: actions),
+                    // Running machines have one button more; on the
+                    // narrowest phones the row shrinks a little instead of
+                    // overflowing.
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: FittedBox(fit: BoxFit.scaleDown, child: actions),
+                    ),
                   ],
                 )
               : Row(

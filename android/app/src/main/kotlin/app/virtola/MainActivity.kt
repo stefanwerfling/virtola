@@ -207,6 +207,8 @@ class MainActivity : FlutterActivity() {
 
             override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
                 unsubscribe = EventBus.listen { events.success(it) }
+                // A setup that went on while the list was closed shows again.
+                installer.replayProgress()
             }
 
             override fun onCancel(arguments: Any?) {
