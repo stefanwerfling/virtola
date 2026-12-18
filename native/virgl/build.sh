@@ -11,6 +11,7 @@
 # the machine (native/gl), which works around a Mesa crash with virpipe.
 # Tested on a Galaxy S21 (Mali-G78): Cinnamon moves windows at ~40% CPU
 # instead of 150-300% with Mesa's llvmpipe; glxgears ~320 instead of ~200 fps.
+# Also runs Cinnamon on a Galaxy S23 (Adreno 740).
 #
 # Needs the Android NDK, curl, ninja and python3; meson is fetched if missing.
 set -eu

@@ -1,7 +1,9 @@
 Builds virglrenderer's vtest server for Android: EGL from the system's default
 display (there is no GBM on Android), no Android OS integration (log, etc.),
 and libepoxy as a fallback subproject (there is no pkg-config). Also logs the
-parameters of a resource the server refuses.
+parameters of a resource the server refuses, and the
+shaders of a program that does not link. Fixes shaders Adreno refuses
+(see vrend_shader.c).
 Approach after Termux's virglrenderer-android package.
 
 --- a/meson.build
@@ -47,6 +49,60 @@ Approach after Termux's virglrenderer-android package.
              conf_data.set('ENABLE_GBM_ALLOCATION', 1)
           endif
        endif
+--- a/src/mesa/util/detect_os.h
++++ b/src/mesa/util/detect_os.h
+@@ -24,7 +24,7 @@
+  * Android defines __linux__, so DETECT_OS_LINUX and DETECT_OS_UNIX will
+  * also be defined.
+  */
+-#if defined(__ANDROID__)
++#if defined(__ANDROID__) && !defined(VIRTOLA_NO_ANDROID_OS)
+ #define DETECT_OS_ANDROID 1
+ #endif
+ 
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -1884,6 +1884,14 @@
+       int len;
+       glGetProgramInfoLog(id, 65536, &len, infolog);
+       virgl_error("Error linking program:\n%s\n", infolog);
++      /* Virtola: the shaders too, to see what a GPU driver refuses. */
++      GLuint shaders[8];
++      GLsizei count = 0;
++      glGetAttachedShaders(id, 8, &count, shaders);
++      for (GLsizei i = 0; i < count; i++) {
++         glGetShaderSource(shaders[i], sizeof(infolog), &len, infolog);
++         virgl_error("Shader %d of the program:\n%s\n", (int)i, infolog);
++      }
+       return false;
+    }
+    return true;
+@@ -8854,7 +8862,9 @@
+ 
+    ret = check_resource_valid(args, error_string);
+    if (ret) {
+-      virgl_error("%s, Illegal resource parameters, error: %s\n", __func__, error_string);
++      virgl_error("%s, Illegal resource parameters, error: %s (target %u format %u bind 0x%x size %ux%ux%u array %u levels %u samples %u)\n",
++                  __func__, error_string, args->target, args->format, args->bind, args->width, args->height,
++                  args->depth, args->array_size, args->last_level, args->nr_samples);
+       return NULL;
+    }
+ 
+--- a/src/vrend/vrend_shader.c
++++ b/src/vrend/vrend_shader.c
+@@ -6196,7 +6196,11 @@
+             emit_ext(glsl_strbufs, "EXT_shader_framebuffer_fetch", "require");
+          if (ctx->shader_req_bits & SHADER_REQ_BLEND_EQUATION_ADVANCED)
+             emit_ext(glsl_strbufs, "KHR_blend_equation_advanced", "require");
+-         if (ctx->cfg->has_dual_src_blend)
++         /* Virtola: not for shaders writing one colour to all buffers;
++          * they cannot blend with two sources, and with the extension on,
++          * Adreno allows only location 0 ("fsout_c1 location exceeds max
++          * allowed"), so Cinnamon's shaders failed to link. */
++         if (ctx->cfg->has_dual_src_blend && !ctx->write_all_cbufs)
+             emit_ext(glsl_strbufs, "EXT_blend_func_extended", "require");
+       }
+ 
 --- a/src/vrend/vrend_winsys.c
 +++ b/src/vrend/vrend_winsys.c
 @@ -76,6 +76,14 @@
@@ -78,27 +134,3 @@ Approach after Termux's virglrenderer-android package.
  #endif
  #ifdef HAVE_EPOXY_GLX_H
     if (use_context == CONTEXT_GLX) {
---- a/src/mesa/util/detect_os.h
-+++ b/src/mesa/util/detect_os.h
-@@ -24,7 +24,7 @@
-  * Android defines __linux__, so DETECT_OS_LINUX and DETECT_OS_UNIX will
-  * also be defined.
-  */
--#if defined(__ANDROID__)
-+#if defined(__ANDROID__) && !defined(VIRTOLA_NO_ANDROID_OS)
- #define DETECT_OS_ANDROID 1
- #endif
- 
---- a/src/vrend/vrend_renderer.c
-+++ b/src/vrend/vrend_renderer.c
-@@ -8854,7 +8854,9 @@
- 
-    ret = check_resource_valid(args, error_string);
-    if (ret) {
--      virgl_error("%s, Illegal resource parameters, error: %s\n", __func__, error_string);
-+      virgl_error("%s, Illegal resource parameters, error: %s (target %u format %u bind 0x%x size %ux%ux%u array %u levels %u samples %u)\n",
-+                  __func__, error_string, args->target, args->format, args->bind, args->width, args->height,
-+                  args->depth, args->array_size, args->last_level, args->nr_samples);
-       return NULL;
-    }
- 
