@@ -52,7 +52,9 @@ object CameraBridge {
     private const val SOCKET = "tmp/virtola-camera.sock"
     private const val HEADER_BYTES = 4
     private const val PERMISSION_WAIT_MS = 25_000L
-    private const val OPEN_TIMEOUT_S = 10L
+    private const val OPEN_TIMEOUT_MS = 10_000L
+    /** START_TIMEOUT_MS in virtola-camera.c. */
+    private const val GUEST_WAIT_MS = 30_000L
 
     /**
      * Asks the user for camera access; set by the visible desktop, since only
@@ -94,6 +96,7 @@ object CameraBridge {
     private fun serveRequest(context: Context, client: LocalSocket) {
         val input = client.inputStream
         val out = client.outputStream
+        val requested = System.currentTimeMillis()
         val request = readLine(input)?.split(' ')
         if (request == null || request.size != 5 || request[0] != "START") {
             out.write("ERR bad request\n".toByteArray())
@@ -119,8 +122,15 @@ object CameraBridge {
                 return
             }
         stream.use {
-            out.write("OK\n".toByteArray())
-            stream.start()
+            // "OK" goes out once the camera is open (see start); a camera
+            // that does not open in time is reported as an error.
+            // The machine waits GUEST_WAIT_MS for the answer, asking for
+            // permission included; opening gets what is left of that.
+            val left = GUEST_WAIT_MS - 1000 - (System.currentTimeMillis() - requested)
+            stream.start(left.coerceIn(1000, OPEN_TIMEOUT_MS))?.let { problem ->
+                out.write("ERR $problem\n".toByteArray())
+                return
+            }
             // The machine ends streaming by closing the connection.
             val buf = ByteArray(64)
             try {
@@ -198,15 +208,31 @@ object CameraBridge {
                 ?.filter { it.upper == fps }?.minByOrNull { it.lower }
         }
 
-        fun start() {
+        /** Set when start() stopped waiting; a camera opening later is closed again. */
+        private var gaveUp = false
+        private val openLock = Any()
+
+        /**
+         * Opens the camera and starts streaming; sends "OK" before the first
+         * frame. Returns null on success, else why the camera did not open.
+         */
+        fun start(timeoutMs: Long): String? {
             val opened = CountDownLatch(1)
             reader.setOnImageAvailableListener({ r ->
                 r.acquireLatestImage()?.use(::send)
             }, handler)
             manager.openCamera(cameraId, executor, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
-                    device = camera
-                    configure(camera)
+                    synchronized(openLock) {
+                        if (gaveUp) {
+                            camera.close()
+                            return
+                        }
+                        device = camera
+                        // On this thread, so it is written before any frame.
+                        runCatching { out.write("OK\n".toByteArray()) }.onFailure { failed = true }
+                    }
+                    if (!failed) configure(camera)
                     opened.countDown()
                 }
 
@@ -223,7 +249,16 @@ object CameraBridge {
                     opened.countDown()
                 }
             })
-            opened.await(OPEN_TIMEOUT_S, TimeUnit.SECONDS)
+            val inTime = opened.await(timeoutMs, TimeUnit.MILLISECONDS)
+            synchronized(openLock) {
+                if (!inTime && device == null) {
+                    gaveUp = true
+                    failed = true
+                    Log.w(TAG, "Camera $cameraId did not open within $timeoutMs ms")
+                    return "the camera did not open in time (in use by another app?)"
+                }
+            }
+            return if (device == null) "the camera could not be opened" else null
         }
 
         private fun configure(camera: CameraDevice) {

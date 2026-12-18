@@ -61,24 +61,33 @@ $APT purge tigervnc-standalone-server tigervnc-tools novnc python3-websockify \
     2>/dev/null || true
 $APT autoremove
 
-# Mint themes are architecture independent (_all.deb), straight from Linux Mint.
+# Mint themes are architecture independent (_all.deb), from Linux Mint's pool.
+# packages.linuxmint.com has no HTTPS and these files come without apt's
+# signature check, so each one is pinned by its SHA-256: a file that does not
+# match is never installed. HTTPS mirrors first; the hash makes any source safe.
+MINT_SOURCES="https://ftp.fau.de/mint/packages https://mirror.netcologne.de/linuxmint/packages http://packages.linuxmint.com"
 install_mint_pkg() {
-    name="$1"
-    base="http://packages.linuxmint.com/pool/main/m/$name/"
-    deb="$($CURL "$base" | grep -o "${name}_[^\"]*_all\.deb" | sort -uV | tail -1)" || true
-    if [ -z "$deb" ]; then
-        echo "warning: $name not found"
-        return 0
-    fi
-    $CURL -o "/tmp/$deb" "$base$deb"
-    $APT install "/tmp/$deb" || echo "warning: $name could not be installed"
+    deb="$1"
+    sha="$2"
+    name="${deb%%_*}"
+    for src in $MINT_SOURCES; do
+        rm -f "/tmp/$deb"
+        $CURL -o "/tmp/$deb" "$src/pool/main/m/$name/$deb" || continue
+        if echo "$sha  /tmp/$deb" | sha256sum -c --status; then
+            $APT install "/tmp/$deb" || echo "warning: $name could not be installed"
+            rm -f "/tmp/$deb"
+            return 0
+        fi
+        echo "warning: $deb from $src does not match its checksum"
+    done
     rm -f "/tmp/$deb"
+    echo "warning: $name not installed (no verified download)"
 }
 
 step "Installing Mint themes"
-install_mint_pkg mint-x-icons
-install_mint_pkg mint-y-icons
-install_mint_pkg mint-themes
+install_mint_pkg mint-x-icons_1.8.2_all.deb 17d59eb6d50f928fef65fdeb97f6bef51a0698ba3b69b726999c9f28b4f26269
+install_mint_pkg mint-y-icons_1.9.9_all.deb 8d7b4d7609ebe1119f6b55dd7eecbf30a8c8a4c5f06b42814d82a67de75c0298
+install_mint_pkg mint-themes_2.4.9_all.deb 2b7a1195e7817e23ea7e01da3373296c04579ac746102b4573daaa027effd00e
 
 step "Configuring the desktop"
 USER_HOME="$(getent passwd "$USER_NAME" | cut -d: -f6)"
