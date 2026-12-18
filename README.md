@@ -1,2 +1,111 @@
 # Virtola
-OS virtualization on Android
+
+A Linux desktop on an Android phone, without root. Virtola downloads Debian
+(arm64), sets up a Cinnamon desktop in the Linux Mint look and shows it in
+the app, full screen or on an external display (Samsung DeX).
+
+Machines run as containers with [proot](https://github.com/termux/proot)
+directly on the phone's kernel: no virtual machine, no emulation, so programs
+run at close to native speed.
+
+> **Read [Security](#security) before you install software you do not trust.
+> A Virtola machine is not a sandbox.**
+
+## Features
+
+- Several machines side by side, each with its own cores, memory and disk limit
+- Desktop with touch, mouse and keyboard: zoom and move with two fingers or
+  the floating tool button, the phone's keyboard with a row of extra keys
+  (Esc, Tab, Ctrl, Alt, arrows, F1–F12)
+- 3D graphics through the phone's GPU (virglrenderer)
+- Sound and microphone, the phone's cameras as `/dev/video0` and `/dev/video1`,
+  USB devices and serial ports shared from Android
+- The phone's shared storage in the machine at `/mnt/android` (can be turned off)
+- Files and links shared from other apps arrive in the machine
+- Lock a machine with fingerprint, face or the screen lock; encrypt its home
+  folders with a password
+- Export a machine to a single file and import it on another phone
+
+## Requirements
+
+- An arm64 Android phone; developed and tested on a Samsung Galaxy S21 Ultra
+  with Android 15
+- About 4 GB free space for a desktop machine, plus what you install
+- An internet connection during setup (the Debian image comes from
+  [linuxcontainers.org](https://images.linuxcontainers.org/) and is checked
+  against its SHA-256 sum; packages come from Debian's signed repositories)
+
+## Building
+
+```sh
+native/build.sh          # libraries preloaded into machines (needs the Android NDK)
+flutter build apk        # or: flutter run
+```
+
+Kotlin unit tests: `cd android && ./gradlew :app:testDebugUnitTest`.
+Flutter tests: `flutter test`.
+
+`third_party/proot/` describes the bundled proot binaries and their licenses.
+`termux-setup/` is the earlier approach with Termux and Termux:X11, kept for
+reference.
+
+## Security
+
+### proot is not a security boundary
+
+proot fakes a Linux system for the programs in a machine: it intercepts their
+system calls with `ptrace` and rewrites file paths so they see the machine's
+files as `/`. Programs in a machine **run as the Virtola app itself**, as the
+same Android user with the same rights. "root" in a machine is a fake: it can
+change the machine's files, nothing more.
+
+This keeps the rest of the phone safe — Android's app sandbox still applies.
+It does **not** keep things apart *inside* Virtola. A malicious or
+compromised program in a machine can:
+
+- read and change **every machine's files**, including other machines' home
+  folders while they run (decrypted)
+- read and change Virtola's own data and settings
+- get around proot (for example with statically linked programs or system
+  calls proot does not handle) and run directly as the app
+- use everything Virtola was allowed to use: the network, and — once you
+  granted them — the microphone, the cameras, shared USB devices and, with
+  "All files access", **all of the phone's shared storage** (photos,
+  downloads, documents)
+
+What it cannot do is reach other apps' private data or the Android system
+beyond what Virtola itself may do.
+
+**So:** treat all machines in Virtola as one trust zone. Install software in
+a machine only if you would also trust it with the permissions you gave
+Virtola. For untrusted code, use a real virtual machine (for example Android's
+Virtualization Framework on phones that offer it) instead.
+
+### What the protections do and do not cover
+
+| Protection | Covers | Does not cover |
+|---|---|---|
+| Machine lock (fingerprint, face, screen lock) | Someone with your unlocked phone opening a machine's desktop in the app | Programs in other machines; anyone with app-data access (root, backups made with debugging tools) |
+| Encrypted home folders (AES-256-GCM, password or biometric key) | `/home` and `/root` of a **stopped** machine on a lost or rooted phone, and in exports | A **running** machine: its files are decrypted on disk until it stops; the rest of the machine (`/usr`, `/etc`, `/opt`, …) is never encrypted |
+| Shared storage switch | Keeps `/mnt/android` out of a machine | Programs reading shared storage through proot escapes while Virtola has "All files access"; revoke that permission in Android's settings to be sure |
+| Import checks | Archives that write outside the machine (`..`, absolute paths, symlinks, hardlinks) or fill the disk | A machine whose *contents* are malicious: importing a machine means trusting whoever made it |
+
+### Downloads
+
+- The Debian image is verified against the `SHA256SUMS` of the build it comes
+  from, over HTTPS.
+- Debian packages are verified by `apt` with Debian's signing keys.
+- The Linux Mint theme packages are installed without `apt`'s signature
+  check, so each file is pinned by its SHA-256 in
+  `android/app/src/main/assets/provision.sh`; a file that does not match is
+  not installed.
+
+### Reporting a problem
+
+Please report security problems privately to the maintainer instead of in a
+public issue.
+
+## License
+
+[MIT](LICENSE). The bundled proot, talloc and libandroid-shmem binaries have
+their own licenses, listed in [third_party/proot](third_party/proot).
