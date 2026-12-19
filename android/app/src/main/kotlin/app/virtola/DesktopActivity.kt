@@ -60,6 +60,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     /** The render thread still draws into the surface; guarded by [lock]. */
     private var surfaceInUse = false
 
+    private val frameStats = FrameStats()
+
     /** Where the X screen is drawn inside the view (letterboxed, zoomed, moved). */
     @Volatile private var dst = Rect()
 
@@ -320,6 +322,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     private fun connectX(): X11Client? = runCatching {
         X11Client.connect(socketFile.path).also { client ->
             client.onDamage = { x, y, w, h ->
+                frameStats.damaged()
                 synchronized(lock) {
                     changed.union(x, y, x + w, y + h)
                     if (!dirty) {
@@ -379,9 +382,12 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
                 val wait = 16 - (System.currentTimeMillis() - lastFrame)
                 if (wait > 0) Thread.sleep(wait)
                 lastFrame = System.currentTimeMillis()
+                frameStats.frameStarted()
 
-                // Subtract first: whatever changes afterwards raises a new event.
+                // Subtract first (it waits for the server): whatever changes
+                // afterwards raises a new event, so nothing is missed.
                 client.damageSubtract()
+                frameStats.synced()
                 synchronized(lock) {
                     dirty = false
                     area.set(changed)
@@ -411,7 +417,12 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
                         }
                     }
                     gl.upload(fb.pixels, area)
-                    if (!gl.draw(dst)) gl.detach()
+                    frameStats.uploaded(area.width().toLong() * area.height())
+                    gl.draw(dst)
+                    frameStats.drawn()
+                    val shown = gl.swap()
+                    frameStats.swapped()
+                    if (!shown) gl.detach()
                 } else {
                     canvas?.draw(h, fb.pixels, area, dst)
                 }

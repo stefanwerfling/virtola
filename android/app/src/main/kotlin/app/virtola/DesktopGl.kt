@@ -82,8 +82,8 @@ class DesktopGl(private val width: Int, private val height: Int) : AutoCloseable
         stale = false
     }
 
-    /** Shows the texture at [dst] (view pixels) on black; false if the surface is gone. */
-    fun draw(dst: Rect): Boolean {
+    /** Draws the texture at [dst] (view pixels) on black; [swap] shows it. */
+    fun draw(dst: Rect) {
         val size = IntArray(2)
         EGL14.eglQuerySurface(display, surface, EGL14.EGL_WIDTH, size, 0)
         EGL14.eglQuerySurface(display, surface, EGL14.EGL_HEIGHT, size, 1)
@@ -100,8 +100,10 @@ class DesktopGl(private val width: Int, private val height: Int) : AutoCloseable
             )
             GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         }
-        return EGL14.eglSwapBuffers(display, surface)
     }
+
+    /** Hands the frame to the display; false if the surface is gone. */
+    fun swap(): Boolean = EGL14.eglSwapBuffers(display, surface)
 
     override fun close() {
         if (hasSurface) {
