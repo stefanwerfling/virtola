@@ -1,0 +1,173 @@
+diff -ruN a/src/syscall/seccomp.c b/src/syscall/seccomp.c
+--- a/src/syscall/seccomp.c
++++ b/src/syscall/seccomp.c
+@@ -38,6 +38,9 @@
+ #include <stddef.h>        /* offsetof(3), */
+ #include <stdint.h>        /* uint*_t, UINT*_MAX, */
+ #include <assert.h>        /* assert(3), */
++#include <sys/ioctl.h>     /* _IOW, */
++#include <linux/sockios.h> /* SIOCGIFINDEX, */
++#include <termios.h>       /* TCSETS, TCGETS2, */
+ 
+ #include "syscall/seccomp.h"
+ #include "tracee/tracee.h"
+@@ -121,13 +124,63 @@
+ 	return 0;
+ }
+ 
+-/**
+- * Append to @program->filter the statements that allow anything (if
+- * unfiltered).  Note that @nb_traced_syscalls is used to make a
+- * sanity check.  This function returns -errno if an error occurred,
+- * otherwise 0.
+- */
+-static int end_arch_section(struct sock_fprog *program, size_t nb_traced_syscalls)
++/* The ioctl(2) requests PRoot handles, see translate_syscall_enter() and
++ * translate_syscall_exit().  Every other request runs without stopping
++ * the tracee: GPU drivers issue thousands of them per second, and each
++ * stop costs tens of microseconds.  */
++static const uint32_t traced_ioctls[] = {
++	SIOCGIFINDEX,
++	_IOW(0x94, 9, int), /* FICLONE */
++#ifdef __ANDROID__
++	TCSETS + 2, /* + TCSAFLUSH */
++	TCGETS2,
++	TCSETS2,
++	TCSETSW2,
++	TCSETSF2,
++#endif
++};
++#define NB_TRACED_IOCTLS (sizeof(traced_ioctls) / sizeof(traced_ioctls[0]))
++
++#define LENGTH_TRACE_IOCTL (NB_TRACED_IOCTLS + 4)
++
++static int add_trace_ioctl(struct sock_fprog *program, word_t syscall, int flag)
++{
++	const size_t request_offset = offsetof(struct seccomp_data, args[1]);
++	struct sock_filter statements[LENGTH_TRACE_IOCTL];
++	size_t i, n = 0;
++
++	/* Sanity check.  */
++	if (syscall > UINT32_MAX || request_offset > UINT32_MAX)
++		return -ERANGE;
++
++	/* Not ioctl(2): skip this block.  */
++	statements[n++] = (struct sock_filter) BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, syscall,
++							0, LENGTH_TRACE_IOCTL - 1);
++
++	/* Load the request (its low 32 bits, as the kernel reads it).  */
++	statements[n++] = (struct sock_filter) BPF_STMT(BPF_LD + BPF_W + BPF_ABS, request_offset);
++
++	/* A handled request jumps to the last statement.  */
++	for (i = 0; i < NB_TRACED_IOCTLS; i++)
++		statements[n++] = (struct sock_filter) BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K,
++				traced_ioctls[i], NB_TRACED_IOCTLS - i, 0);
++
++	/* The accumulator no longer holds the syscall number, so this
++	 * block decides either way.  */
++	statements[n++] = (struct sock_filter) BPF_STMT(BPF_RET + BPF_K, SECCOMP_RET_ALLOW);
++	statements[n++] = (struct sock_filter) BPF_STMT(BPF_RET + BPF_K, SECCOMP_RET_TRACE + flag);
++
++	DEBUG_FILTER("FILTER:     trace if syscall == %ld and a handled request\n", syscall);
++
++	return add_statements(program, n, statements);
++}
++
++static size_t trace_length(word_t sysnum)
++{
++	return sysnum == PR_ioctl ? LENGTH_TRACE_IOCTL : LENGTH_TRACE_SYSCALL;
++}
++
++static int end_arch_section(struct sock_fprog *program, size_t nb_trace_statements)
+ {
+ 	int status;
+ 
+@@ -144,7 +197,7 @@
+ 
+ 	/* Sanity check, see start_arch_section().  */
+ 	if (   talloc_array_length(program->filter) - program->len
+-	    != LENGTH_END_SECTION + nb_traced_syscalls * LENGTH_TRACE_SYSCALL)
++	    != LENGTH_END_SECTION + nb_trace_statements)
+ 		return -ERANGE;
+ 
+ 	return 0;
+@@ -152,16 +205,15 @@
+ 
+ /**
+  * Append to @program->filter the statements that check the current
+- * @architecture.  Note that @nb_traced_syscalls is used to make a
++ * @architecture.  Note that @nb_trace_statements is used to make a
+  * sanity check.  This function returns -errno if an error occurred,
+  * otherwise 0.
+  */
+-static int start_arch_section(struct sock_fprog *program, uint32_t arch, size_t nb_traced_syscalls)
++static int start_arch_section(struct sock_fprog *program, uint32_t arch, size_t nb_trace_statements)
+ {
+ 	const size_t arch_offset    = offsetof(struct seccomp_data, arch);
+ 	const size_t syscall_offset = offsetof(struct seccomp_data, nr);
+-	const size_t section_length = LENGTH_END_SECTION +
+-					nb_traced_syscalls * LENGTH_TRACE_SYSCALL;
++	const size_t section_length = LENGTH_END_SECTION + nb_trace_statements;
+ 	int status;
+ 
+ 	/* Sanity checks.  */
+@@ -191,7 +243,7 @@
+ 	};
+ 
+ 	DEBUG_FILTER("FILTER: if arch == %ld, up to %zdth statement\n",
+-		arch, nb_traced_syscalls);
++		arch, nb_trace_statements);
+ 
+ 	status = add_statements(program, LENGTH_START_SECTION, statements);
+ 	if (status < 0)
+@@ -256,7 +308,7 @@
+ 	size_t nb_archs = sizeof(seccomp_archs) / sizeof(SeccompArch);
+ 
+ 	struct sock_fprog program = { .len = 0, .filter = NULL };
+-	size_t nb_traced_syscalls;
++	size_t nb_trace_statements;
+ 	size_t i, j, k;
+ 	int status;
+ 
+@@ -268,19 +320,19 @@
+ 	for (i = 0; i < nb_archs; i++) {
+ 		word_t syscall;
+ 
+-		nb_traced_syscalls = 0;
++		nb_trace_statements = 0;
+ 
+ 		/* Pre-compute the number of traced syscalls for this architecture.  */
+ 		for (j = 0; j < seccomp_archs[i].nb_abis; j++) {
+ 			for (k = 0; sysnums[k].value != PR_void; k++) {
+ 				syscall = detranslate_sysnum(seccomp_archs[i].abis[j], sysnums[k].value);
+ 				if (syscall != SYSCALL_AVOIDER)
+-					nb_traced_syscalls++;
++					nb_trace_statements += trace_length(sysnums[k].value);
+ 			}
+ 		}
+ 
+ 		/* Filter: if handled architecture */
+-		status = start_arch_section(&program, seccomp_archs[i].value, nb_traced_syscalls);
++		status = start_arch_section(&program, seccomp_archs[i].value, nb_trace_statements);
+ 		if (status < 0)
+ 			goto end;
+ 
+@@ -292,14 +344,16 @@
+ 					continue;
+ 
+ 				/* Filter: trace if handled syscall */
+-				status = add_trace_syscall(&program, syscall, sysnums[k].flags);
++				status = sysnums[k].value == PR_ioctl
++					? add_trace_ioctl(&program, syscall, sysnums[k].flags)
++					: add_trace_syscall(&program, syscall, sysnums[k].flags);
+ 				if (status < 0)
+ 					goto end;
+ 			}
+ 		}
+ 
+ 		/* Filter: allow untraced syscalls for this architecture */
+-		status = end_arch_section(&program, nb_traced_syscalls);
++		status = end_arch_section(&program, nb_trace_statements);
+ 		if (status < 0)
+ 			goto end;
+ 	}

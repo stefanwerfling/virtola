@@ -1,14 +1,16 @@
 # Bundled proot binaries
 
-`android/app/src/main/jniLibs/arm64-v8a/` contains prebuilt aarch64 binaries
-from the [Termux package repository](https://packages.termux.dev/apt/termux-main/).
+`android/app/src/main/jniLibs/arm64-v8a/` contains aarch64 binaries of proot
+and its libraries. proot and its loader are built by `native/proot/build.sh`
+from Termux's sources; the libraries are prebuilt binaries from the
+[Termux package repository](https://packages.termux.dev/apt/termux-main/).
 They are shipped as `lib*.so` so Android extracts them to `nativeLibraryDir`,
 the only app location it allows executing from.
 
 | File in APK | Termux package | Original path | License |
 |---|---|---|---|
-| `libproot.so` | proot 5.1.107.105 | `bin/proot` | GPL-2.0 |
-| `libproot-loader.so` | proot 5.1.107.105 | `libexec/proot/loader` | GPL-2.0 |
+| `libproot.so` | proot 5.1.107.105, built from source | `bin/proot` | GPL-2.0 |
+| `libproot-loader.so` | proot 5.1.107.105, built from source | `libexec/proot/loader` | GPL-2.0 |
 | `libtalloc.so` | libtalloc 2.5.0 | `lib/libtalloc.so.2.5.0` | LGPL-3.0 |
 | `libandroid-shmem.so` | libandroid-shmem 0.7 | `lib/libandroid-shmem.so` | BSD-3-Clause |
 
@@ -16,14 +18,15 @@ Sources: https://github.com/termux/proot, https://github.com/termux/termux-packa
 
 ## Modification
 
-`libproot.so`: the `DT_NEEDED` entry `libtalloc.so.2` was byte-patched to
-`libtalloc.so` (null padded), because the APK only packages files named
-`lib*.so`. No other changes.
+proot (source: https://github.com/termux/proot/archive/v5.1.107.105.zip, the
+same archive Termux packages) carries one change,
+`native/proot/seccomp-ioctl.patch`: its seccomp filter stops a machine's
+process only for the ioctl(2) requests proot handles, instead of for every
+ioctl. GPU drivers issue thousands per second.
 
-```python
-d = open('proot', 'rb').read()
-open('libproot.so', 'wb').write(d.replace(b'libtalloc.so.2\x00', b'libtalloc.so\x00\x00\x00'))
-```
+`libproot.so`: the `DT_NEEDED` entry `libtalloc.so.2` is byte-patched to
+`libtalloc.so` (null padded), because the APK only packages files named
+`lib*.so`. The other libraries are unchanged.
 
 ## Runtime
 
