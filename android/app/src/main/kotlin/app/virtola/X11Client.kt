@@ -139,10 +139,32 @@ class X11Client private constructor(
     /** Whether the server reports changes ([onDamage]); otherwise poll. */
     val reportsDamage get() = damage != 0
 
-    /** Marks all damage as handled, so the next change sends a new event. */
+    /** Sequence number of the request [damageSubtract] waits for; -1 if none. */
+    private var syncRequest = -1 // guarded by [synced]
+    private val synced = Object()
+
+    /**
+     * Marks all damage as handled, so the next change sends a new event, and
+     * returns once the server did that: drawing until then raises no event
+     * when it stays inside the reported area, so the caller must read the
+     * screen only afterwards. Gives up waiting after [SYNC_TIMEOUT_MS].
+     */
     fun damageSubtract() {
         if (damage == 0) return
-        request(le(16).put(damageOpcode.toByte()).put(3).putShort(4).putInt(damage).putInt(0).putInt(0))
+        synchronized(synced) {
+            request(le(16).put(damageOpcode.toByte()).put(3).putShort(4).putInt(damage).putInt(0).putInt(0))
+            // GetInputFocus: its reply comes after the server handled the subtract.
+            syncRequest = request(le(4).put(43).put(0).putShort(1))
+            val until = android.os.SystemClock.uptimeMillis() + SYNC_TIMEOUT_MS
+            while (syncRequest != -1) {
+                val left = until - android.os.SystemClock.uptimeMillis()
+                if (left <= 0) {
+                    syncRequest = -1
+                    break
+                }
+                synced.wait(left)
+            }
+        }
     }
 
     // --- Input -------------------------------------------------------------
@@ -263,6 +285,14 @@ class X11Client private constructor(
 
     private fun onReply(reply: ByteArray) {
         val b = le(reply)
+        // Under the lock: damageSubtract holds it from sending until it waits.
+        synchronized(synced) {
+            if ((b.getShort(2).toInt() and 0xffff) == syncRequest) {
+                syncRequest = -1
+                synced.notifyAll()
+                return
+            }
+        }
         if ((b.getShort(2).toInt() and 0xffff) != propertyRequest) return
         propertyRequest = -1
         val type = b.getInt(8)
@@ -403,6 +433,7 @@ class X11Client private constructor(
         private const val BUTTON_RELEASE = 5
         private const val MOTION = 6
         private const val SETUP_TIMEOUT_MS = 5000
+        private const val SYNC_TIMEOUT_MS = 100L
         private const val SELECTION_REQUEST = 30
         private const val SELECTION_NOTIFY = 31
         private const val ATOM_ATOM = 4
