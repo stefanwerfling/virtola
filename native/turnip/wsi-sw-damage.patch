@@ -1,0 +1,195 @@
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -1168,6 +1168,13 @@
+    uint64_t                                     present_id;
+    VkResult                                     present_progress_error;
+ 
++   /* Software presents without MIT-SHM (Virtola): what the X server shows,
++    * to send only what changed, see x11_present_changes_sw(). */
++   uint8_t                                     *sw_shown;
++   uint8_t                                     *sw_pack;
++   size_t                                       sw_pack_size;
++   uint64_t                                     sw_full_at;
++
+    struct x11_image                             images[0];
+ };
+ VK_DEFINE_NONDISP_HANDLE_CASTS(x11_swapchain, base.base, VkSwapchainKHR,
+@@ -1506,6 +1513,159 @@
+    return x11_swapchain_result(chain, VK_SUCCESS);
+ }
+ #endif
++/*
++ * Virtola: without MIT-SHM each present sends the image through the X
++ * connection, and Zink does not pass on which part changed, so a compositor
++ * sent the whole screen when a cursor blinked. Each frame is compared with
++ * what the X server shows instead, and only rectangles around the changed
++ * rows go out.
++ */
++#define SW_MAX_CHANGES 16
++/* Changed rows at most this many rows apart go into one rectangle. */
++#define SW_ROW_GAP 8
++/* Every so often the whole image goes out anyway, in case the X server lost
++ * parts of the window (a window shown without a compositor that was covered
++ * gets refilled with its background). */
++#define SW_FULL_EVERY_NS (5ull * 1000 * 1000 * 1000)
++
++/* Sends columns [x, x + w) of rows [y, y + h) of a frame. */
++static bool
++x11_put_rect_sw(struct x11_swapchain *chain, const uint8_t *frame, int stride,
++                int x, int y, int w, int h, uint64_t max_req_len)
++{
++   const size_t hdr_len = sizeof(xcb_put_image_request_t);
++   const int row_bytes = w * 4;
++   const uint8_t *data;
++   int data_stride;
++
++   /* X wants the rows packed, unless they are whole lines already. */
++   if (x == 0 && row_bytes == stride) {
++      data = frame + (size_t)y * stride;
++      data_stride = stride;
++   } else {
++      size_t need = (size_t)row_bytes * h;
++      if (chain->sw_pack_size < need) {
++         uint8_t *p = realloc(chain->sw_pack, need);
++         if (!p)
++            return false;
++         chain->sw_pack = p;
++         chain->sw_pack_size = need;
++      }
++      for (int j = 0; j < h; j++)
++         memcpy(chain->sw_pack + (size_t)j * row_bytes,
++                frame + (size_t)(y + j) * stride + (size_t)x * 4, row_bytes);
++      data = chain->sw_pack;
++      data_stride = row_bytes;
++   }
++
++   int rows_per_req = ((max_req_len << 2) - hdr_len) / data_stride;
++   if (rows_per_req < 1)
++      return false;
++   for (int done = 0; done < h; done += rows_per_req) {
++      int n = MIN2(rows_per_req, h - done);
++      xcb_void_cookie_t cookie =
++         xcb_put_image(chain->conn, XCB_IMAGE_FORMAT_Z_PIXMAP, chain->window, chain->gc,
++                       data_stride / 4, n, x, y + done, 0, chain->depth,
++                       n * data_stride, data + (size_t)done * data_stride);
++      xcb_discard_reply(chain->conn, cookie.sequence);
++   }
++   return true;
++}
++
++/* Returns false when the whole image should go out as before (it is then
++ * what the X server shows from now on). */
++static bool
++x11_present_changes_sw(struct x11_swapchain *chain, const uint8_t *frame, int stride,
++                       uint64_t max_req_len)
++{
++   const int width = chain->extent.width, height = chain->extent.height;
++   const size_t row_bytes = (size_t)width * 4;
++   const size_t size = (size_t)stride * height;
++   const uint64_t now = os_time_get_nano();
++
++   if (!chain->sw_shown) {
++      chain->sw_shown = malloc(size);
++      if (!chain->sw_shown)
++         return false;
++      memcpy(chain->sw_shown, frame, size);
++      chain->sw_full_at = now;
++      return false;
++   }
++   if (now - chain->sw_full_at > SW_FULL_EVERY_NS) {
++      memcpy(chain->sw_shown, frame, size);
++      chain->sw_full_at = now;
++      return false;
++   }
++
++   xcb_rectangle_t rects[SW_MAX_CHANGES];
++   int count = 0, left = 0, right = 0, top = -1, last = -1;
++   size_t area = 0;
++
++   for (int y = 0; y <= height; y++) {
++      const uint32_t *a = NULL, *b = NULL;
++      bool changed = false;
++      if (y < height) {
++         a = (const uint32_t *)(frame + (size_t)y * stride);
++         b = (const uint32_t *)(chain->sw_shown + (size_t)y * stride);
++         changed = memcmp(a, b, row_bytes) != 0;
++      }
++      /* Close the open rectangle at the end or after a gap. */
++      if (top >= 0 && (y == height || (!changed && y - last > SW_ROW_GAP))) {
++         if (count == SW_MAX_CHANGES) {
++            /* Too many: the last one grows. */
++            xcb_rectangle_t *r = &rects[count - 1];
++            int l = MIN2(r->x, left), rt = MAX2(r->x + r->width, right);
++            area -= (size_t)r->width * r->height;
++            r->x = l;
++            r->width = rt - l;
++            r->height = last + 1 - r->y;
++         } else {
++            rects[count++] = (xcb_rectangle_t){ left, top, right - left, last + 1 - top };
++         }
++         area += (size_t)rects[count - 1].width * rects[count - 1].height;
++         top = -1;
++      }
++      if (!changed)
++         continue;
++
++      int l = 0, r = width;
++      while (l < r && a[l] == b[l])
++         l++;
++      while (r > l && a[r - 1] == b[r - 1])
++         r--;
++      if (top < 0) {
++         top = y;
++         left = l;
++         right = r;
++      } else {
++         left = MIN2(left, l);
++         right = MAX2(right, r);
++      }
++      last = y;
++   }
++
++   if (count == 0)
++      return true;
++   /* Most of the image changed: one request for all of it is cheaper. */
++   if (area * 10 > (size_t)width * height * 8) {
++      memcpy(chain->sw_shown, frame, size);
++      return false;
++   }
++   for (int i = 0; i < count; i++) {
++      const xcb_rectangle_t *r = &rects[i];
++      if (!x11_put_rect_sw(chain, frame, stride, r->x, r->y, r->width, r->height,
++                           max_req_len)) {
++         /* Rectangles sent so far are in the whole image too. */
++         memcpy(chain->sw_shown, frame, size);
++         return false;
++      }
++      for (int j = r->y; j < r->y + r->height; j++)
++         memcpy(chain->sw_shown + (size_t)j * stride + (size_t)r->x * 4,
++                frame + (size_t)j * stride + (size_t)r->x * 4, (size_t)r->width * 4);
++   }
++   return true;
++}
++
+ /**
+  * Send image to X server unaccelerated (software drivers).
+  */
+@@ -1543,6 +1703,9 @@
+             data += stride_b;
+          }
+       }
++   } else if (!chain->has_mit_shm &&
++              x11_present_changes_sw(chain, myptr, stride_b, max_req_len)) {
++      /* Only what changed went out. */
+    } else if (size < max_req_len) {
+       cookie = xcb_put_image(chain->conn, XCB_IMAGE_FORMAT_Z_PIXMAP,
+                              chain->window,
+@@ -2479,6 +2642,8 @@
+ 
+    wsi_swapchain_finish(&chain->base);
+ 
++   free(chain->sw_shown);
++   free(chain->sw_pack);
+    vk_free(pAllocator, chain);
+ 
+    return VK_SUCCESS;
