@@ -4,7 +4,8 @@
 # does. Debian's Turnip only knows the Linux kernel's msm driver, which
 # phones do not have. With Mesa's Zink (already in Debian) on top, OpenGL in
 # the machine runs on the GPU directly instead of through the virgl server.
-# One change to Mesa, wsi-sw-damage.patch: see there and below.
+# Two changes to Mesa, wsi-sw-damage.patch and bo-reuse.patch: see there
+# and below.
 #
 # Installs into the guest files the app copies into every machine:
 #   usr/local/lib/virtola/libvulkan_virtola_turnip.so
@@ -116,6 +117,9 @@ tar xJf mesa.tar.xz
 # Without MIT-SHM (machines have no SysV shared memory), send only the part
 # of each frame that changed to the X server, not the whole window.
 patch -d "$SRC" -p1 < "$OLDPWD/wsi-sw-damage.patch"
+# Keep freed memory for a moment and hand it out again: Debian's Zink
+# allocates and frees two 4 MiB buffers per WebGL frame, past its own cache.
+patch -d "$SRC" -p1 < "$OLDPWD/bo-reuse.patch"
 
 FLAGS="'--target=aarch64-linux-gnu', '--sysroot=$SYSROOT'"
 cat > debian-arm64.ini <<INI
