@@ -54,7 +54,8 @@ class X11Client private constructor(
     /** Sequence number of the pending GetProperty for fetched clipboard text. */
     private var propertyRequest = -1
 
-    @Volatile var onDamage: (() -> Unit)? = null
+    /** The screen changed inside x, y, width, height (a bounding box that grows). */
+    @Volatile var onDamage: ((Int, Int, Int, Int) -> Unit)? = null
     /** Text another X client put on the clipboard. */
     @Volatile var onClipboard: ((String) -> Unit)? = null
     @Volatile var onClosed: (() -> Unit)? = null
@@ -95,10 +96,11 @@ class X11Client private constructor(
             request(le(12).put(opcode.toByte()).put(0).putShort(3).putInt(1).putInt(1))
             readReply()
             damage = newId()
-            // DamageCreate on the root window, level ReportNonEmpty.
+            // DamageCreate on the root window, level ReportBoundingBox: an
+            // event whenever the changed area grows, with that area.
             request(
                 le(16).put(opcode.toByte()).put(1).putShort(4)
-                    .putInt(damage).putInt(root).put(3).put(0).put(0).put(0),
+                    .putInt(damage).putInt(root).put(2).put(0).put(0).put(0),
             )
         }
         setupClipboard()
@@ -117,7 +119,12 @@ class X11Client private constructor(
                             val extra = ByteArray(le(buf).getInt(4) * 4).also { input.readFully(it) }
                             onReply(buf + extra)
                         }
-                        damageEvent -> onDamage?.invoke()
+                        damageEvent -> le(buf).let { e ->
+                            onDamage?.invoke(
+                                e.getShort(16).toInt(), e.getShort(18).toInt(),
+                                e.getShort(20).toInt() and 0xffff, e.getShort(22).toInt() and 0xffff,
+                            )
+                        }
                         fixesEvent -> onSelectionOwner(le(buf))
                         SELECTION_REQUEST -> onSelectionRequest(le(buf))
                         SELECTION_NOTIFY -> onSelectionNotify(le(buf))

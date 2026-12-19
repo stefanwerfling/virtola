@@ -51,8 +51,14 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     @Volatile private var x: X11Client? = null
     @Volatile private var holder: SurfaceHolder? = null
     @Volatile private var running = false
+    /** The one thread drawing the desktop; an older one ends when replaced. */
+    @Volatile private var renderThread: Thread? = null
     private val lock = Object()
     @Volatile private var dirty = true
+    /** Screen area changed since the last frame; guarded by [lock]. */
+    private val changed = Rect()
+    /** The render thread still draws into the surface; guarded by [lock]. */
+    private var surfaceInUse = false
 
     /** Where the X screen is drawn inside the view (letterboxed, zoomed, moved). */
     @Volatile private var dst = Rect()
@@ -227,7 +233,10 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
             ContainerService.allowDevices(this)
         }
         running = true
-        Thread(::renderLoop).apply { name = "desktop-render" }.start()
+        Thread(::renderLoop).apply { name = "desktop-render" }.also {
+            renderThread = it
+            it.start()
+        }
     }
 
     override fun onPause() {
@@ -236,6 +245,9 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         CameraBridge.askForCamera = null
         running = false
         synchronized(lock) { lock.notifyAll() }
+        // It lets go of the surface before another may take it.
+        renderThread?.join(500)
+        renderThread = null
         handler.removeCallbacks(longPress)
         touchPending = false
         releaseAllInput()
@@ -261,7 +273,13 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun surfaceDestroyed(h: SurfaceHolder) {
-        holder = null
+        // OpenGL must let go of the surface before this returns.
+        synchronized(lock) {
+            holder = null
+            lock.notifyAll()
+            val until = System.currentTimeMillis() + 1000
+            while (surfaceInUse && System.currentTimeMillis() < until) lock.wait(50)
+        }
     }
 
     private fun markDirty() {
@@ -301,7 +319,15 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
 
     private fun connectX(): X11Client? = runCatching {
         X11Client.connect(socketFile.path).also { client ->
-            client.onDamage = { markDirty() }
+            client.onDamage = { x, y, w, h ->
+                synchronized(lock) {
+                    changed.union(x, y, x + w, y + h)
+                    if (!dirty) {
+                        dirty = true
+                        lock.notifyAll()
+                    }
+                }
+            }
             client.onClipboard = { text -> runOnUiThread { clipboardFromLinux(text) } }
             client.onClosed = { runOnUiThread { finish() } }
             client.startEvents()
@@ -310,8 +336,100 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     }.onFailure { Log.w(TAG, "X not ready", it) }.getOrNull()
 
     private fun renderLoop() {
+        var fb: Framebuffer? = null
+        var gl: DesktopGl? = null
+        var canvas: CanvasRenderer? = null
+        var lastFrame = 0L
+        val area = Rect()
+
+        val runner = Virtola.runner(this)
+        try {
+            while (running && renderThread === Thread.currentThread()) {
+                if (!runner.isRunning(machineId)) {
+                    runOnUiThread { finish() }
+                    break
+                }
+                // Xvfb and the session need a moment after the machine starts.
+                if (fb == null) fb = mapFramebuffer()
+                if (x == null && socketFile.exists()) x = connectX()
+                val client = x
+                if (fb == null || client == null) {
+                    Thread.sleep(250)
+                    continue
+                }
+
+                synchronized(lock) {
+                    val release = holder == null && surfaceInUse
+                    // Without DAMAGE events this falls back to ~10 fps polling.
+                    if (!release && running && (holder == null || !dirty)) {
+                        lock.wait(if (client.reportsDamage) 1000 else 100)
+                    }
+                }
+                if (!running) break
+                val h = holder
+                if (h == null) {
+                    gl?.detach()
+                    synchronized(lock) { surfaceInUse = false; lock.notifyAll() }
+                    continue
+                }
+                // Nothing changed: drawing the same picture again only costs battery.
+                if (!dirty && client.reportsDamage) continue
+
+                // Cap at ~60 fps; damage arriving meanwhile is picked up next frame.
+                val wait = 16 - (System.currentTimeMillis() - lastFrame)
+                if (wait > 0) Thread.sleep(wait)
+                lastFrame = System.currentTimeMillis()
+
+                // Subtract first: whatever changes afterwards raises a new event.
+                client.damageSubtract()
+                synchronized(lock) {
+                    dirty = false
+                    area.set(changed)
+                    changed.setEmpty()
+                    if (!client.reportsDamage) area.set(0, 0, fb.width, fb.height)
+                }
+
+                if (gl == null && canvas == null) {
+                    gl = runCatching { DesktopGl(fb.width, fb.height) }
+                        .onFailure { Log.w(TAG, "No OpenGL ES 3, drawing with a canvas", it) }
+                        .getOrNull()
+                    if (gl == null) canvas = CanvasRenderer(fb.width, fb.height)
+                }
+                if (dst.isEmpty) runOnUiThread(::relayout)
+                if (gl != null) {
+                    if (!gl.hasSurface) {
+                        // The surface may go away meanwhile; the next round sees that.
+                        val attached = synchronized(lock) {
+                            holder === h && runCatching { gl.attach(h.surface) }
+                                .onFailure { Log.w(TAG, "Cannot draw into the surface", it) }
+                                .isSuccess
+                                .also { surfaceInUse = it }
+                        }
+                        if (!attached) {
+                            Thread.sleep(100)
+                            continue
+                        }
+                    }
+                    gl.upload(fb.pixels, area)
+                    if (!gl.draw(dst)) gl.detach()
+                } else {
+                    canvas?.draw(h, fb.pixels, area, dst)
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Drawing the desktop failed", e)
+        } finally {
+            gl?.close()
+            synchronized(lock) { surfaceInUse = false; lock.notifyAll() }
+        }
+    }
+
+    /** Fallback without OpenGL ES 3: copies the whole screen when anything changed. */
+    private class CanvasRenderer(width: Int, height: Int) {
+        private val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            .apply { setHasAlpha(false) }
         // BGRX -> RGBA: swap red and blue, force opaque. Done by the GPU.
-        val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+        private val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
             colorFilter = ColorMatrixColorFilter(
                 ColorMatrix(
                     floatArrayOf(
@@ -323,55 +441,18 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
                 ),
             )
         }
-        var fb: Framebuffer? = null
-        var bitmap: Bitmap? = null
-        var lastFrame = 0L
 
-        val runner = Virtola.runner(this)
-        while (running) {
-            if (!runner.isRunning(machineId)) {
-                runOnUiThread { finish() }
-                break
+        fun draw(holder: SurfaceHolder, pixels: ByteBuffer, changed: Rect, dst: Rect) {
+            if (!changed.isEmpty) {
+                pixels.rewind()
+                bitmap.copyPixelsFromBuffer(pixels)
             }
-            // Xvfb and the session need a moment after the machine starts.
-            if (fb == null) fb = mapFramebuffer()
-            if (x == null && socketFile.exists()) x = connectX()
-            val client = x
-            if (fb == null || client == null) {
-                Thread.sleep(250)
-                continue
-            }
-            if (bitmap == null) {
-                bitmap = Bitmap.createBitmap(fb.width, fb.height, Bitmap.Config.ARGB_8888)
-                    .apply { setHasAlpha(false) }
-            }
-
-            synchronized(lock) {
-                // Without DAMAGE events this falls back to ~10 fps polling.
-                if (!dirty && running) lock.wait(if (client.reportsDamage) 1000 else 100)
-            }
-            // Nothing changed: drawing the same picture again only costs battery.
-            if (!dirty && client.reportsDamage) continue
-            val h = holder ?: continue
-            if (!running) break
-
-            // Cap at ~60 fps; damage arriving meanwhile is picked up next frame.
-            val wait = 16 - (System.currentTimeMillis() - lastFrame)
-            if (wait > 0) Thread.sleep(wait)
-            lastFrame = System.currentTimeMillis()
-
-            dirty = false
-            client.damageSubtract()
-            fb.pixels.rewind()
-            bitmap.copyPixelsFromBuffer(fb.pixels)
-
-            val canvas = runCatching { h.lockHardwareCanvas() }.getOrNull() ?: continue
+            val canvas = runCatching { holder.lockHardwareCanvas() }.getOrNull() ?: return
             try {
-                if (dst.isEmpty) runOnUiThread(::relayout)
                 canvas.drawColor(Color.BLACK)
                 canvas.drawBitmap(bitmap, null, dst, paint)
             } finally {
-                h.unlockCanvasAndPost(canvas)
+                holder.unlockCanvasAndPost(canvas)
             }
         }
     }
