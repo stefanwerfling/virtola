@@ -26,6 +26,8 @@
  * it is given (Mesa 25.0). A blinking cursor costs a full-screen copy
  * through the X server and the app each time. Only the area asked for is
  * sent now; the rest of the window already shows the same picture.
+ * The same code fetches windows for a compositor with XGetSubImage, which
+ * copies pixel by pixel; whole rows are copied instead (see copy_rows).
  *
  * It also raises the OpenGL version Mesa reports for virpipe. Mesa derives it
  * from what the phone's OpenGL ES offers; the Mali-G78 lacks conditional
@@ -179,20 +181,85 @@ static int ignore_error(Display *display, void *event) {
     return 0;
 }
 
+/* The start of X11/Xlib.h's XImage, up to the function that frees it. */
+struct _XImage {
+    int width, height, xoffset, format;
+    char *data;
+    int byte_order, bitmap_unit, bitmap_bit_order, bitmap_pad, depth, bytes_per_line,
+        bits_per_pixel;
+    unsigned long red_mask, green_mask, blue_mask;
+    char *obdata;
+    struct {
+        void *create_image;
+        int (*destroy_image)(XImage *);
+    } f;
+};
+#define ZPIXMAP 2
+
+/*
+ * XGetSubImage fetches the area with XGetImage and then copies it into the
+ * caller's image one pixel at a time, through two function calls per pixel.
+ * Mesa's software GLX code (and so virpipe, Zink and llvmpipe) fetches a
+ * window this way each time a compositor turns it into a texture: in
+ * Cinnamon this took half of its time, and windows with moving pictures
+ * (a video, a game) showed only about every other frame. Where both images
+ * keep pixels alike, whole rows are copied instead.
+ */
+static int copy_rows(const XImage *src, XImage *dst, int dst_x, int dst_y) {
+    if (src->format != ZPIXMAP || dst->format != ZPIXMAP || src->xoffset || dst->xoffset ||
+        src->bits_per_pixel != 32 || dst->bits_per_pixel != 32 ||
+        src->byte_order != dst->byte_order || dst_x < 0 ||
+        dst_y < 0 || dst_x + src->width > dst->width || dst_y + src->height > dst->height)
+        return 0;
+    /* As XGetPixel, drop the bits beyond the window's depth (the padding
+     * byte of a 24-bit window); XPutPixel then stores all 32 bits, whatever
+     * the depth of the caller's image. */
+    uint32_t mask = src->depth >= 32 ? 0xffffffffu : (1u << src->depth) - 1;
+    for (int row = 0; row < src->height; row++) {
+        const uint32_t *from = (const uint32_t *)(src->data + (long)row * src->bytes_per_line);
+        uint32_t *to = (uint32_t *)(dst->data + (long)(dst_y + row) * dst->bytes_per_line) + dst_x;
+        if (mask == 0xffffffffu) {
+            memcpy(to, from, (size_t)src->width * 4);
+        } else {
+            for (int i = 0; i < src->width; i++) to[i] = from[i] & mask;
+        }
+    }
+    return 1;
+}
+
+static XImage *get_sub_image(Display *display, Drawable d, int x, int y, unsigned int width,
+                             unsigned int height, unsigned long plane_mask, int format,
+                             XImage *dest, int dest_x, int dest_y) {
+    static XImage *(*real)(Display *, Drawable, int, int, unsigned int, unsigned int,
+                           unsigned long, int, XImage *, int, int);
+    static XImage *(*get_image)(Display *, Drawable, int, int, unsigned int, unsigned int,
+                                unsigned long, int);
+    if (!real) real = (__typeof__(real))next("XGetSubImage", "libX11.so.6");
+    if (!get_image) get_image = (__typeof__(get_image))next("XGetImage", "libX11.so.6");
+    if (format != ZPIXMAP || !get_image || !dest || dest->format != ZPIXMAP ||
+        dest->bits_per_pixel != 32)
+        return real(display, d, x, y, width, height, plane_mask, format, dest, dest_x, dest_y);
+    XImage *image = get_image(display, d, x, y, width, height, plane_mask, format);
+    if (!image) return NULL;
+    int copied = copy_rows(image, dest, dest_x, dest_y);
+    image->f.destroy_image(image);
+    if (copied) return dest;
+    return real(display, d, x, y, width, height, plane_mask, format, dest, dest_x, dest_y);
+}
+
 EXPORT XImage *XGetSubImage(Display *display, Drawable d, int x, int y, unsigned int width,
                             unsigned int height, unsigned long plane_mask, int format,
                             XImage *dest, int dest_x, int dest_y) {
-    static XImage *(*real)(Display *, Drawable, int, int, unsigned int, unsigned int,
-                           unsigned long, int, XImage *, int, int);
     static XErrorHandler (*set_handler)(XErrorHandler);
-    if (!real) real = (__typeof__(real))next("XGetSubImage", "libX11.so.6");
     if (!set_handler) set_handler = (__typeof__(set_handler))next("XSetErrorHandler", "libX11.so.6");
     if (!from_gpu_glx(__builtin_return_address(0)) || !set_handler)
-        return real(display, d, x, y, width, height, plane_mask, format, dest, dest_x, dest_y);
+        return get_sub_image(display, d, x, y, width, height, plane_mask, format, dest, dest_x,
+                             dest_y);
     /* The reply (or error) arrives within the call, so the handler only
      * needs to be in place for its duration. */
     XErrorHandler previous = set_handler(ignore_error);
-    XImage *image = real(display, d, x, y, width, height, plane_mask, format, dest, dest_x, dest_y);
+    XImage *image =
+        get_sub_image(display, d, x, y, width, height, plane_mask, format, dest, dest_x, dest_y);
     set_handler(previous);
     return image;
 }
