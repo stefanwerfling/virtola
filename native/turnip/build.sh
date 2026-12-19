@@ -1,0 +1,157 @@
+#!/bin/sh
+# Builds Mesa's Turnip (Vulkan for Adreno GPUs) for machines (Debian arm64),
+# talking to the phone's GPU through /dev/kgsl-3d0 as Android's own driver
+# does. Debian's Turnip only knows the Linux kernel's msm driver, which
+# phones do not have. With Mesa's Zink (already in Debian) on top, OpenGL in
+# the machine runs on the GPU directly instead of through the virgl server.
+#
+# Installs into the guest files the app copies into every machine:
+#   usr/local/lib/virtola/libvulkan_virtola_turnip.so
+#   usr/share/vulkan/icd.d/virtola_turnip.json (the Vulkan loader's entry)
+#
+# Needs the Android NDK (clang, lld), curl, ninja, pkg-config, python3 with
+# mako, yaml and packaging, bison, flex and glslangValidator (Debian/Ubuntu:
+# glslang-tools); meson is fetched if missing.
+set -eu
+cd "$(dirname "$0")"
+
+NDK=${ANDROID_NDK_HOME:-$(ls -d "$HOME"/Android/Sdk/ndk/* | sort -V | tail -1)}
+BIN=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin
+WORK=$PWD/.build
+SYSROOT=$WORK/sysroot
+GUEST=../../android/app/src/main/assets/guest
+OUT=$GUEST/usr/local/lib/virtola/libvulkan_virtola_turnip.so
+ICD=$GUEST/usr/share/vulkan/icd.d/virtola_turnip.json
+
+MESA=25.2.8
+MESA_SHA=097842f3e49d996868b38688db87b006f7d4541e93ce86d2f341d8b3e7be7c93
+MESON=1.6.1
+
+# Headers and libraries to build against, from the Debian release machines
+# run (trixie, arm64): <pool path> <sha256>.
+POOL=https://deb.debian.org/debian/pool/main
+PACKAGES="
+g/glibc/libc6_2.41-12+deb13u6_arm64.deb -
+g/glibc/libc6-dev_2.41-12+deb13u6_arm64.deb -
+l/linux/linux-libc-dev_6.12.95-1~bpo12+1_all.deb -
+g/gcc-14/libstdc++-14-dev_14.2.0-19_arm64.deb 8760122d044cd8eb8c69426311d6b5ce7bb8f0f76e9cda1944d153ae878138f8
+g/gcc-14/libgcc-14-dev_14.2.0-19_arm64.deb 64b8ebc7182a69aa9525df6eab5e7eb849b947e350d821549f8a8a3e9b19e5ba
+g/gcc-14/libstdc++6_14.2.0-19_arm64.deb 6669b0c52a2e7c6af9adfdabce3ff6e286065cdfbc7b85280862b5f799daebee
+g/gcc-14/libgcc-s1_14.2.0-19_arm64.deb 1108bc87879833d6d9a145f22a4a15cddb34e065b4b5f4b97bee586adbac2851
+libx/libx11/libx11-dev_1.8.12-1_arm64.deb 147ce590c806ed92d26fa8eaf74f2021043afcb2a828bfc72c4bca2d15df4131
+libx/libx11/libx11-6_1.8.12-1_arm64.deb 646f2d3f2165c8eebceb7f4aaca31e97a818bb11a045964833a9f764b738bac2
+libx/libx11/libx11-xcb-dev_1.8.12-1_arm64.deb ae9d34e7847144e395047478a7397ab7725172c8fd271a125cb08d59b61ee7c6
+libx/libx11/libx11-xcb1_1.8.12-1_arm64.deb 1eafaa4295e129d6a81e742ab8da43194daa6b916199923c8cef8ad358985894
+libx/libxcb/libxcb1-dev_1.17.0-2+b1_arm64.deb 0a9a765046310884153ccf124c9dde25766274d6ce3edb1cb908a156d9613488
+libx/libxcb/libxcb1_1.17.0-2+b1_arm64.deb d0178198e80ed4cacdececabe2c112ec88c7a9258cc11a55b8e267ab14a90d82
+libx/libxcb/libxcb-dri3-dev_1.17.0-2+b1_arm64.deb 82757f3c302554195e68ba6d0ec637b6990d2e7e9fa814958d8f7587692e09d8
+libx/libxcb/libxcb-dri3-0_1.17.0-2+b1_arm64.deb 247bf758dd78d6c285fdd47942ddacf4a3189fd50de4f0891c9bd9aea12da3a1
+libx/libxcb/libxcb-present-dev_1.17.0-2+b1_arm64.deb fcff4f06b53014f5634f6494684d010b59734a43104f04ffeff31764638367d3
+libx/libxcb/libxcb-present0_1.17.0-2+b1_arm64.deb 73521d715554a2230901d1d480465d6358b3083a5ce8801639595ffde6f31441
+libx/libxcb/libxcb-xfixes0-dev_1.17.0-2+b1_arm64.deb f243e452de25088b159b96970a8501d0cffd016dacaf59bce49957575317196c
+libx/libxcb/libxcb-xfixes0_1.17.0-2+b1_arm64.deb 19cdb8502827bc010993e69eaba09c670024976f7edd35b2b504bd646b141b0a
+libx/libxcb/libxcb-sync-dev_1.17.0-2+b1_arm64.deb 1bb0a6f71f329ed31ecaf76d4eacd603185a151b5e92597faaabbb3104572168
+libx/libxcb/libxcb-sync1_1.17.0-2+b1_arm64.deb eb428ac77daac9e5eea8a4e9ba48d1d78cc8ca400e415c8e4628cc729c6f4749
+libx/libxcb/libxcb-shm0-dev_1.17.0-2+b1_arm64.deb dd6a8c531714063b0f9ec5c231d3dd9d4f7444f9e4ad6124abc56291ee4493d8
+libx/libxcb/libxcb-shm0_1.17.0-2+b1_arm64.deb e9e871dc5d2f9265eb5d3028f0d0545cb6f8b748a68997b4c43f5a9416c7ead7
+libx/libxcb/libxcb-randr0-dev_1.17.0-2+b1_arm64.deb 7917e26c770740c1d867aff58c8871664e6967e5f6a3b8bd6dafbc4470ed12a8
+libx/libxcb/libxcb-randr0_1.17.0-2+b1_arm64.deb dbeb78d1d032959fe65548758ab12bfc6bb5919ec2984c3d871496b52aef929a
+libx/libxcb/libxcb-render0-dev_1.17.0-2+b1_arm64.deb 6b6851e5ab3faea76e00aadba44735b3130c2aeed832048561f504e3f0742255
+libx/libxcb/libxcb-render0_1.17.0-2+b1_arm64.deb 7d6faf0afad0b27a047bbf320bf80999e94b7e6a0f73e42069e8b08958910466
+libx/libxcb/libxcb-shape0-dev_1.17.0-2+b1_arm64.deb 4674f29c965bda147c3ced4f58a82245f19294c036402c2313b764bdd99c8179
+libx/libxcb/libxcb-shape0_1.17.0-2+b1_arm64.deb 49f24031f68b9188524954fd1cc237d7cbfe9392d91624cef88d06be13c8075f
+libx/libxshmfence/libxshmfence-dev_1.3.3-1_arm64.deb a341b9c9b2f2ec0d6fcca9ed634b47e5bc2e8ff46a48b7576a3add4d8aa1e0df
+libx/libxshmfence/libxshmfence1_1.3.3-1_arm64.deb 34b494c83cebcf138d1f87c2cbdd5ee8efe9da2befbd69c2a025b0e214c64d2d
+libd/libdrm/libdrm-dev_2.4.124-2_arm64.deb 7871c74757d8d000c900dbbdb0e81a2665893fcab1704b6019953529bb4c0f4a
+libd/libdrm/libdrm2_2.4.124-2_arm64.deb b535506630bb6a9a616bc07caf3b29915f980d8c3437852fb96ea64fb1a8a3f8
+x/xorgproto/x11proto-dev_2024.1-1_all.deb 6a6764500eb8171d3cd6d793c09902974f8ea87bd20c68d9eac5f1eeaf3fc407
+libx/libxau/libxau-dev_1.0.11-1_arm64.deb 23888468fec6be4391ea25e2029dfa977582e3923c3d7c9e4296ca622a78995e
+libx/libxau/libxau6_1.0.11-1_arm64.deb ac1061728670f4626adaa1288953a0e6fb801c9cae72ee1c3231e63e2609d23a
+libx/libxdmcp/libxdmcp-dev_1.1.5-1_arm64.deb 77962fd08ba0f4aca39060b9e19a4cfb726f678a45c9ba6cf33079a006bcad1e
+libx/libxdmcp/libxdmcp6_1.1.5-1_arm64.deb e10bbb0802181992ecf091e9425171850eee16068729c109214ba4924f81fb52
+libb/libbsd/libbsd0_0.12.2-2_arm64.deb 6827c1b3ad8dcbf3478803f9150359433e3376a3bde01c4503888a22eb3924e3
+libm/libmd/libmd0_1.1.0-2+b1_arm64.deb 772e86842fd3fa1816a0cfee4833a73996aaa550461491543b886b9c8f999052
+z/zlib/zlib1g-dev_1.3.dfsg+really1.3.1-1+deb13u1_arm64.deb b8f6740af90accda9a571ae7f3e5b0a40a83c2e9d095f4cab56b92b8ae744757
+z/zlib/zlib1g_1.3.dfsg+really1.3.1-1+deb13u1_arm64.deb 0e41b3d7ad8ad7fcd36dd4d61ca91a70018478fc4af652e044f4be770784ddff
+"
+
+fetch() { # <url> <sha256 or -> <file>
+    [ -e "$3" ] || curl -sSfL -o "$3" "$1"
+    [ "$2" = - ] || echo "$2  $3" | sha256sum -c --quiet
+}
+
+mkdir -p "$WORK/debs"
+cd "$WORK"
+if [ ! -e "$SYSROOT/.done" ]; then
+    rm -rf "$SYSROOT"
+    echo "$PACKAGES" | while read -r p sha; do
+        [ -n "$p" ] || continue
+        fetch "$POOL/$p" "$sha" "debs/${p##*/}"
+        dpkg-deb -x "debs/${p##*/}" "$SYSROOT"
+    done
+    # Debian's links to libraries are absolute; point them into the sysroot.
+    find "$SYSROOT" -type l | while read -r link; do
+        case "$(readlink "$link")" in
+            /*) ln -sfn "$SYSROOT$(readlink "$link")" "$link" ;;
+        esac
+    done
+    # Debian merged /lib into /usr/lib; linker scripts still name /lib.
+    ln -sfn usr/lib "$SYSROOT/lib"
+    touch "$SYSROOT/.done"
+fi
+
+fetch "https://archive.mesa3d.org/mesa-$MESA.tar.xz" "$MESA_SHA" mesa.tar.xz
+
+MESON_CMD=meson
+if ! command -v meson >/dev/null; then
+    [ -d "meson-$MESON" ] ||
+        curl -sSfL "https://github.com/mesonbuild/meson/releases/download/$MESON/meson-$MESON.tar.gz" | tar xz
+    MESON_CMD="python3 $WORK/meson-$MESON/meson.py"
+fi
+
+SRC=mesa-$MESA
+rm -rf "$SRC"
+tar xJf mesa.tar.xz
+
+FLAGS="'--target=aarch64-linux-gnu', '--sysroot=$SYSROOT'"
+cat > debian-arm64.ini <<INI
+[binaries]
+c = ['$BIN/clang', $FLAGS]
+cpp = ['$BIN/clang++', $FLAGS]
+ar = '$BIN/llvm-ar'
+strip = '$BIN/llvm-strip'
+pkg-config = 'pkg-config'
+
+[built-in options]
+c_link_args = ['-fuse-ld=lld']
+cpp_link_args = ['-fuse-ld=lld']
+
+[properties]
+sys_root = '$SYSROOT'
+pkg_config_libdir = ['$SYSROOT/usr/lib/aarch64-linux-gnu/pkgconfig', '$SYSROOT/usr/share/pkgconfig']
+
+[host_machine]
+system = 'linux'
+cpu_family = 'aarch64'
+cpu = 'armv8'
+endian = 'little'
+INI
+
+$MESON_CMD setup "$SRC/build" "$SRC" --cross-file debian-arm64.ini \
+    -Dbuildtype=release -Db_ndebug=true \
+    -Dplatforms=x11 -Dvulkan-drivers=freedreno -Dfreedreno-kmds=kgsl \
+    -Dgallium-drivers= -Dopengl=false -Dglx=disabled -Degl=disabled -Dgbm=disabled \
+    -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dvalgrind=disabled \
+    -Dlibunwind=disabled -Dlmsensors=disabled -Dzstd=disabled -Dexpat=disabled \
+    -Dxmlconfig=disabled -Dxlib-lease=disabled -Dvideo-codecs= -Dvulkan-layers= \
+    -Dtools= -Dbuild-tests=false
+ninja -C "$SRC/build" src/freedreno/vulkan/libvulkan_freedreno.so \
+    src/freedreno/vulkan/freedreno_icd.armv8.json
+
+cd "$OLDPWD"
+mkdir -p "$(dirname "$OUT")" "$(dirname "$ICD")"
+"$BIN/llvm-strip" -o "$OUT" "$WORK/$SRC/build/src/freedreno/vulkan/libvulkan_freedreno.so"
+# The library path is the one inside the machine.
+sed "s#\"library_path\": \"[^\"]*\"#\"library_path\": \"/usr/local/lib/virtola/libvulkan_virtola_turnip.so\"#" \
+    "$WORK/$SRC/build/src/freedreno/vulkan/freedreno_icd.armv8.json" > "$ICD"
+echo "Built $OUT and $ICD"

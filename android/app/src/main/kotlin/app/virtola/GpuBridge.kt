@@ -8,12 +8,18 @@ import java.io.Closeable
 import java.io.File
 
 /**
- * Draws a machine's OpenGL on the phone's GPU.
+ * Draws a machine's OpenGL on the phone's GPU, in one of two ways.
  *
- * libvirgl.so is virglrenderer's vtest server (native/virgl), built for
- * Android. Mesa in the machine sends OpenGL commands to it over a Unix socket
- * (GALLIUM_DRIVER=virpipe); it runs them with OpenGL ES on the GPU, and Mesa
- * reads finished pictures back. Without it, Mesa draws on the CPU (llvmpipe),
+ * On Adreno (Qualcomm) phones the machine drives the GPU itself: Turnip, a
+ * Vulkan driver built for the kernel's KGSL interface (native/turnip), talks
+ * to /dev/kgsl-3d0, and Debian's Mesa runs OpenGL on top of it with Zink.
+ * That gives OpenGL 4.6 and needs no server. Xvfb has no DRI3, so pictures
+ * reach the window through Vulkan's software presentation.
+ *
+ * Elsewhere (Mali, ...) the app runs libvirgl.so, virglrenderer's vtest
+ * server (native/virgl) built for Android. Mesa in the machine sends OpenGL
+ * commands to it over a Unix socket (GALLIUM_DRIVER=virpipe); it runs them
+ * with OpenGL ES on the GPU, and Mesa reads finished pictures back. Without it, Mesa draws on the CPU (llvmpipe),
  * which is what makes Cinnamon's window effects expensive.
  *
  * The server forks a process for each program that connects, so one crashing
@@ -26,15 +32,54 @@ object GpuBridge {
     private const val SOCKET = "tmp/.virgl_test"
     private const val START_TIMEOUT_MS = 3000L
 
+    private const val KGSL = "/dev/kgsl-3d0"
+    /** Guest path of Turnip's Vulkan driver manifest (from the guest files). */
+    private const val TURNIP_ICD = "/usr/share/vulkan/icd.d/virtola_turnip.json"
+    /** Vulkan's loader, which Debian's Mesa always pulls in. */
+    private const val VULKAN_LOADER = "usr/lib/aarch64-linux-gnu/libvulkan.so.1"
+
     /** Environment that makes Mesa in the machine use the server. */
-    val SESSION_ENV = mapOf("GALLIUM_DRIVER" to "virpipe")
+    private val VIRGL_ENV = mapOf("GALLIUM_DRIVER" to "virpipe")
+
+    /** Environment that makes Mesa in the machine use Zink on Turnip. */
+    private val TURNIP_ENV = mapOf(
+        // Tells libvirtola-gl (native/gl) to let Cinnamon's 2D session use it.
+        "VIRTOLA_GPU" to "turnip",
+        "MESA_LOADER_DRIVER_OVERRIDE" to "zink",
+        // Without DRI3, GLX only takes Zink when told it may present
+        // without it; otherwise it falls back to drawing nothing.
+        "LIBGL_KOPPER_DRI2" to "1",
+        // Present by copying, as Xvfb cannot take GPU buffers.
+        "MESA_VK_WSI_DEBUG" to "sw",
+        // Only Turnip: Debian's own freedreno driver knows no KGSL.
+        "VK_ICD_FILENAMES" to TURNIP_ICD,
+    )
+
+    /** The way a machine reaches the GPU; closing it ends what it started. */
+    class Gpu(val env: Map<String, String>, private val onClose: () -> Unit = {}) : Closeable {
+        override fun close() = onClose()
+    }
 
     /**
-     * Starts the server for a machine; null if it cannot run, and the machine
-     * then draws on the CPU. Closing the result ends the server and the
-     * processes it forked.
+     * Gets a machine's OpenGL onto the GPU; null if neither way works, and
+     * the machine then draws on the CPU.
      */
-    fun start(context: Context, id: String, rootfs: File): Closeable? {
+    fun start(context: Context, id: String, rootfs: File): Gpu? =
+        if (canUseTurnip(rootfs)) Gpu(TURNIP_ENV).also { Log.i(TAG, "$id uses Zink on Turnip") }
+        else startVirgl(context, id, rootfs)
+
+    private fun canUseTurnip(rootfs: File): Boolean {
+        val kgsl = File(KGSL)
+        return kgsl.canRead() && kgsl.canWrite() &&
+            File(rootfs, TURNIP_ICD.removePrefix("/")).isFile &&
+            File(rootfs, VULKAN_LOADER).exists()
+    }
+
+    /**
+     * Starts the virgl server for a machine; null if it cannot run. Closing
+     * the result ends the server and the processes it forked.
+     */
+    private fun startVirgl(context: Context, id: String, rootfs: File): Gpu? {
         val server = File(context.applicationInfo.nativeLibraryDir, SERVER)
         if (!server.canExecute()) return null
         val socket = File(rootfs, SOCKET).apply { delete() }
@@ -57,7 +102,7 @@ object GpuBridge {
             stop(process, socket)
             return null
         }
-        return Closeable { stop(process, socket) }
+        return Gpu(VIRGL_ENV) { stop(process, socket) }
     }
 
     private fun stop(process: Process, socket: File) {

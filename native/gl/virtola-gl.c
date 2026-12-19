@@ -4,8 +4,8 @@
  * With GALLIUM_DRIVER=virpipe, OpenGL commands go to the virgl server in the
  * app (see GpuBridge.kt). Mesa's software GLX code (libGLX_mesa), which
  * virpipe shares with the CPU drivers, then trips in two places. This
- * library, preloaded into every process, steps in there while virpipe is in
- * use and only for calls from libGLX_mesa:
+ * library, preloaded into every process, steps in there while virpipe (or
+ * Zink, see below) is in use and only for calls from libGLX_mesa:
  *
  *  - When a compositor such as Cinnamon turns another window into a texture
  *    (GLX_EXT_texture_from_pixmap), Mesa fetches the window through MIT-SHM
@@ -34,6 +34,15 @@
  * only depth clamping and dual-source blending are missing; programs using
  * those may draw wrongly. Versions set by the user are kept, and programs
  * started with another GALLIUM_DRIVER (llvmpipe: 4.5) are not affected.
+ *
+ * On Adreno phones OpenGL runs through Zink on Turnip instead (the app sets
+ * VIRTOLA_GPU=turnip). Cinnamon's 2D session asks for software rendering
+ * (LIBGL_ALWAYS_SOFTWARE=1), which makes Zink look for a CPU Vulkan device,
+ * find none and fail, so Cinnamon crashes. That request is dropped: with
+ * virpipe it never applied either, as virpipe counts as software already.
+ * Zink also runs on Mesa's software GLX code (Xvfb has no DRI3), and the
+ * two workarounds above apply to it as well. One more is Zink's own; see
+ * DRI3_FROM_PIXMAP below.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -65,16 +74,42 @@ static int virpipe(void) {
     return value;
 }
 
+/* Whether the app set up Zink on Turnip (see GpuBridge.kt). */
+static int turnip(void) {
+    static int value = -1;
+    if (value < 0) {
+        const char *gpu = getenv("VIRTOLA_GPU");
+        value = gpu && strcmp(gpu, "turnip") == 0;
+    }
+    return value;
+}
+
+/*
+ * The function this library stands in for. Programs that load a library
+ * themselves (dlopen, as the Vulkan loader does with libxcb) keep it out of
+ * RTLD_NEXT's reach, so the already loaded library (or one that depends
+ * on it) is asked directly.
+ */
+static void *next(const char *name, const char *library) {
+    void *symbol = dlsym(RTLD_NEXT, name);
+    if (!symbol) {
+        void *handle = dlopen(library, RTLD_NOW | RTLD_NOLOAD);
+        if (handle) symbol = dlsym(handle, name);
+    }
+    return symbol;
+}
+
 /* Runs before the program and Mesa read the environment. */
-__attribute__((constructor)) static void raise_gl_version(void) {
+__attribute__((constructor)) static void adjust_environment(void) {
+    if (turnip()) unsetenv("LIBGL_ALWAYS_SOFTWARE");
     if (!virpipe()) return;
     setenv("MESA_GL_VERSION_OVERRIDE", "3.3", 0);
     setenv("MESA_GLSL_VERSION_OVERRIDE", "330", 0);
 }
 
-/* Whether the caller is Mesa's GLX code running on virpipe. */
-static int from_virpipe_glx(void *caller) {
-    if (!virpipe()) return 0;
+/* Whether the caller is Mesa's GLX code running on virpipe or Zink. */
+static int from_gpu_glx(void *caller) {
+    if (!virpipe() && !turnip()) return 0;
     Dl_info info;
     return dladdr(caller, &info) && info.dli_fname && strstr(info.dli_fname, "libGLX_mesa");
 }
@@ -82,14 +117,61 @@ static int from_virpipe_glx(void *caller) {
 EXPORT xcb_query_extension_cookie_t xcb_query_extension(xcb_connection_t *c, uint16_t name_len,
                                                         const char *name) {
     static xcb_query_extension_cookie_t (*real)(xcb_connection_t *, uint16_t, const char *);
-    if (!real) real = (__typeof__(real))dlsym(RTLD_NEXT, "xcb_query_extension");
+    if (!real) real = (__typeof__(real))next("xcb_query_extension", "libxcb.so.1");
     /* Asking for an extension no server has answers "not present". */
     static const char none[] = "VIRTOLA-NONE";
     if (name_len == 7 && memcmp(name, "MIT-SHM", 7) == 0 &&
-        from_virpipe_glx(__builtin_return_address(0)))
+        from_gpu_glx(__builtin_return_address(0)))
         return real(c, sizeof(none) - 1, none);
     return real(c, name_len, name);
 }
+
+/*
+ * Zink asks the X server for a pixmap's GPU buffer through DRI3 before it
+ * turns the pixmap into a texture. Xvfb has no DRI3, and xcb answers a
+ * request for a missing extension by closing the connection, so Cinnamon
+ * lost its display (and exited) as soon as it showed the first window.
+ * Without DRI3 no request is sent and the answer is empty; Zink then copies
+ * the pixmap's contents through plain X requests instead.
+ */
+typedef struct {
+    unsigned int sequence;
+} xcb_void_cookie_t;
+typedef struct {
+    uint8_t response_type, pad0;
+    uint16_t sequence;
+    uint32_t length;
+    uint8_t present, major_opcode, first_event, first_error;
+} xcb_query_extension_reply_t;
+
+static int has_dri3(xcb_connection_t *c) {
+    static void *id;
+    static const xcb_query_extension_reply_t *(*get_data)(xcb_connection_t *, void *);
+    if (!id) id = next("xcb_dri3_id", "libxcb-dri3.so.0");
+    if (!get_data) get_data = (__typeof__(get_data))next("xcb_get_extension_data", "libxcb.so.1");
+    if (!id || !get_data) return 1; /* cannot tell: leave it to xcb */
+    const xcb_query_extension_reply_t *reply = get_data(c, id);
+    return reply && reply->present;
+}
+
+#define DRI3_FROM_PIXMAP(name)                                                              \
+    EXPORT xcb_void_cookie_t name(xcb_connection_t *c, uint32_t pixmap) {                   \
+        static xcb_void_cookie_t (*real)(xcb_connection_t *, uint32_t);                     \
+        if (!has_dri3(c)) return (xcb_void_cookie_t){0};                                    \
+        if (!real) real = (__typeof__(real))next(#name, "libxcb-dri3.so.0");                \
+        return real(c, pixmap);                                                             \
+    }                                                                                       \
+    EXPORT void *name##_reply(xcb_connection_t *c, xcb_void_cookie_t cookie, void **error) { \
+        static void *(*real)(xcb_connection_t *, xcb_void_cookie_t, void **);               \
+        if (cookie.sequence == 0) {                                                         \
+            if (error) *error = NULL;                                                       \
+            return NULL;                                                                    \
+        }                                                                                   \
+        if (!real) real = (__typeof__(real))next(#name "_reply", "libxcb-dri3.so.0");       \
+        return real(c, cookie, error);                                                      \
+    }
+DRI3_FROM_PIXMAP(xcb_dri3_buffer_from_pixmap)
+DRI3_FROM_PIXMAP(xcb_dri3_buffers_from_pixmap)
 
 static int ignore_error(Display *display, void *event) {
     (void)display;
@@ -103,9 +185,9 @@ EXPORT XImage *XGetSubImage(Display *display, Drawable d, int x, int y, unsigned
     static XImage *(*real)(Display *, Drawable, int, int, unsigned int, unsigned int,
                            unsigned long, int, XImage *, int, int);
     static XErrorHandler (*set_handler)(XErrorHandler);
-    if (!real) real = (__typeof__(real))dlsym(RTLD_NEXT, "XGetSubImage");
-    if (!set_handler) set_handler = (__typeof__(set_handler))dlsym(RTLD_NEXT, "XSetErrorHandler");
-    if (!from_virpipe_glx(__builtin_return_address(0)) || !set_handler)
+    if (!real) real = (__typeof__(real))next("XGetSubImage", "libX11.so.6");
+    if (!set_handler) set_handler = (__typeof__(set_handler))next("XSetErrorHandler", "libX11.so.6");
+    if (!from_gpu_glx(__builtin_return_address(0)) || !set_handler)
         return real(display, d, x, y, width, height, plane_mask, format, dest, dest_x, dest_y);
     /* The reply (or error) arrives within the call, so the handler only
      * needs to be in place for its duration. */
@@ -123,7 +205,7 @@ static __thread struct {
 
 EXPORT void driswCopySubBuffer(struct dri_drawable *drawable, int x, int y, int w, int h) {
     static void (*real)(struct dri_drawable *, int, int, int, int);
-    if (!real) real = (__typeof__(real))dlsym(RTLD_NEXT, "driswCopySubBuffer");
+    if (!real) real = (__typeof__(real))next("driswCopySubBuffer", "libGLX_mesa.so.0");
     sub_buffer.x = x;
     sub_buffer.y = y;
     sub_buffer.width = w < 0 ? 0 : w;
@@ -144,7 +226,7 @@ static int narrow_to_sub_buffer(Display *display, Drawable d, int *src_x, int *s
     static int (*get_geometry)(Display *, Drawable, Drawable *, int *, int *, unsigned int *,
                                unsigned int *, unsigned int *, unsigned int *);
     if (sub_buffer.width < 0 || *src_x || *src_y || *dst_x || *dst_y) return 1;
-    if (!get_geometry) get_geometry = (__typeof__(get_geometry))dlsym(RTLD_NEXT, "XGetGeometry");
+    if (!get_geometry) get_geometry = (__typeof__(get_geometry))next("XGetGeometry", "libX11.so.6");
     Drawable root;
     int x, y;
     unsigned int window_width, window_height, border, depth;
@@ -172,7 +254,7 @@ EXPORT int XPutImage(Display *display, Drawable d, GC gc, XImage *image, int src
                      int dst_x, int dst_y, unsigned int width, unsigned int height) {
     static int (*real)(Display *, Drawable, GC, XImage *, int, int, int, int, unsigned int,
                        unsigned int);
-    if (!real) real = (__typeof__(real))dlsym(RTLD_NEXT, "XPutImage");
+    if (!real) real = (__typeof__(real))next("XPutImage", "libX11.so.6");
     if (!narrow_to_sub_buffer(display, d, &src_x, &src_y, &dst_x, &dst_y, &width, &height))
         return 0;
     return real(display, d, gc, image, src_x, src_y, dst_x, dst_y, width, height);
@@ -183,7 +265,7 @@ EXPORT Bool XShmPutImage(Display *display, Drawable d, GC gc, XImage *image, int
                          unsigned int height, Bool send_event) {
     static Bool (*real)(Display *, Drawable, GC, XImage *, int, int, int, int, unsigned int,
                         unsigned int, Bool);
-    if (!real) real = (__typeof__(real))dlsym(RTLD_NEXT, "XShmPutImage");
+    if (!real) real = (__typeof__(real))next("XShmPutImage", "libXext.so.6");
     if (!real) return 0;
     if (!narrow_to_sub_buffer(display, d, &src_x, &src_y, &dst_x, &dst_y, &width, &height))
         return 1;

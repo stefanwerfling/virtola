@@ -1,0 +1,8 @@
+{
+    "ICD": {
+        "api_version": "1.4.318",
+        "library_arch": "64",
+        "library_path": "/usr/local/lib/virtola/libvulkan_virtola_turnip.so"
+    },
+    "file_format_version": "1.0.1"
+}

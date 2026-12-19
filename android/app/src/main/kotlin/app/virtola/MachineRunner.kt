@@ -30,8 +30,8 @@ class MachineRunner(
         val outbox: android.os.FileObserver,
         val camera: java.io.Closeable,
         val usb: java.io.Closeable,
-        /** The GPU server; null when the machine draws on the CPU. */
-        val gpu: java.io.Closeable?,
+        /** The way to the GPU; null when the machine draws on the CPU. */
+        val gpu: GpuBridge.Gpu?,
         val serial: java.io.Closeable,
         /** Locked machines leave no pictures of their screen behind. */
         val locked: Boolean,
@@ -174,7 +174,7 @@ class MachineRunner(
                     "VIRTOLA_LOCALE" to (locale ?: MachineInstaller.androidLocale()),
                     // The time zone always follows the phone's.
                     "VIRTOLA_TZ" to java.util.TimeZone.getDefault().id,
-                ) + FIREFOX_ENV + (if (gpu != null) GpuBridge.SESSION_ENV else emptyMap()),
+                ) + FIREFOX_ENV + (gpu?.env ?: emptyMap()),
             ).also { started = it }
             val outbox = FileTransfer.watchOutbox(context, runtime.rootfsDir(id))
             opened += java.io.Closeable { outbox.stopWatching() }
