@@ -33,4 +33,12 @@ case "$Z" in
         fi
         ;;
 esac
+
+# Virtola's default settings (a gschema override among the guest files)
+# count only once compiled; the app rewrites the file only when it changed.
+S=/usr/share/glib-2.0/schemas
+if [ "$S/90_virtola.gschema.override" -nt "$S/gschemas.compiled" ] &&
+    command -v glib-compile-schemas >/dev/null 2>&1; then
+    glib-compile-schemas "$S"
+fi
 exit 0

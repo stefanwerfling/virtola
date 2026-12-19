@@ -1,0 +1,3 @@
+# Defaults for machines made by Virtola; settings the user changed win.
+[org.cinnamon]
+enabled-extensions=['virtola@virtola.app']

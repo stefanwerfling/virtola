@@ -1,0 +1,7 @@
+{
+    "uuid": "virtola@virtola.app",
+    "name": "Virtola",
+    "description": "Keeps the desktop from redrawing when nothing changed. Part of Virtola; turning it off costs battery.",
+    "cinnamon-version": ["6.0"],
+    "url": "https://github.com/stefanwerfling/virtola"
+}

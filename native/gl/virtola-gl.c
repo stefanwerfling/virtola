@@ -19,6 +19,14 @@
  *    Xlib ends the program. That error is ignored; a new window has no
  *    contents worth keeping.
  *
+ * One more applies with any of Mesa's software GLX drivers (virpipe and
+ * llvmpipe alike): glXCopySubBufferMESA, with which compositors such as
+ * Cinnamon show just the part of the screen that changed, still sends the
+ * whole window to the X server, because Mesa's display code drops the area
+ * it is given (Mesa 25.0). A blinking cursor costs a full-screen copy
+ * through the X server and the app each time. Only the area asked for is
+ * sent now; the rest of the window already shows the same picture.
+ *
  * It also raises the OpenGL version Mesa reports for virpipe. Mesa derives it
  * from what the phone's OpenGL ES offers; the Mali-G78 lacks conditional
  * rendering, so Mesa offers only OpenGL 2.1 and no core profile, although
@@ -42,7 +50,10 @@ typedef struct {
 } xcb_query_extension_cookie_t;
 typedef struct _XDisplay Display;
 typedef struct _XImage XImage;
+typedef struct _XGC *GC;
 typedef unsigned long Drawable;
+typedef int Bool;
+struct dri_drawable;
 typedef int (*XErrorHandler)(Display *, void *);
 
 static int virpipe(void) {
@@ -102,4 +113,79 @@ EXPORT XImage *XGetSubImage(Display *display, Drawable d, int x, int y, unsigned
     XImage *image = real(display, d, x, y, width, height, plane_mask, format, dest, dest_x, dest_y);
     set_handler(previous);
     return image;
+}
+
+/* The area glXCopySubBufferMESA is sending on this thread, in OpenGL's
+ * coordinates (from the bottom left); width < 0 when none. */
+static __thread struct {
+    int x, y, width, height;
+} sub_buffer = {0, 0, -1, 0};
+
+EXPORT void driswCopySubBuffer(struct dri_drawable *drawable, int x, int y, int w, int h) {
+    static void (*real)(struct dri_drawable *, int, int, int, int);
+    if (!real) real = (__typeof__(real))dlsym(RTLD_NEXT, "driswCopySubBuffer");
+    sub_buffer.x = x;
+    sub_buffer.y = y;
+    sub_buffer.width = w < 0 ? 0 : w;
+    sub_buffer.height = h < 0 ? 0 : h;
+    real(drawable, x, y, w, h);
+    sub_buffer.width = -1;
+}
+
+/*
+ * Narrows a put of the whole window (from 0, 0) to the area being copied,
+ * in X's coordinates (from the top left). False if there is nothing to send.
+ * Anything else is left alone. The image can be taller than the window
+ * (llvmpipe rounds up to whole tiles), so the window's height is asked for.
+ */
+static int narrow_to_sub_buffer(Display *display, Drawable d, int *src_x, int *src_y,
+                                int *dst_x, int *dst_y, unsigned int *width,
+                                unsigned int *height) {
+    static int (*get_geometry)(Display *, Drawable, Drawable *, int *, int *, unsigned int *,
+                               unsigned int *, unsigned int *, unsigned int *);
+    if (sub_buffer.width < 0 || *src_x || *src_y || *dst_x || *dst_y) return 1;
+    if (!get_geometry) get_geometry = (__typeof__(get_geometry))dlsym(RTLD_NEXT, "XGetGeometry");
+    Drawable root;
+    int x, y;
+    unsigned int window_width, window_height, border, depth;
+    if (!get_geometry ||
+        !get_geometry(display, d, &root, &x, &y, &window_width, &window_height, &border, &depth))
+        return 1;
+    long w = *width < window_width ? *width : window_width;
+    long h = *height < window_height ? *height : window_height;
+    long left = sub_buffer.x, right = left + sub_buffer.width;
+    long top = (long)window_height - sub_buffer.y - sub_buffer.height;
+    long bottom = (long)window_height - sub_buffer.y;
+    if (left < 0) left = 0;
+    if (top < 0) top = 0;
+    if (right > w) right = w;
+    if (bottom > h) bottom = h;
+    if (left >= right || top >= bottom) return 0;
+    *src_x = *dst_x = (int)left;
+    *src_y = *dst_y = (int)top;
+    *width = (unsigned int)(right - left);
+    *height = (unsigned int)(bottom - top);
+    return 1;
+}
+
+EXPORT int XPutImage(Display *display, Drawable d, GC gc, XImage *image, int src_x, int src_y,
+                     int dst_x, int dst_y, unsigned int width, unsigned int height) {
+    static int (*real)(Display *, Drawable, GC, XImage *, int, int, int, int, unsigned int,
+                       unsigned int);
+    if (!real) real = (__typeof__(real))dlsym(RTLD_NEXT, "XPutImage");
+    if (!narrow_to_sub_buffer(display, d, &src_x, &src_y, &dst_x, &dst_y, &width, &height))
+        return 0;
+    return real(display, d, gc, image, src_x, src_y, dst_x, dst_y, width, height);
+}
+
+EXPORT Bool XShmPutImage(Display *display, Drawable d, GC gc, XImage *image, int src_x,
+                         int src_y, int dst_x, int dst_y, unsigned int width,
+                         unsigned int height, Bool send_event) {
+    static Bool (*real)(Display *, Drawable, GC, XImage *, int, int, int, int, unsigned int,
+                        unsigned int, Bool);
+    if (!real) real = (__typeof__(real))dlsym(RTLD_NEXT, "XShmPutImage");
+    if (!real) return 0;
+    if (!narrow_to_sub_buffer(display, d, &src_x, &src_y, &dst_x, &dst_y, &width, &height))
+        return 1;
+    return real(display, d, gc, image, src_x, src_y, dst_x, dst_y, width, height, send_event);
 }
