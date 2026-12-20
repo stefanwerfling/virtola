@@ -7,6 +7,11 @@ import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
+/** The Linux process id of [process], or null if it cannot be found. */
+internal fun processId(process: Process): Int? = runCatching {
+    process.javaClass.getDeclaredField("pid").apply { isAccessible = true }.getInt(process)
+}.getOrNull()
+
 /**
  * Starts and stops machines. A running container is one long-lived proot
  * process executing the machine's boot script.
@@ -15,7 +20,6 @@ class MachineRunner(
     private val context: Context,
     private val runtime: ContainerRuntime,
 ) {
-    /** A running machine's X display (Xvfb inside the container). */
     /**
      * A running desktop: X [display] of [width] x [height] pixels, shown with
      * [margin] device pixels of free space on every side of the screen.
@@ -32,6 +36,8 @@ class MachineRunner(
         val usb: java.io.Closeable,
         /** The way to the GPU; null when the machine draws on the CPU. */
         val gpu: GpuBridge.Gpu?,
+        /** The X server outside the machine; null if the machine runs its own. */
+        val xServer: XServer?,
         val serial: java.io.Closeable,
         /** Locked machines leave no pictures of their screen behind. */
         val locked: Boolean,
@@ -158,6 +164,16 @@ class MachineRunner(
                 ContainerRuntime.Bind(BatteryBridge.directory(context).path, BatteryBridge.GUEST_PATH) +
                 ContainerRuntime.Bind(NetworkBridge.directory(context).path, NetworkBridge.GUEST_PATH)
             val gpu = if (useGpu) GpuBridge.start(context, id, runtime.rootfsDir(id))?.also { opened += it } else null
+            val xServer = if (canRunNativeX(runtime.rootfsDir(id))) {
+                XServer.start(context, runtime, id, session, log) {
+                    running[id]?.let { r ->
+                        r.failure = r.failure ?: "The X server stopped unexpectedly. ${lastLines(log)}".trim()
+                        stop(id)
+                    }
+                }?.also { opened += it }
+            } else {
+                null
+            }
             val serial = SerialBridge.start(context, id).also { opened += it }
             val process = runtime.startProcess(
                 id,
@@ -174,16 +190,16 @@ class MachineRunner(
                     "VIRTOLA_LOCALE" to (locale ?: MachineInstaller.androidLocale()),
                     // The time zone always follows the phone's.
                     "VIRTOLA_TZ" to java.util.TimeZone.getDefault().id,
-                ) + FIREFOX_ENV + (gpu?.env ?: emptyMap()),
+                ) + FIREFOX_ENV + (gpu?.env ?: emptyMap()) + (if (xServer != null) XServer.BOOT_ENV else emptyMap()),
             ).also { started = it }
             val outbox = FileTransfer.watchOutbox(context, runtime.rootfsDir(id))
             opened += java.io.Closeable { outbox.stopWatching() }
             val camera = CameraBridge.start(context, id, runtime.rootfsDir(id)).also { opened += it }
             val usb = UsbBridge.start(context, id, runtime.rootfsDir(id)).also { opened += it }
-            Running(process, session, outbox, camera, usb, gpu, serial, locked || encrypted, machineName) to log
+            Running(process, session, outbox, camera, usb, gpu, xServer, serial, locked || encrypted, machineName) to log
         } catch (e: Exception) {
             started?.let { p ->
-                pidOf(p)?.let { root -> (guestProcesses(root) + root).forEach { signal(it, OsConstants.SIGKILL) } }
+                processId(p)?.let { root -> (guestProcesses(root) + root).forEach { signal(it, OsConstants.SIGKILL) } }
                     ?: p.destroy()
                 p.waitFor(5, TimeUnit.SECONDS)
             }
@@ -197,6 +213,11 @@ class MachineRunner(
         val process = entry.process
         val session = entry.session
         running[id] = entry
+        // An X server that ended before this point found no machine to stop.
+        if (entry.xServer?.isAlive == false) {
+            entry.failure = "The X server stopped unexpectedly. ${lastLines(log)}".trim()
+            stop(id)
+        }
         emitStatus(id, running = true, session = session)
         ContainerService.update(context)
         watchForSessionFailure(id, entry, log)
@@ -210,6 +231,7 @@ class MachineRunner(
             entry.camera.close()
             entry.usb.close()
             entry.gpu?.close()
+            entry.xServer?.close()
             entry.serial.close()
             if (HomeVault.exists(machineDir(id))) {
                 runCatching { HomeVault.seal(id, machineDir(id), runtime.rootfsDir(id)) }
@@ -242,7 +264,7 @@ class MachineRunner(
         entry.stopRequested = true
         // The last picture of the desktop stays in the machine list.
         if (!entry.locked) runCatching { DesktopPreview.capture(framebuffer(id, entry.session), machineDir(id)) }
-        val root = pidOf(entry.process)
+        val root = processId(entry.process)
         if (root == null) {
             entry.process.destroy()
         } else {
@@ -339,7 +361,7 @@ class MachineRunner(
 
     /** proot and all guest processes of a running machine, or empty. */
     fun processIds(id: String): List<Int> {
-        val root = running[id]?.process?.let(::pidOf) ?: return emptyList()
+        val root = running[id]?.process?.let(::processId) ?: return emptyList()
         return listOf(root) + guestProcesses(root)
     }
 
@@ -416,10 +438,6 @@ class MachineRunner(
         return result
     }
 
-    private fun pidOf(process: Process): Int? = runCatching {
-        process.javaClass.getDeclaredField("pid").apply { isAccessible = true }.getInt(process)
-    }.getOrNull()
-
     private fun emitStatus(
         id: String,
         running: Boolean,
@@ -446,11 +464,24 @@ class MachineRunner(
 
     /**
      * The boot script runs for as long as the machine is "running". Users may
-     * edit it, so an existing one is never overwritten.
+     * edit it, so an existing one is never overwritten, except an unchanged
+     * one from an older Virtola: that is replaced by the current one (from
+     * provision.sh).
      */
     private fun ensureBootScript(rootfs: File) {
         val script = File(rootfs, BOOT_SCRIPT.removePrefix("/"))
-        if (script.exists()) return
+        if (script.exists()) {
+            val old = runCatching { sha256(script.readBytes()) }.getOrNull()
+            if (old in PREVIOUS_BOOT_SCRIPTS) {
+                currentBootScript()?.let { current ->
+                    val tmp = File(script.parentFile, ".boot.sh.virtola-tmp")
+                    tmp.writeText(current)
+                    tmp.setExecutable(true, false)
+                    if (!tmp.renameTo(script)) tmp.delete()
+                }
+            }
+            return
+        }
         script.parentFile?.mkdirs()
         script.writeText(
             """
@@ -463,6 +494,26 @@ class MachineRunner(
             """.trimMargin(),
         )
     }
+
+    /** The desktop boot script as provision.sh installs it now. */
+    private fun currentBootScript(): String? = runCatching {
+        val lines = context.assets.open("provision.sh").bufferedReader().readLines()
+        val start = lines.indexOf("cat > $BOOT_SCRIPT <<'EOF'")
+        val end = lines.subList(start + 1, lines.size).indexOf("EOF") + start + 1
+        check(start >= 0 && end > start)
+        lines.subList(start + 1, end).joinToString("\n", postfix = "\n")
+    }.onFailure { android.util.Log.w(TAG, "No boot script in provision.sh", it) }.getOrNull()
+
+    private fun sha256(bytes: ByteArray) = java.security.MessageDigest.getInstance("SHA-256")
+        .digest(bytes).joinToString("") { "%02x".format(it) }
+
+    /**
+     * The X server can run outside the machine if its boot script knows to
+     * leave it out (the desktop one; not a boot script the user changed).
+     */
+    private fun canRunNativeX(rootfs: File) = XServer.isAvailable(context) &&
+        runCatching { "VIRTOLA_X_SERVER" in File(rootfs, BOOT_SCRIPT.removePrefix("/")).readText() }
+            .getOrDefault(false)
 
     private fun trimLog(log: File) {
         if (log.length() > MAX_LOG_BYTES) {
@@ -492,6 +543,11 @@ class MachineRunner(
         ).associate { "MOZ_DISABLE_${it}_SANDBOX" to "1" }
 
         const val BOOT_SCRIPT = "/usr/local/lib/virtola/boot.sh"
+
+        /** SHA-256 of desktop boot scripts older Virtola versions installed. */
+        private val PREVIOUS_BOOT_SCRIPTS = setOf(
+            "d5713cdce1b0e773d9d78c07b9a71980bc80d2596a08e9e2b89c2f77d8173cd7",
+        )
         private const val SETTINGS_SCRIPT = "/usr/local/lib/virtola/apply-settings.sh"
         private const val START_MARKER = "--- start"
 

@@ -84,11 +84,29 @@ class ContainerRuntime(private val context: Context) {
     /** Makes the Android path [host] visible at [guest] inside the machine. */
     data class Bind(val host: String, val guest: String)
 
+    /**
+     * A shell script that runs the machine's [program] with the script's
+     * arguments, for Android programs that call a Linux one.
+     */
+    fun wrapperScript(machineId: String, program: String, binds: List<Bind> = emptyList()): String {
+        val command = containerCommand(
+            machineId, "exec $program \"\$@\"", binds = binds, args = listOf(program.substringAfterLast('/')),
+        )
+        fun quote(s: String) = "'" + s.replace("'", "'\\''") + "'"
+        return buildString {
+            append("#!/system/bin/sh\n")
+            prootEnvironment().forEach { (k, v) -> append("export $k=${quote(v)}\n") }
+            append("exec ").append(command.joinToString(" ") { quote(it) }).append(" \"\$@\"\n")
+        }
+    }
+
     private fun containerCommand(
         machineId: String,
         command: String,
         env: Map<String, String> = emptyMap(),
         binds: List<Bind> = emptyList(),
+        /** For sh -c: \$0 and the first arguments of [command]. */
+        args: List<String> = emptyList(),
     ): List<String> {
         MachineInstaller.validateId(machineId)
         val extraBinds = binds.flatMap { listOf("-b", "${it.host}:${it.guest}") }
@@ -119,21 +137,22 @@ class ContainerRuntime(private val context: Context) {
             "LANG=C.UTF-8",
             "TERM=xterm-256color",
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        ) + env.map { (k, v) -> "$k=$v" } + listOf("/bin/sh", "-c", command)
+        ) + env.map { (k, v) -> "$k=$v" } + listOf("/bin/sh", "-c", command) + args
     }
 
-    private fun processBuilder(cmd: List<String>): ProcessBuilder {
+    private fun prootEnvironment(): Map<String, String> {
         tmpDir.mkdirs()
-        return ProcessBuilder(cmd)
-            .redirectErrorStream(true)
-            .apply {
-                environment().apply {
-                    put("PROOT_LOADER", loader.path)
-                    put("PROOT_TMP_DIR", tmpDir.path)
-                    put("LD_LIBRARY_PATH", libDir.path)
-                }
-            }
+        return mapOf(
+            "PROOT_LOADER" to loader.path,
+            "PROOT_TMP_DIR" to tmpDir.path,
+            "LD_LIBRARY_PATH" to libDir.path,
+        )
     }
+
+    private fun processBuilder(cmd: List<String>): ProcessBuilder =
+        ProcessBuilder(cmd)
+            .redirectErrorStream(true)
+            .apply { environment().putAll(prootEnvironment()) }
 
     private fun run(
         cmd: List<String>,

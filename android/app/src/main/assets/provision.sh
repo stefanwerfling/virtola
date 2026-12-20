@@ -128,6 +128,8 @@ cat > /usr/local/lib/virtola/boot.sh <<'EOF'
 #   VIRTOLA_WIDTH     screen width in pixels
 #   VIRTOLA_HEIGHT    screen height in pixels
 #   VIRTOLA_USER      desktop user
+#   VIRTOLA_X_SERVER  "native" if Virtola already runs the X server outside
+#                     the machine (faster); otherwise Xvfb is started here
 # Virtola shows the framebuffer from /tmp/virtola-fb/$VIRTOLA_DISPLAY and
 # sends input through the X socket. Only the socket file is used (no TCP, no
 # abstract socket), so other Android apps cannot connect.
@@ -137,18 +139,22 @@ U="${VIRTOLA_USER:-dev}"
 HOME_DIR="$(getent passwd "$U" | cut -d: -f6)"
 FB="/tmp/virtola-fb/$D"
 
-rm -rf "/tmp/.X$D-lock" "/tmp/.X11-unix/X$D" "$FB"
+if [ "${VIRTOLA_X_SERVER:-}" != native ]; then
+    rm -rf "/tmp/.X$D-lock" "/tmp/.X11-unix/X$D" "$FB"
+fi
 # .ICE-unix: cinnamon-session's XSMP socket; a non-root user cannot create it,
 # and without it no session component can register (the session then aborts).
 mkdir -p /tmp/.X11-unix /tmp/.ICE-unix "$FB"
 chmod 1777 /tmp/.X11-unix /tmp/.ICE-unix
 
-Xvfb ":$D" -screen 0 "${VIRTOLA_WIDTH}x${VIRTOLA_HEIGHT}x24" -dpi 96 \
-    -fbdir "$FB" -nolisten tcp -nolisten local +extension RANDR &
-for _ in 1 2 3 4 5 6 7 8 9 10; do
-    [ -S "/tmp/.X11-unix/X$D" ] && break
-    sleep 0.5
-done
+if [ "${VIRTOLA_X_SERVER:-}" != native ]; then
+    Xvfb ":$D" -screen 0 "${VIRTOLA_WIDTH}x${VIRTOLA_HEIGHT}x24" -dpi 96 \
+        -fbdir "$FB" -nolisten tcp -nolisten local +extension RANDR &
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        [ -S "/tmp/.X11-unix/X$D" ] && break
+        sleep 0.5
+    done
+fi
 
 # No systemd here: start the system D-Bus the session needs ourselves.
 mkdir -p /run/dbus

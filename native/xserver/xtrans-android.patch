@@ -1,0 +1,47 @@
+--- a/Xtranssock.c
++++ b/Xtranssock.c
+@@ -233,8 +233,28 @@
+ 
+ 
+ #if defined(X11_t)
++#ifdef __ANDROID__
++/* Android has no /tmp: whoever starts the server says where its sockets go. */
++static const char *
++android_unix_dir(void)
++{
++    const char *dir = getenv("XTRANS_UNIX_DIR");
++    return dir && *dir ? dir : "/tmp/.X11-unix";
++}
++
++static const char *
++android_unix_path(void)
++{
++    static char path[sizeof(((struct sockaddr_un *) 0)->sun_path)];
++    snprintf(path, sizeof(path), "%s/X", android_unix_dir());
++    return path;
++}
++#define UNIX_PATH android_unix_path()
++#define UNIX_DIR android_unix_dir()
++#else
+ #define UNIX_PATH "/tmp/.X11-unix/X"
+ #define UNIX_DIR "/tmp/.X11-unix"
++#endif
+ #endif /* X11_t */
+ #if defined(XIM_t)
+ #define UNIX_PATH "/tmp/.XIM-unix/XIM"
+--- a/Xtransutil.c
++++ b/Xtransutil.c
+@@ -520,9 +520,12 @@
+ 	    int updatedOwner = 0;
+ 	    int updatedMode = 0;
+ 	    int status = 0;
+-	    /* Check if the directory's ownership is OK. */
++	    /* Check if the directory's ownership is OK. On Android nothing
++	     * belongs to root: the app's own directory is as good. */
++#ifndef __ANDROID__
+ 	    if (buf.st_uid != 0)
+ 		updateOwner = 1;
++#endif
+ 
+ 	    /*
+ 	     * Check if the directory's mode is OK.  An exact match isn't

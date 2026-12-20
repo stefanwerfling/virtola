@@ -1,0 +1,732 @@
+diff -ruN a/glx/glstubs.c b/glx/glstubs.c
+--- a/glx/glstubs.c	1970-01-01 01:00:00.000000000 +0100
++++ b/glx/glstubs.c	2026-12-20 01:16:20.602334118 +0100
+@@ -0,0 +1,324 @@
++/*
++ * GL functions that GLX's indirect rendering calls (Android).
++ *
++ * The server has no GL (glxdirect.c): indirect contexts cannot be created,
++ * so none of these is reached. They exist so the indirect rendering code
++ * links; should one be called anyway, the server stops with its name.
++ * The list is what libxserver_glx leaves undefined (llvm-nm -u).
++ */
++
++#include <dix-config.h>
++
++#include "os.h"
++
++#define STUB(name) void name(void); void name(void) { FatalError("GLX: " #name " without GL\n"); }
++
++STUB(glAccum)
++STUB(glActiveTextureARB)
++STUB(glAlphaFunc)
++STUB(glAreTexturesResident)
++STUB(glBegin)
++STUB(glBindTexture)
++STUB(glBitmap)
++STUB(glBlendColor)
++STUB(glBlendEquation)
++STUB(glBlendFunc)
++STUB(glCallList)
++STUB(glCallLists)
++STUB(glClear)
++STUB(glClearAccum)
++STUB(glClearColor)
++STUB(glClearDepth)
++STUB(glClearIndex)
++STUB(glClearStencil)
++STUB(glClipPlane)
++STUB(glColor3bv)
++STUB(glColor3dv)
++STUB(glColor3fv)
++STUB(glColor3iv)
++STUB(glColor3sv)
++STUB(glColor3ubv)
++STUB(glColor3uiv)
++STUB(glColor3usv)
++STUB(glColor4bv)
++STUB(glColor4dv)
++STUB(glColor4fv)
++STUB(glColor4iv)
++STUB(glColor4sv)
++STUB(glColor4ubv)
++STUB(glColor4uiv)
++STUB(glColor4usv)
++STUB(glColorMask)
++STUB(glColorMaterial)
++STUB(glColorPointer)
++STUB(glColorSubTable)
++STUB(glColorTable)
++STUB(glColorTableParameterfv)
++STUB(glColorTableParameteriv)
++STUB(glConvolutionFilter1D)
++STUB(glConvolutionFilter2D)
++STUB(glConvolutionParameterf)
++STUB(glConvolutionParameterfv)
++STUB(glConvolutionParameteri)
++STUB(glConvolutionParameteriv)
++STUB(glCopyColorSubTable)
++STUB(glCopyColorTable)
++STUB(glCopyConvolutionFilter1D)
++STUB(glCopyConvolutionFilter2D)
++STUB(glCopyPixels)
++STUB(glCopyTexImage1D)
++STUB(glCopyTexImage2D)
++STUB(glCopyTexSubImage1D)
++STUB(glCopyTexSubImage2D)
++STUB(glCopyTexSubImage3D)
++STUB(glCullFace)
++STUB(glDeleteLists)
++STUB(glDeleteTextures)
++STUB(glDepthFunc)
++STUB(glDepthMask)
++STUB(glDepthRange)
++STUB(glDisable)
++STUB(glDisableClientState)
++STUB(glDrawArrays)
++STUB(glDrawBuffer)
++STUB(glDrawPixels)
++STUB(glEdgeFlagPointer)
++STUB(glEdgeFlagv)
++STUB(glEnable)
++STUB(glEnableClientState)
++STUB(glEnd)
++STUB(glEndList)
++STUB(glEvalCoord1dv)
++STUB(glEvalCoord1fv)
++STUB(glEvalCoord2dv)
++STUB(glEvalCoord2fv)
++STUB(glEvalMesh1)
++STUB(glEvalMesh2)
++STUB(glEvalPoint1)
++STUB(glEvalPoint2)
++STUB(glFeedbackBuffer)
++STUB(glFinish)
++STUB(glFlush)
++STUB(glFogf)
++STUB(glFogfv)
++STUB(glFogi)
++STUB(glFogiv)
++STUB(glFrontFace)
++STUB(glFrustum)
++STUB(glGenLists)
++STUB(glGenTextures)
++STUB(glGetBooleanv)
++STUB(glGetClipPlane)
++STUB(glGetColorTable)
++STUB(glGetColorTableParameterfv)
++STUB(glGetColorTableParameteriv)
++STUB(glGetConvolutionFilter)
++STUB(glGetConvolutionParameterfv)
++STUB(glGetConvolutionParameteriv)
++STUB(glGetDoublev)
++STUB(glGetError)
++STUB(glGetFloatv)
++STUB(glGetHistogram)
++STUB(glGetHistogramParameterfv)
++STUB(glGetHistogramParameteriv)
++STUB(glGetIntegerv)
++STUB(glGetLightfv)
++STUB(glGetLightiv)
++STUB(glGetMapdv)
++STUB(glGetMapfv)
++STUB(glGetMapiv)
++STUB(glGetMaterialfv)
++STUB(glGetMaterialiv)
++STUB(glGetMinmax)
++STUB(glGetMinmaxParameterfv)
++STUB(glGetMinmaxParameteriv)
++STUB(glGetPixelMapfv)
++STUB(glGetPixelMapuiv)
++STUB(glGetPixelMapusv)
++STUB(glGetPolygonStipple)
++STUB(glGetSeparableFilter)
++STUB(glGetString)
++STUB(glGetTexEnvfv)
++STUB(glGetTexEnviv)
++STUB(glGetTexGendv)
++STUB(glGetTexGenfv)
++STUB(glGetTexGeniv)
++STUB(glGetTexImage)
++STUB(glGetTexLevelParameterfv)
++STUB(glGetTexLevelParameteriv)
++STUB(glGetTexParameterfv)
++STUB(glGetTexParameteriv)
++STUB(glHint)
++STUB(glHistogram)
++STUB(glIndexdv)
++STUB(glIndexfv)
++STUB(glIndexiv)
++STUB(glIndexMask)
++STUB(glIndexPointer)
++STUB(glIndexsv)
++STUB(glIndexubv)
++STUB(glInitNames)
++STUB(glIsEnabled)
++STUB(glIsList)
++STUB(glIsTexture)
++STUB(glLightf)
++STUB(glLightfv)
++STUB(glLighti)
++STUB(glLightiv)
++STUB(glLightModelf)
++STUB(glLightModelfv)
++STUB(glLightModeli)
++STUB(glLightModeliv)
++STUB(glLineStipple)
++STUB(glLineWidth)
++STUB(glListBase)
++STUB(glLoadIdentity)
++STUB(glLoadMatrixd)
++STUB(glLoadMatrixf)
++STUB(glLoadName)
++STUB(glLogicOp)
++STUB(glMap1d)
++STUB(glMap1f)
++STUB(glMap2d)
++STUB(glMap2f)
++STUB(glMapGrid1d)
++STUB(glMapGrid1f)
++STUB(glMapGrid2d)
++STUB(glMapGrid2f)
++STUB(glMaterialf)
++STUB(glMaterialfv)
++STUB(glMateriali)
++STUB(glMaterialiv)
++STUB(glMatrixMode)
++STUB(glMinmax)
++STUB(glMultiTexCoord1dvARB)
++STUB(glMultiTexCoord1fvARB)
++STUB(glMultiTexCoord1ivARB)
++STUB(glMultiTexCoord1svARB)
++STUB(glMultiTexCoord2dvARB)
++STUB(glMultiTexCoord2fvARB)
++STUB(glMultiTexCoord2ivARB)
++STUB(glMultiTexCoord2svARB)
++STUB(glMultiTexCoord3dvARB)
++STUB(glMultiTexCoord3fvARB)
++STUB(glMultiTexCoord3ivARB)
++STUB(glMultiTexCoord3svARB)
++STUB(glMultiTexCoord4dvARB)
++STUB(glMultiTexCoord4fvARB)
++STUB(glMultiTexCoord4ivARB)
++STUB(glMultiTexCoord4svARB)
++STUB(glMultMatrixd)
++STUB(glMultMatrixf)
++STUB(glNewList)
++STUB(glNormal3bv)
++STUB(glNormal3dv)
++STUB(glNormal3fv)
++STUB(glNormal3iv)
++STUB(glNormal3sv)
++STUB(glNormalPointer)
++STUB(glOrtho)
++STUB(glPassThrough)
++STUB(glPixelMapfv)
++STUB(glPixelMapuiv)
++STUB(glPixelMapusv)
++STUB(glPixelStoref)
++STUB(glPixelStorei)
++STUB(glPixelTransferf)
++STUB(glPixelTransferi)
++STUB(glPixelZoom)
++STUB(glPointSize)
++STUB(glPolygonMode)
++STUB(glPolygonOffset)
++STUB(glPolygonStipple)
++STUB(glPopAttrib)
++STUB(glPopMatrix)
++STUB(glPopName)
++STUB(glPrioritizeTextures)
++STUB(glPushAttrib)
++STUB(glPushMatrix)
++STUB(glPushName)
++STUB(glRasterPos2dv)
++STUB(glRasterPos2fv)
++STUB(glRasterPos2iv)
++STUB(glRasterPos2sv)
++STUB(glRasterPos3dv)
++STUB(glRasterPos3fv)
++STUB(glRasterPos3iv)
++STUB(glRasterPos3sv)
++STUB(glRasterPos4dv)
++STUB(glRasterPos4fv)
++STUB(glRasterPos4iv)
++STUB(glRasterPos4sv)
++STUB(glReadBuffer)
++STUB(glReadPixels)
++STUB(glRectdv)
++STUB(glRectfv)
++STUB(glRectiv)
++STUB(glRectsv)
++STUB(glRenderMode)
++STUB(glResetHistogram)
++STUB(glResetMinmax)
++STUB(glRotated)
++STUB(glRotatef)
++STUB(glScaled)
++STUB(glScalef)
++STUB(glScissor)
++STUB(glSelectBuffer)
++STUB(glSeparableFilter2D)
++STUB(glShadeModel)
++STUB(glStencilFunc)
++STUB(glStencilMask)
++STUB(glStencilOp)
++STUB(glTexCoord1dv)
++STUB(glTexCoord1fv)
++STUB(glTexCoord1iv)
++STUB(glTexCoord1sv)
++STUB(glTexCoord2dv)
++STUB(glTexCoord2fv)
++STUB(glTexCoord2iv)
++STUB(glTexCoord2sv)
++STUB(glTexCoord3dv)
++STUB(glTexCoord3fv)
++STUB(glTexCoord3iv)
++STUB(glTexCoord3sv)
++STUB(glTexCoord4dv)
++STUB(glTexCoord4fv)
++STUB(glTexCoord4iv)
++STUB(glTexCoord4sv)
++STUB(glTexCoordPointer)
++STUB(glTexEnvf)
++STUB(glTexEnvfv)
++STUB(glTexEnvi)
++STUB(glTexEnviv)
++STUB(glTexGend)
++STUB(glTexGendv)
++STUB(glTexGenf)
++STUB(glTexGenfv)
++STUB(glTexGeni)
++STUB(glTexGeniv)
++STUB(glTexImage1D)
++STUB(glTexImage2D)
++STUB(glTexImage3D)
++STUB(glTexParameterf)
++STUB(glTexParameterfv)
++STUB(glTexParameteri)
++STUB(glTexParameteriv)
++STUB(glTexSubImage1D)
++STUB(glTexSubImage2D)
++STUB(glTexSubImage3D)
++STUB(glTranslated)
++STUB(glTranslatef)
++STUB(glVertex2dv)
++STUB(glVertex2fv)
++STUB(glVertex2iv)
++STUB(glVertex2sv)
++STUB(glVertex3dv)
++STUB(glVertex3fv)
++STUB(glVertex3iv)
++STUB(glVertex3sv)
++STUB(glVertex4dv)
++STUB(glVertex4fv)
++STUB(glVertex4iv)
++STUB(glVertex4sv)
++STUB(glVertexPointer)
++STUB(glViewport)
+diff -ruN a/glx/glxdirect.c b/glx/glxdirect.c
+--- a/glx/glxdirect.c	1970-01-01 01:00:00.000000000 +0100
++++ b/glx/glxdirect.c	2026-12-20 01:22:19.804169754 +0100
+@@ -0,0 +1,211 @@
++/*
++ * GLX for clients that render themselves (Android).
++ *
++ * Clients of this server render with their own driver (Mesa on the GPU) and
++ * only need GLX for the configurations, the visuals that go with them, and
++ * GLX drawables. So no driver is loaded here: the configurations are a fixed
++ * list, and only direct contexts exist (indirect GLX is off by default
++ * anyway). Like XQuartz, this takes the place of the swrast provider.
++ */
++
++#include <dix-config.h>
++
++#include <stdlib.h>
++#include <string.h>
++
++#include <GL/gl.h>
++#include <GL/glxtokens.h>
++
++#include "scrnintstr.h"
++#include "extinit.h"
++
++#include "glxserver.h"
++#include "glxutil.h"
++#include "extension_string.h"
++
++static void
++directDrawableDestroy(__GLXdrawable *drawable)
++{
++    __glXDrawableRelease(drawable);
++    free(drawable);
++}
++
++/* Direct rendering clients swap themselves; nothing to do here. */
++static GLboolean
++directDrawableSwapBuffers(ClientPtr client, __GLXdrawable *drawable)
++{
++    return GL_TRUE;
++}
++
++static __GLXdrawable *
++directCreateDrawable(ClientPtr client, __GLXscreen *screen, DrawablePtr pDraw,
++                     XID drawId, int type, XID glxDrawId, __GLXconfig *config)
++{
++    __GLXdrawable *drawable = calloc(1, sizeof *drawable);
++
++    if (drawable == NULL)
++        return NULL;
++    if (!__glXDrawableInit(drawable, screen, pDraw, type, glxDrawId, config)) {
++        free(drawable);
++        return NULL;
++    }
++    drawable->destroy = directDrawableDestroy;
++    drawable->swapBuffers = directDrawableSwapBuffers;
++    return drawable;
++}
++
++/* Only asked for indirect contexts, which need a driver in the server. */
++static __GLXcontext *
++directCreateContext(__GLXscreen *screen, __GLXconfig *config,
++                    __GLXcontext *shareContext, unsigned num_attribs,
++                    const uint32_t *attribs, int *error)
++{
++    *error = BadValue;
++    return NULL;
++}
++
++/* __glXScreenDestroy frees the configurations too. */
++static void
++directScreenDestroy(__GLXscreen *screen)
++{
++    __glXScreenDestroy(screen);
++    free(screen);
++}
++
++static const struct {
++    int red, green, blue, alpha;
++} colors[] = {
++    { 8, 8, 8, 8 },
++    { 8, 8, 8, 0 },
++    { 5, 6, 5, 0 },
++};
++
++static const struct {
++    int depth, stencil;
++} depthStencils[] = {
++    { 0, 0 }, { 16, 0 }, { 24, 0 }, { 24, 8 }, { 0, 8 },
++};
++
++static unsigned
++mask(int bits, int shift)
++{
++    return ((1u << bits) - 1) << shift;
++}
++
++/* Appends one configuration; returns where the next goes, or NULL. */
++static __GLXconfig **
++addConfig(__GLXconfig **tail, int c, int ds, int doubleBuffer, int visualType,
++          GLboolean forComposite)
++{
++    __GLXconfig *config = calloc(1, sizeof *config);
++    int red = colors[c].red, green = colors[c].green, blue = colors[c].blue;
++    int alpha = colors[c].alpha;
++
++    if (config == NULL)
++        return NULL;
++
++    /* In memory as B, G, R, A from the lowest byte up, as the X server's
++     * visuals are. */
++    config->redBits = red;
++    config->greenBits = green;
++    config->blueBits = blue;
++    config->alphaBits = alpha;
++    config->blueMask = mask(blue, 0);
++    config->greenMask = mask(green, blue);
++    config->redMask = mask(red, blue + green);
++    config->alphaMask = alpha ? mask(alpha, blue + green + red) : 0;
++    config->rgbBits = red + green + blue + alpha;
++    config->depthBits = depthStencils[ds].depth;
++    config->stencilBits = depthStencils[ds].stencil;
++    config->doubleBufferMode = doubleBuffer;
++    config->visualType = visualType;
++    config->visualRating = GLX_NONE;
++    config->transparentPixel = GLX_NONE;
++    config->renderType = GLX_RGBA_BIT;
++    config->drawableType = GLX_WINDOW_BIT | GLX_PIXMAP_BIT | GLX_PBUFFER_BIT;
++    config->swapMethod = GLX_SWAP_UNDEFINED_OML;
++    config->bindToTextureRgb = GL_TRUE;
++    config->bindToTextureRgba = alpha != 0;
++    config->bindToTextureTargets = GLX_TEXTURE_1D_BIT_EXT |
++        GLX_TEXTURE_2D_BIT_EXT | GLX_TEXTURE_RECTANGLE_BIT_EXT;
++    config->yInverted = GL_TRUE;
++    config->sRGBCapable = red == 8;
++#ifdef COMPOSITE
++    config->duplicatedForComp = forComposite;
++#endif
++
++    *tail = config;
++    return &config->next;
++}
++
++static __GLXconfig *
++directConfigs(void)
++{
++    __GLXconfig *head = NULL, **tail = &head;
++    static const int visualTypes[] = { GLX_TRUE_COLOR, GLX_DIRECT_COLOR };
++
++    for (int v = 0; v < ARRAY_SIZE(visualTypes); v++)
++        for (int c = 0; c < ARRAY_SIZE(colors); c++)
++            for (int ds = 0; ds < ARRAY_SIZE(depthStencils); ds++)
++                for (int db = 0; db <= 1; db++)
++                    if (tail)
++                        tail = addConfig(tail, c, ds, db, visualTypes[v], GL_FALSE);
++#ifdef COMPOSITE
++    /* ARGB windows for compositing, as the swrast provider has them. */
++    if (!noCompositeExtension)
++        for (int ds = 0; ds < ARRAY_SIZE(depthStencils); ds++)
++            for (int db = 0; db <= 1; db++)
++                if (tail)
++                    tail = addConfig(tail, 0, ds, db, GLX_TRUE_COLOR, GL_TRUE);
++#endif
++    return head;
++}
++
++static __GLXscreen *
++directScreenProbe(ScreenPtr pScreen)
++{
++    __GLXscreen *screen = calloc(1, sizeof *screen);
++
++    if (screen == NULL)
++        return NULL;
++
++    screen->destroy = directScreenDestroy;
++    screen->createContext = directCreateContext;
++    screen->createDrawable = directCreateDrawable;
++    screen->pScreen = pScreen;
++
++    __glXInitExtensionEnableBits(screen->glx_enable_bits);
++    /* What the swrast provider offers; the client's driver does the work. */
++    static const char *const extensions[] = {
++        "GLX_ARB_create_context",
++        "GLX_ARB_create_context_no_error",
++        "GLX_ARB_create_context_profile",
++        "GLX_EXT_create_context_es_profile",
++        "GLX_EXT_create_context_es2_profile",
++        "GLX_EXT_no_config_context",
++        "GLX_EXT_framebuffer_sRGB",
++        "GLX_ARB_fbconfig_float",
++        "GLX_EXT_fbconfig_packed_float",
++        "GLX_EXT_texture_from_pixmap",
++    };
++    for (int i = 0; i < ARRAY_SIZE(extensions); i++)
++        __glXEnableExtension(screen->glx_enable_bits, extensions[i]);
++
++    screen->fbconfigs = directConfigs();
++    if (screen->fbconfigs == NULL) {
++        free(screen);
++        return NULL;
++    }
++    /* Clients with libglvnd pick Mesa for this screen. */
++    screen->glvnd = strdup("mesa");
++    __glXScreenInit(screen, pScreen);
++
++    LogMessage(X_INFO, "GLX: direct rendering clients only\n");
++    return screen;
++}
++
++__GLXprovider __glXDRISWRastProvider = {
++    directScreenProbe,
++    "direct",
++    NULL
++};
+diff -ruN a/glx/meson.build b/glx/meson.build
+--- a/glx/meson.build	2026-11-10 15:44:45.000000000 +0100
++++ b/glx/meson.build	2026-12-20 01:16:20.653334749 +0100
+@@ -13,8 +13,6 @@
+     'glxcmds.c',
+     'glxcmdsswap.c',
+     'glxext.c',
+-    'glxdriswrast.c',
+-    'glxdricommon.c',
+     'glxscreens.c',
+     'render2.c',
+     'render2swap.c',
+@@ -29,6 +27,12 @@
+     'swap_interval.c',
+     'xfont.c',
+ ]
++if host_machine.system() == 'android'
++    # No GL driver in the server: clients render themselves.
++    srcs_glx += ['glxdirect.c', 'glstubs.c']
++else
++    srcs_glx += ['glxdriswrast.c', 'glxdricommon.c']
++endif
+ 
+ libxserver_glx = []
+ if build_glx
+diff -ruN a/include/meson.build b/include/meson.build
+--- a/include/meson.build	2026-11-10 15:44:45.000000000 +0100
++++ b/include/meson.build	2026-12-20 01:13:32.716069296 +0100
+@@ -6,7 +6,7 @@
+ # convert to the old-style 1.x.y version scheme used up to 1.20.x for backwards compatibility
+ release = 1 * 10000000 + major * 100000 + minor * 1000 + patch
+ 
+-dri_dep = dependency('dri', required: build_glx)
++dri_dep = dependency('dri', required: build_glx and host_machine.system() != 'android')
+ 
+ conf_data = configuration_data()
+ conf_data.set('_DIX_CONFIG_H_', '1')
+@@ -213,7 +213,7 @@
+ conf_data.set('DPMSExtension', build_dpms ? '1' : false)
+ conf_data.set('DRI2', build_dri2 ? '1' : false)
+ conf_data.set('DRI3', build_dri3 ? '1' : false)
+-if build_glx
++if build_glx and dri_dep.found()
+     conf_data.set_quoted('DRI_DRIVER_PATH', dri_dep.get_pkgconfig_variable('dridriverdir'))
+ endif
+ conf_data.set('HAS_SHM', build_mitshm ? '1' : false)
+diff -ruN a/os/meson.build b/os/meson.build
+--- a/os/meson.build	2026-11-10 15:44:45.000000000 +0100
++++ b/os/meson.build	2026-12-20 01:00:57.543786889 +0100
+@@ -88,7 +88,7 @@
+ endif
+ 
+ if enable_input_thread
+-    os_dep += cc.find_library('pthread')
++    os_dep += cc.find_library('pthread', required: false) # in libc on Android
+ endif
+ 
+ libxserver_os = static_library('libxserver_os',
+diff -ruN a/os/utils.c b/os/utils.c
+--- a/os/utils.c	2026-11-10 15:44:45.000000000 +0100
++++ b/os/utils.c	2026-12-20 12:39:51.688733016 +0100
+@@ -855,7 +855,8 @@
+ #endif
+ #ifdef LOCK_SERVER
+         else if (strcmp(argv[i], "-nolock") == 0) {
+-#if !defined(WIN32) && !defined(__CYGWIN__)
++/* Android: never root, and no /tmp for the lock file anyway. */
++#if !defined(WIN32) && !defined(__CYGWIN__) && !defined(__ANDROID__)
+             if (getuid() != 0)
+                 ErrorF
+                     ("Warning: the -nolock option can only be used by root\n");
+@@ -1394,11 +1395,24 @@
+         p = -1;
+         break;
+     case 0:                    /* child */
++#ifdef __ANDROID__
++        /* Apps may not call setgid/setuid (seccomp kills them), and an app's
++           ids are never set-id anyway. */
++        if (getegid() != getgid() && setgid(getgid()) == -1)
++            _exit(127);
++        if (geteuid() != getuid() && setuid(getuid()) == -1)
++            _exit(127);
++#else
+         if (setgid(getgid()) == -1)
+             _exit(127);
+         if (setuid(getuid()) == -1)
+             _exit(127);
++#endif
++#ifdef __ANDROID__
++        execl("/system/bin/sh", "sh", "-c", command, (char *) NULL);
++#else
+         execl("/bin/sh", "sh", "-c", command, (char *) NULL);
++#endif
+         _exit(127);
+     default:                   /* parent */
+         do {
+@@ -1464,10 +1478,19 @@
+ #endif
+         return NULL;
+     case 0:                    /* child */
++#ifdef __ANDROID__
++        /* Apps may not call setgid/setuid (seccomp kills them), and an app's
++           ids are never set-id anyway. */
++        if (getegid() != getgid() && setgid(getgid()) == -1)
++            _exit(127);
++        if (geteuid() != getuid() && setuid(getuid()) == -1)
++            _exit(127);
++#else
+         if (setgid(getgid()) == -1)
+             _exit(127);
+         if (setuid(getuid()) == -1)
+             _exit(127);
++#endif
+         if (*type == 'r') {
+             if (pdes[1] != 1) {
+                 /* stdout */
+@@ -1484,7 +1507,11 @@
+             }
+             close(pdes[1]);
+         }
++#ifdef __ANDROID__
++        execl("/system/bin/sh", "sh", "-c", command, (char *) NULL);
++#else
+         execl("/bin/sh", "sh", "-c", command, (char *) NULL);
++#endif
+         _exit(127);
+     }
+ 
+@@ -1555,10 +1582,19 @@
+         free(cur);
+         return NULL;
+     case 0:                    /* child */
++#ifdef __ANDROID__
++        /* Apps may not call setgid/setuid (seccomp kills them), and an app's
++           ids are never set-id anyway. */
++        if (getegid() != getgid() && setgid(getgid()) == -1)
++            _exit(127);
++        if (geteuid() != getuid() && setuid(getuid()) == -1)
++            _exit(127);
++#else
+         if (setgid(getgid()) == -1)
+             _exit(127);
+         if (setuid(getuid()) == -1)
+             _exit(127);
++#endif
+         if (*type == 'r') {
+             if (pdes[1] != 1) {
+                 /* stdout */
+diff -ruN a/xkb/ddxLoad.c b/xkb/ddxLoad.c
+--- a/xkb/ddxLoad.c	2026-11-10 15:44:45.000000000 +0100
++++ b/xkb/ddxLoad.c	2026-12-20 12:42:47.006841432 +0100
+@@ -80,6 +80,11 @@
+ 
+     if (directory)
+         r = snprintf(outdir, size, "%s%s", directory, pathsep);
++#ifdef __ANDROID__
++    /* No /tmp on Android: the compiled keymap goes to $TMPDIR. */
++    if ((r < 0 || r >= size) && getenv("TMPDIR"))
++        r = snprintf(outdir, size, "%s/", getenv("TMPDIR"));
++#endif
+     if (r < 0 || r >= size) {
+         assert(strlen("/tmp/") < size);
+         strcpy(outdir, "/tmp/");
+@@ -141,10 +146,25 @@
+         }
+     }
+ 
++#ifdef __ANDROID__
++    /* Android: xkbcomp is not next to the server. $XKBCOMP is the command
++       that runs one instead, given as shell words: apps may not execute
++       their own files, so it is usually "/system/bin/sh <script>". */
++    const char *xkbcomp = getenv("XKBCOMP");
++    if (asprintf(&buf,
++                 xkbcomp ? "%s%s%s -w %d %s -xkm \"%s\" "
++                           "-em1 %s -emp %s -eml %s \"%s%s.xkm\""
++                         : "\"%s%s%s\" -w %d %s -xkm \"%s\" "
++                           "-em1 %s -emp %s -eml %s \"%s%s.xkm\"",
++                 xkbcomp ? xkbcomp : xkbbindir,
++                 xkbcomp ? "" : xkbbindirsep,
++                 xkbcomp ? "" : "xkbcomp",
++#else
+     if (asprintf(&buf,
+                  "\"%s%sxkbcomp\" -w %d %s -xkm \"%s\" "
+                  "-em1 %s -emp %s -eml %s \"%s%s.xkm\"",
+                  xkbbindir, xkbbindirsep,
++#endif
+                  ((xkbDebugFlags < 2) ? 1 :
+                   ((xkbDebugFlags > 10) ? 10 : (int) xkbDebugFlags)),
+                  xkbbasedirflag ? xkbbasedirflag : "", xkmfile,
