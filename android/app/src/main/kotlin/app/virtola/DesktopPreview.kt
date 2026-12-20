@@ -30,8 +30,20 @@ object DesktopPreview {
      * Takes a preview from [framebuffer] and saves it in [machineDir];
      * null if the framebuffer is not there (yet) or has an unknown format.
      */
-    fun capture(framebuffer: File, machineDir: File): ByteArray? {
-        val full = readFramebuffer(framebuffer) ?: return null
+    fun capture(framebuffer: File, machineDir: File): ByteArray? =
+        readFramebuffer(framebuffer)?.let { save(it, machineDir) }
+
+    /** The same from a screen in a hardware buffer. */
+    fun capture(screen: HardwareScreen, machineDir: File): ByteArray? {
+        val pixels = screen.read() ?: return null
+        val full = Bitmap.createBitmap(screen.width, screen.height, Bitmap.Config.ARGB_8888).apply {
+            copyPixelsFromBuffer(pixels)
+            setHasAlpha(false)
+        }
+        return save(full, machineDir)
+    }
+
+    private fun save(full: Bitmap, machineDir: File): ByteArray? {
         val small = shrink(full)
         val jpeg = ByteArrayOutputStream().also { small.compress(Bitmap.CompressFormat.JPEG, QUALITY, it) }
             .toByteArray()

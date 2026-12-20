@@ -11,13 +11,19 @@ import android.view.Surface
 import java.nio.ByteBuffer
 
 /**
- * Draws the X screen with OpenGL ES 3. Only rectangles that changed travel,
- * straight from the mapped framebuffer into a texture (no copy on the CPU);
- * the GPU turns BGRX into RGB and scales the picture into place.
+ * Draws the X screen with OpenGL ES 3; the GPU turns BGRX into RGB and
+ * scales the picture into place. With a [screen] in a hardware buffer, the
+ * texture is that buffer and nothing needs uploading ([needsUpload] false).
+ * Otherwise only rectangles that changed travel, straight from the mapped
+ * framebuffer into a texture (no copy on the CPU).
  *
  * Not thread-safe: create, use and close it on one thread.
  */
-class DesktopGl(private val width: Int, private val height: Int) : AutoCloseable {
+class DesktopGl(
+    private val width: Int,
+    private val height: Int,
+    private val screen: HardwareScreen? = null,
+) : AutoCloseable {
     private val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
     private val config: EGLConfig
     private val context: EGLContext
@@ -25,6 +31,8 @@ class DesktopGl(private val width: Int, private val height: Int) : AutoCloseable
     private var program = 0
     private var rectUniform = 0
     private var texture = 0
+    /** EGLImage of [screen] while the texture shows it, else 0. */
+    private var image = 0L
     /** The texture holds nothing yet, or lost track of the screen. */
     private var stale = true
 
@@ -51,6 +59,9 @@ class DesktopGl(private val width: Int, private val height: Int) : AutoCloseable
     }
 
     val hasSurface get() = surface != EGL14.EGL_NO_SURFACE
+
+    /** Whether [upload] has to bring changes; known once a surface is attached. */
+    val needsUpload get() = image == 0L
 
     /** Draws into [target] from now on; the texture survives a new surface. */
     fun attach(target: Surface) {
@@ -108,6 +119,7 @@ class DesktopGl(private val width: Int, private val height: Int) : AutoCloseable
     override fun close() {
         if (hasSurface) {
             // Objects go with the context; it only has to be current once more.
+            if (image != 0L) HardwareScreen.destroyImage(image)
             GLES30.glDeleteTextures(1, intArrayOf(texture), 0)
             GLES30.glDeleteProgram(program)
         }
@@ -129,8 +141,10 @@ class DesktopGl(private val width: Int, private val height: Int) : AutoCloseable
         val ids = IntArray(1)
         GLES30.glGenTextures(1, ids, 0)
         texture = ids[0]
+        image = screen?.let { HardwareScreen.bindTexture(it.buffer, texture) } ?: 0L
+        if (screen != null && image == 0L) android.util.Log.w("VirtolaDesktop", "Cannot sample the screen buffer; uploading")
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texture)
-        GLES30.glTexStorage2D(GLES30.GL_TEXTURE_2D, 1, GLES30.GL_RGBA8, width, height)
+        if (image == 0L) GLES30.glTexStorage2D(GLES30.GL_TEXTURE_2D, 1, GLES30.GL_RGBA8, width, height)
         for ((name, value) in listOf(
             GLES30.GL_TEXTURE_MIN_FILTER to GLES30.GL_LINEAR,
             GLES30.GL_TEXTURE_MAG_FILTER to GLES30.GL_LINEAR,

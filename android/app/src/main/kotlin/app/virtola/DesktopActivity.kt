@@ -47,6 +47,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var session: MachineRunner.Session
     private lateinit var socketFile: File
     private lateinit var fbFile: File
+    /** The screen in a hardware buffer, if the X server runs outside the machine. */
+    private var screen: HardwareScreen? = null
 
     @Volatile private var x: X11Client? = null
     @Volatile private var holder: SurfaceHolder? = null
@@ -75,6 +77,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         }
         socketFile = runner.xSocket(machineId, session)
         fbFile = runner.framebuffer(machineId, session)
+        screen = runner.screen(machineId)
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         surface = DesktopSurface(this).apply {
@@ -291,7 +294,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
 
     // --- Rendering ---------------------------------------------------------
 
-    private class Framebuffer(val width: Int, val height: Int, val pixels: ByteBuffer)
+    /** The screen's size and, from the framebuffer file, its pixels. */
+    private class Framebuffer(val width: Int, val height: Int, val pixels: ByteBuffer?)
 
     /** Maps the Xvfb framebuffer (XWD file: big-endian header, then BGRX pixels). */
     private fun mapFramebuffer(): Framebuffer? {
@@ -353,7 +357,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
                     break
                 }
                 // Xvfb and the session need a moment after the machine starts.
-                if (fb == null) fb = mapFramebuffer()
+                if (fb == null) fb = screen?.let { Framebuffer(it.width, it.height, null) } ?: mapFramebuffer()
                 if (x == null && socketFile.exists()) x = connectX()
                 val client = x
                 if (fb == null || client == null) {
@@ -396,7 +400,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
                 }
 
                 if (gl == null && canvas == null) {
-                    gl = runCatching { DesktopGl(fb.width, fb.height) }
+                    gl = runCatching { DesktopGl(fb.width, fb.height, screen) }
                         .onFailure { Log.w(TAG, "No OpenGL ES 3, drawing with a canvas", it) }
                         .getOrNull()
                     if (gl == null) canvas = CanvasRenderer(fb.width, fb.height)
@@ -416,15 +420,18 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
                             continue
                         }
                     }
-                    gl.upload(fb.pixels, area)
-                    frameStats.uploaded(area.width().toLong() * area.height())
+                    // A hardware buffer is the texture itself.
+                    if (gl.needsUpload) {
+                        (fb.pixels ?: screen?.read())?.let { gl.upload(it, area) }
+                        frameStats.uploaded(area.width().toLong() * area.height())
+                    }
                     gl.draw(dst)
                     frameStats.drawn()
                     val shown = gl.swap()
                     frameStats.swapped()
                     if (!shown) gl.detach()
                 } else {
-                    canvas?.draw(h, fb.pixels, area, dst)
+                    (fb.pixels ?: screen?.read())?.let { canvas?.draw(h, it, area, dst) }
                 }
             }
         } catch (e: Exception) {

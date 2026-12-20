@@ -92,13 +92,20 @@ class MachineRunner(
     fun preview(id: String): ByteArray? {
         if (running[id]?.locked == true) return null
         val s = session(id)
-        if (s != null) DesktopPreview.capture(framebuffer(id, s), machineDir(id))?.let { return it }
+        if (s != null) capturePreview(id, s)?.let { return it }
         return DesktopPreview.saved(machineDir(id)).takeIf { it.exists() }?.readBytes()
     }
 
     /** Unix socket of the machine's X server, as seen from Android. */
     fun xSocket(id: String, s: Session) =
         File(runtime.rootfsDir(id), "tmp/.X11-unix/X${s.display}")
+
+    /** The screen in a hardware buffer, if the X server runs outside the machine. */
+    fun screen(id: String): HardwareScreen? = running[id]?.xServer?.screen
+
+    private fun capturePreview(id: String, s: Session): ByteArray? =
+        screen(id)?.let { DesktopPreview.capture(it, machineDir(id)) }
+            ?: DesktopPreview.capture(framebuffer(id, s), machineDir(id))
 
     /** Xvfb framebuffer (XWD format), as seen from Android. */
     fun framebuffer(id: String, s: Session) =
@@ -263,7 +270,7 @@ class MachineRunner(
         val entry = running[id] ?: return
         entry.stopRequested = true
         // The last picture of the desktop stays in the machine list.
-        if (!entry.locked) runCatching { DesktopPreview.capture(framebuffer(id, entry.session), machineDir(id)) }
+        if (!entry.locked) runCatching { capturePreview(id, entry.session) }
         val root = processId(entry.process)
         if (root == null) {
             entry.process.destroy()

@@ -4,9 +4,12 @@
 #   libvirtola-camera.so  the phone's cameras as /dev/video0 and /dev/video1
 #   libvirtola-usb.so     USB devices shared from Android, for libusb
 #   libvirtola-gl.so      works around Mesa bugs with the phone's GPU
-# and the Android program the app runs for each serial port of a machine:
-#   libvirtola-serial.so  (an executable; Android only runs app files from
-#                          the library directory, named lib*.so)
+# and, for Android itself:
+#   libvirtola-serial.so  the program the app runs for each serial port of a
+#                         machine (an executable; Android only runs app files
+#                         from the library directory, named lib*.so)
+#   libvirtola-display.so the app's JNI library for the X screen in a
+#                         hardware buffer (HardwareScreen.kt)
 #
 # Needs the Android NDK (for clang and lld). The glibc and kernel headers
 # come from Debian packages matching the machine image, downloaded once
@@ -57,3 +60,9 @@ JNI=../android/app/src/main/jniLibs/arm64-v8a
     -o "$JNI/libvirtola-serial.so" serial/virtola-serial.c
 "$BIN/llvm-strip" "$JNI/libvirtola-serial.so"
 echo "Built $JNI/libvirtola-serial.so"
+
+"$BIN/aarch64-linux-android26-clang" -O2 -Wall -Wextra -Werror -fPIC -shared \
+    -Wl,-soname,libvirtola-display.so -Wl,-z,defs \
+    -o "$JNI/libvirtola-display.so" display/virtola-display.c -landroid -lnativewindow -lEGL -lGLESv2
+"$BIN/llvm-strip" "$JNI/libvirtola-display.so"
+echo "Built $JNI/libvirtola-display.so"

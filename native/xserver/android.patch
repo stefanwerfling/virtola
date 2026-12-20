@@ -566,6 +566,296 @@ diff -ruN a/glx/meson.build b/glx/meson.build
  
  libxserver_glx = []
  if build_glx
+diff -ruN a/hw/vfb/InitOutput.c b/hw/vfb/InitOutput.c
+--- a/hw/vfb/InitOutput.c	2026-11-10 15:44:45.000000000 +0100
++++ b/hw/vfb/InitOutput.c	2026-12-20 13:01:07.943228442 +0100
+@@ -55,6 +55,9 @@
+ #endif                          /* HAVE_MMAP */
+ #include <sys/stat.h>
+ #include <errno.h>
++#ifdef __ANDROID__
++#include "vfbahb.h"
++#endif
+ #ifndef WIN32
+ #include <sys/param.h>
+ #endif
+@@ -101,6 +104,11 @@
+ #ifdef HAS_SHM
+     int shmid;
+ #endif
++
++#ifdef __ANDROID__
++    void *ahb;                  /* AHardwareBuffer of the pixels, -ahb */
++    Bool ahbSent;
++#endif
+ } vfbScreenInfo, *vfbScreenInfoPtr;
+ 
+ static int vfbNumScreens;
+@@ -120,7 +128,10 @@
+ #ifdef HAVE_MMAP
+ static char *pfbdir = NULL;
+ #endif
+-typedef enum { NORMAL_MEMORY_FB, SHARED_MEMORY_FB, MMAPPED_FILE_FB } fbMemType;
++typedef enum { NORMAL_MEMORY_FB, SHARED_MEMORY_FB, MMAPPED_FILE_FB, AHB_FB } fbMemType;
++#ifdef __ANDROID__
++static char *ahbSocket = NULL;
++#endif
+ static fbMemType fbmemtype = NORMAL_MEMORY_FB;
+ static char needswap = 0;
+ static Bool Render = TRUE;
+@@ -188,6 +199,15 @@
+     case NORMAL_MEMORY_FB:
+         free(pvfb->pXWDHeader);
+         break;
++
++    case AHB_FB:
++#ifdef __ANDROID__
++        if (pvfb->ahb)
++            vfbAhbFree(pvfb->ahb);
++        pvfb->ahb = NULL;
++#endif
++        free(pvfb->pXWDHeader);
++        break;
+     }
+ }
+ 
+@@ -255,6 +275,9 @@
+ #ifdef HAS_SHM
+     ErrorF("-shmem                 put framebuffers in shared memory\n");
+ #endif
++#ifdef __ANDROID__
++    ErrorF("-ahb socket            put framebuffers in hardware buffers, sent to socket\n");
++#endif
+ }
+ 
+ int
+@@ -375,6 +398,15 @@
+     }
+ #endif
+ 
++#ifdef __ANDROID__
++    if (strcmp(argv[i], "-ahb") == 0) {         /* -ahb socket */
++        CHECK_FOR_REQUIRED_ARGUMENTS(1);
++        ahbSocket = argv[++i];
++        fbmemtype = AHB_FB;
++        return 2;
++    }
++#endif
++
+     return 0;
+ }
+ 
+@@ -618,6 +650,32 @@
+     case NORMAL_MEMORY_FB:
+         pvfb->pXWDHeader = (XWDFileHeader *) malloc(pvfb->sizeInBytes);
+         break;
++
++    case AHB_FB:
++#ifdef __ANDROID__
++        /* The XWD header and colormap stay in ordinary memory, the pixels
++           go to the buffer, with its line length. */
++        pvfb->pfbMemory = vfbAhbAllocate(pvfb->width, pvfb->height,
++                                         &pvfb->paddedBytesWidth, &pvfb->ahb);
++        if (!pvfb->pfbMemory)
++            return NULL;
++        pvfb->paddedWidth = pvfb->paddedBytesWidth / (pvfb->bitsPerPixel / 8);
++        pvfb->sizeInBytes = SIZEOF(XWDheader) + XWD_WINDOW_NAME_LEN +
++            pvfb->ncolors * SIZEOF(XWDColor);
++        pvfb->pXWDHeader = (XWDFileHeader *) calloc(1, pvfb->sizeInBytes);
++        if (!pvfb->pXWDHeader) {
++            vfbAhbFree(pvfb->ahb);
++            pvfb->ahb = NULL;
++            pvfb->pfbMemory = NULL;
++            return NULL;
++        }
++        pvfb->pXWDCmap = (XWDColor *) ((char *) pvfb->pXWDHeader
++                                       + SIZEOF(XWDheader) +
++                                       XWD_WINDOW_NAME_LEN);
++        return pvfb->pfbMemory;
++#else
++        break;
++#endif
+     }
+ 
+     if (pvfb->pXWDHeader) {
+@@ -869,12 +927,25 @@
+     if (dpiy == 0)
+         dpiy = 100;
+ 
++#ifdef __ANDROID__
++    /* After a reset, a hardware buffer keeps its own line length. */
++    if (!(fbmemtype == AHB_FB && pvfb->pfbMemory)) {
++#endif
+     pvfb->paddedBytesWidth = PixmapBytePad(pvfb->width, pvfb->depth);
+     pvfb->bitsPerPixel = vfbBitsPerPixel(pvfb->depth);
+     if (pvfb->bitsPerPixel >= 8)
+         pvfb->paddedWidth = pvfb->paddedBytesWidth / (pvfb->bitsPerPixel / 8);
+     else
+         pvfb->paddedWidth = pvfb->paddedBytesWidth * 8;
++#ifdef __ANDROID__
++    }
++#endif
++#ifdef __ANDROID__
++    if (fbmemtype == AHB_FB && pvfb->bitsPerPixel != 32) {
++        ErrorF("vfb: -ahb needs 24 or 32 bit pixels\n");
++        return FALSE;
++    }
++#endif
+     pbits = vfbAllocateFramebufferMemory(pvfb);
+     if (!pbits)
+         return FALSE;
+@@ -948,6 +1019,15 @@
+     pvfb->closeScreen = pScreen->CloseScreen;
+     pScreen->CloseScreen = vfbCloseScreen;
+ 
++#ifdef __ANDROID__
++    /* Once: the buffer outlives server resets. */
++    if (ret && fbmemtype == AHB_FB && !pvfb->ahbSent) {
++        if (!vfbAhbSend(pvfb->ahb, ahbSocket))
++            return FALSE;
++        pvfb->ahbSent = TRUE;
++    }
++#endif
++
+     return ret;
+ 
+ }                               /* end vfbScreenInit */
+diff -ruN a/hw/vfb/meson.build b/hw/vfb/meson.build
+--- a/hw/vfb/meson.build	2026-11-10 15:44:45.000000000 +0100
++++ b/hw/vfb/meson.build	2026-12-20 13:00:46.134355342 +0100
+@@ -1,6 +1,7 @@
+ srcs = [
+     'InitInput.c',
+     'InitOutput.c',
++    'vfbahb.c',
+     '../../mi/miinitext.c',
+     '../../mi/miinitext.h',
+ ]
+@@ -9,7 +10,11 @@
+     'Xvfb',
+     srcs,
+     include_directories: inc,
+-    dependencies: common_dep,
++    dependencies: [
++        common_dep,
++        # Android: the screen in a hardware buffer (vfbahb.c).
++        cc.find_library('nativewindow', required: host_machine.system() == 'android'),
++    ],
+     link_with: [
+         libxserver_main,
+         libxserver_fb,
+diff -ruN a/hw/vfb/vfbahb.c b/hw/vfb/vfbahb.c
+--- a/hw/vfb/vfbahb.c	1970-01-01 01:00:00.000000000 +0100
++++ b/hw/vfb/vfbahb.c	2026-12-20 12:58:59.760049073 +0100
+@@ -0,0 +1,92 @@
++/*
++ * Android: the screen in an AHardwareBuffer that the app showing it can
++ * sample on the GPU, instead of copying changed pixels into a texture.
++ *
++ * The buffer stays locked for the CPU for as long as the server runs: fb
++ * draws into it like into any other memory. It is handed to the app once,
++ * over the unix socket given with -ahb.
++ */
++#ifdef __ANDROID__
++
++#include <dix-config.h>
++
++#include <android/hardware_buffer.h>
++#include <errno.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++#include "os.h"
++#include "vfbahb.h"
++
++char *
++vfbAhbAllocate(int width, int height, int *bytesPerLine, void **handle)
++{
++    AHardwareBuffer_Desc desc = {
++        .width = width,
++        .height = height,
++        .layers = 1,
++        /* X's 32-bit pixels are BGRX in memory; the app swaps red and blue. */
++        .format = AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM,
++        .usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
++                 AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
++                 AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
++    };
++    AHardwareBuffer *buffer = NULL;
++    void *pixels = NULL;
++    int err;
++
++    if ((err = AHardwareBuffer_allocate(&desc, &buffer)) != 0) {
++        ErrorF("vfb: cannot allocate a %dx%d hardware buffer (%d)\n", width, height, err);
++        return NULL;
++    }
++    AHardwareBuffer_describe(buffer, &desc);
++    if ((err = AHardwareBuffer_lock(buffer,
++                                    AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
++                                    AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
++                                    -1, NULL, &pixels)) != 0) {
++        ErrorF("vfb: cannot lock the hardware buffer (%d)\n", err);
++        AHardwareBuffer_release(buffer);
++        return NULL;
++    }
++    *bytesPerLine = desc.stride * 4;
++    *handle = buffer;
++    return pixels;
++}
++
++Bool
++vfbAhbSend(void *handle, const char *path)
++{
++    struct sockaddr_un addr = { .sun_family = AF_UNIX };
++    int fd, err;
++
++    if (strlen(path) >= sizeof(addr.sun_path)) {
++        ErrorF("vfb: socket path too long: %s\n", path);
++        return FALSE;
++    }
++    strcpy(addr.sun_path, path);
++    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++    if (fd < 0 || connect(fd, (struct sockaddr *) &addr, sizeof(addr)) != 0) {
++        ErrorF("vfb: cannot connect to %s: %s\n", path, strerror(errno));
++        if (fd >= 0)
++            close(fd);
++        return FALSE;
++    }
++    err = AHardwareBuffer_sendHandleToUnixSocket(handle, fd);
++    close(fd);
++    if (err != 0) {
++        ErrorF("vfb: cannot send the hardware buffer (%d)\n", err);
++        return FALSE;
++    }
++    return TRUE;
++}
++
++void
++vfbAhbFree(void *handle)
++{
++    AHardwareBuffer_unlock(handle, NULL);
++    AHardwareBuffer_release(handle);
++}
++
++#endif
+diff -ruN a/hw/vfb/vfbahb.h b/hw/vfb/vfbahb.h
+--- a/hw/vfb/vfbahb.h	1970-01-01 01:00:00.000000000 +0100
++++ b/hw/vfb/vfbahb.h	2026-12-20 12:59:00.963040473 +0100
+@@ -0,0 +1,12 @@
++#ifndef VFBAHB_H
++#define VFBAHB_H
++
++#include "misc.h"
++
++/* Pixels of a new locked width x height buffer, or NULL; see vfbahb.c. */
++char *vfbAhbAllocate(int width, int height, int *bytesPerLine, void **handle);
++/* Hands the buffer to whoever listens on the unix socket at path. */
++Bool vfbAhbSend(void *handle, const char *path);
++void vfbAhbFree(void *handle);
++
++#endif
 diff -ruN a/include/meson.build b/include/meson.build
 --- a/include/meson.build	2026-11-10 15:44:45.000000000 +0100
 +++ b/include/meson.build	2026-12-20 01:13:32.716069296 +0100

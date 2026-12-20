@@ -20,12 +20,19 @@ import java.util.concurrent.TimeUnit
  *
  * Keyboard maps are compiled by the machine's xkbcomp, through a wrapper
  * that runs it in proot.
+ *
+ * The screen is a hardware buffer ([screen]) that DesktopGl samples
+ * directly; if that is not possible, it is the framebuffer file as before.
  */
 class XServer private constructor(
     private val process: Process,
     private val pid: Int?,
 ) : Closeable {
     @Volatile private var closing = false
+
+    /** The server's screen; null if it is in the framebuffer file. */
+    var screen: HardwareScreen? = null
+        private set
 
     val isAlive get() = process.isAlive
 
@@ -98,6 +105,14 @@ class XServer private constructor(
                 ),
             )
 
+            // The server sends its screen here right after it starts.
+            val screenSocket = File(tmp, "screen").path
+            val listener = runCatching { HardwareScreen.listen(screenSocket) }
+                .onFailure { Log.w(TAG, "No hardware buffers for the screen", it) }
+                .getOrNull()
+                ?.takeIf { it >= 0 || run { Log.w(TAG, "Cannot listen at $screenSocket ($it)"); false } }
+            val screenArgs = if (listener != null) listOf("-ahb", screenSocket) else listOf("-fbdir", fbDir.path)
+
             val process = ProcessBuilder(
                 binary(context).path, ":$d",
                 "-screen", "0", "${session.width}x${session.height}x24",
@@ -106,7 +121,7 @@ class XServer private constructor(
                 "-nolock",
                 "-nolisten", "tcp",
                 "-xkbdir", xkbDir.path,
-                "-fbdir", fbDir.path,
+                *screenArgs.toTypedArray(),
                 "+extension", "RANDR",
             ).redirectErrorStream(true)
                 .redirectOutput(ProcessBuilder.Redirect.appendTo(log))
@@ -123,12 +138,26 @@ class XServer private constructor(
             val server = XServer(process, processId(process))
 
             val deadline = SystemClock.elapsedRealtime() + START_TIMEOUT_MS
-            while (!socket.exists()) {
-                if (!process.isAlive || SystemClock.elapsedRealtime() > deadline) {
-                    Log.w(TAG, "The X server of $id did not start; the machine runs its own")
-                    server.close()
-                    return null
+            fun fail(): XServer? {
+                Log.w(TAG, "The X server of $id did not start; the machine runs its own")
+                server.close()
+                return null
+            }
+            if (listener != null) {
+                try {
+                    var buffer: android.hardware.HardwareBuffer? = null
+                    while (buffer == null) {
+                        if (!process.isAlive || SystemClock.elapsedRealtime() > deadline) return fail()
+                        buffer = HardwareScreen.accept(listener, 100)
+                    }
+                    server.screen = HardwareScreen(buffer)
+                } finally {
+                    HardwareScreen.close(listener)
+                    File(screenSocket).delete()
                 }
+            }
+            while (!socket.exists()) {
+                if (!process.isAlive || SystemClock.elapsedRealtime() > deadline) return fail()
                 Thread.sleep(20)
             }
             Thread {
