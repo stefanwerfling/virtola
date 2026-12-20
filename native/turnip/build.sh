@@ -124,7 +124,8 @@ patch -d "$SRC" -p1 < "$OLDPWD/bo-reuse.patch"
 # backend refused outright; now it just finds no displays.
 patch -d "$SRC" -p1 < "$OLDPWD/kgsl-display.patch"
 # Kernels before 6.0 cannot attach the render fence to a dma-buf, and KGSL
-# Turnip has no other implicit sync: WSI waits for the GPU before presenting.
+# Turnip has no other implicit sync: WSI waits for the GPU before presenting,
+# in X11's present thread so the app can already record the next frame.
 patch -d "$SRC" -p1 < "$OLDPWD/wsi-wait-gpu.patch"
 
 FLAGS="'--target=aarch64-linux-gnu', '--sysroot=$SYSROOT'"

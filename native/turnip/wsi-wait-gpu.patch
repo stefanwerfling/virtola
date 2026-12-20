@@ -1,6 +1,6 @@
 --- a/src/vulkan/wsi/wsi_common.c
 +++ b/src/vulkan/wsi/wsi_common.c
-@@ -1555,7 +1555,14 @@
+@@ -1555,7 +1555,17 @@
  #endif
        }
  
@@ -8,11 +8,56 @@
 +      /* Virtola: without explicit sync, and with neither dma-buf sync files
 +       * (Linux < 6.0) nor a driver that ties a sync to the memory (Turnip
 +       * on KGSL), nothing would keep the X server from reading the image
-+       * while the GPU still renders it: wait like the software path does.
++       * while the GPU still renders it: wait like the software path does,
++       * or let the backend's present thread wait so the app can go on.
 +       */
++      swapchain->wait_for_gpu =
++         !wsi->sw && !explicit_sync && !has_signal_dma_buf &&
++         !vk_device_from_handle(device)->create_sync_for_memory;
 +      if (wsi->sw ||
-+          (!explicit_sync && !has_signal_dma_buf &&
-+           !vk_device_from_handle(device)->create_sync_for_memory))
++          (swapchain->wait_for_gpu && !swapchain->present_waits_for_gpu))
           wsi->WaitForFences(device, 1, &swapchain->fences[image_index], true, ~0ull);
  
        const VkPresentRegionKHR *region = NULL;
+--- a/src/vulkan/wsi/wsi_common_private.h
++++ b/src/vulkan/wsi/wsi_common_private.h
+@@ -207,6 +207,15 @@
+ 
+    bool capture_key_pressed;
+ 
++   /* Virtola: nothing ties the GPU's work to the image (see wsi_common.c),
++    * so the image must be idle before the X server reads it.
++    * wait_for_gpu: set at each present when that is so.
++    * present_waits_for_gpu: set by a backend whose present thread then
++    * waits on the image's fence itself, so the app does not have to.
++    */
++   bool wait_for_gpu;
++   bool present_waits_for_gpu;
++
+    /* Command pools, one per queue family */
+    VkCommandPool *cmd_pools;
+ 
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -2179,8 +2179,9 @@
+ 
+       VkPresentModeKHR present_mode = chain->images[image_index].present_mode;
+ 
+-      if (x11_needs_wait_for_fences(chain->base.wsi, wsi_conn,
+-                                    present_mode) &&
++      if ((chain->base.wait_for_gpu ||
++           x11_needs_wait_for_fences(chain->base.wsi, wsi_conn,
++                                     present_mode)) &&
+           /* not necessary with explicit sync */
+           !chain->base.image_info.explicit_sync) {
+          MESA_TRACE_SCOPE("wait fence");
+@@ -3008,6 +3009,9 @@
+          wsi_queue_push(&chain->acquire_queue, i);
+    }
+ 
++   /* Virtola: the queue manager waits for the GPU when needed. */
++   chain->base.present_waits_for_gpu = true;
++
+    ret = thrd_create(&chain->queue_manager,
+                      x11_manage_present_queue, chain);
+    if (ret != thrd_success)
