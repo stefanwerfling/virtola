@@ -1,0 +1,18 @@
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -1555,7 +1555,14 @@
+ #endif
+       }
+ 
+-      if (wsi->sw)
++      /* Virtola: without explicit sync, and with neither dma-buf sync files
++       * (Linux < 6.0) nor a driver that ties a sync to the memory (Turnip
++       * on KGSL), nothing would keep the X server from reading the image
++       * while the GPU still renders it: wait like the software path does.
++       */
++      if (wsi->sw ||
++          (!explicit_sync && !has_signal_dma_buf &&
++           !vk_device_from_handle(device)->create_sync_for_memory))
+          wsi->WaitForFences(device, 1, &swapchain->fences[image_index], true, ~0ull);
+ 
+       const VkPresentRegionKHR *region = NULL;

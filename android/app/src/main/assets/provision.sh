@@ -56,6 +56,21 @@ chmod 440 "/etc/sudoers.d/$USER_NAME"
 step "Installing the desktop"
 $APT install cinnamon-core nemo xfce4-terminal firefox-esr xvfb
 
+# Mesa from backports: Cinnamon's compositor (Zink) in Debian 13's Mesa 25.0
+# leaks a file descriptor per frame on kernels without dma-buf sync files
+# (Android phones run 5.15 and older), until windows can no longer be shown.
+# Every installed package built from Mesa moves along, as they need the same
+# version; installed from backports, they keep their updates from there.
+step "Installing newer graphics drivers"
+. /etc/os-release
+echo "deb http://deb.debian.org/debian ${VERSION_CODENAME}-backports main" \
+    > /etc/apt/sources.list.d/virtola-backports.list
+apt-get $NET update
+MESA_PKGS="$(dpkg-query -W -f '${db:Status-Status} ${Package} ${source:Package}\n' |
+    awk '$1 == "installed" && $3 == "mesa" { print $2 }')"
+# shellcheck disable=SC2086 # one word per package
+[ -z "$MESA_PKGS" ] || $APT install -t "${VERSION_CODENAME}-backports" $MESA_PKGS
+
 # Machines set up with Virtola 0.1 used VNC; the display now goes through Xvfb.
 $APT purge tigervnc-standalone-server tigervnc-tools novnc python3-websockify \
     2>/dev/null || true

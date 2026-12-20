@@ -357,7 +357,7 @@ class MachineInstaller(
             locale?.takeIf { Regex("[a-z]{2,3}_[A-Z]{2}\\.UTF-8").matches(it) }
 
         /** Bump when provisioning changes; older machines are set up again. */
-        const val SETUP_VERSION = "6"
+        const val SETUP_VERSION = "7"
         const val DESKTOP_USER = "dev"
         private const val PROVISION_SCRIPT = "/usr/local/lib/virtola/provision.sh"
         private val ID_PATTERN = Regex("^[A-Za-z0-9_-]{1,64}$")

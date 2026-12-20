@@ -1,0 +1,20 @@
+--- a/src/xshmfence_futex.h
++++ b/src/xshmfence_futex.h
+@@ -48,7 +48,7 @@
+ #else
+ 
+ #include <stdint.h>
+-#include <values.h>
++#include <limits.h> /* Android: no values.h */
+ #include <linux/futex.h>
+ #include <sys/time.h>
+ #include <sys/syscall.h>
+@@ -63,7 +63,7 @@
+ }
+ 
+ static inline int futex_wake(int32_t *addr) {
+-	return sys_futex(addr, FUTEX_WAKE, MAXINT, NULL, NULL, 0);
++	return sys_futex(addr, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
+ }
+ 
+ static inline int futex_wait(int32_t *addr, int32_t value) {

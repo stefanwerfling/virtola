@@ -49,14 +49,28 @@ object GpuBridge {
         // Without DRI3, GLX only takes Zink when told it may present
         // without it; otherwise it falls back to drawing nothing.
         "LIBGL_KOPPER_DRI2" to "1",
-        // Present by copying, as Xvfb cannot take GPU buffers.
-        "MESA_VK_WSI_DEBUG" to "sw",
         // Only Turnip: Debian's own freedreno driver knows no KGSL.
         "VK_ICD_FILENAMES" to TURNIP_ICD,
     )
 
+    /** Added to [TURNIP_ENV] for an X server without DRI3 (Xvfb in the machine). */
+    private val COPY_PRESENT_ENV = mapOf(
+        // Present by copying, as that server cannot take GPU buffers.
+        "MESA_VK_WSI_DEBUG" to "sw",
+    )
+
     /** The way a machine reaches the GPU; closing it ends what it started. */
-    class Gpu(val env: Map<String, String>, private val onClose: () -> Unit = {}) : Closeable {
+    class Gpu(
+        private val baseEnv: Map<String, String>,
+        private val copyPresentEnv: Map<String, String> = emptyMap(),
+        private val onClose: () -> Unit = {},
+    ) : Closeable {
+        /**
+         * Environment for the machine; [dri3] if its X server takes GPU
+         * buffers (XServer), so frames need not be copied through the socket.
+         */
+        fun env(dri3: Boolean) = if (dri3) baseEnv else baseEnv + copyPresentEnv
+
         override fun close() = onClose()
     }
 
@@ -65,7 +79,7 @@ object GpuBridge {
      * the machine then draws on the CPU.
      */
     fun start(context: Context, id: String, rootfs: File): Gpu? =
-        if (canUseTurnip(rootfs)) Gpu(TURNIP_ENV).also { Log.i(TAG, "$id uses Zink on Turnip") }
+        if (canUseTurnip(rootfs)) Gpu(TURNIP_ENV, COPY_PRESENT_ENV).also { Log.i(TAG, "$id uses Zink on Turnip") }
         else startVirgl(context, id, rootfs)
 
     private fun canUseTurnip(rootfs: File): Boolean {

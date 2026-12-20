@@ -8,9 +8,12 @@
 # xtrans, libXau, libfontenc, libXfont2 (without FreeType: the server only
 # needs its built-in fonts; clients render their own text), pixman, and
 # sha1/ (SHA-1 for xorg-server's "libsha1" choice). Of libxkbfile only the
-# headers: the server uses none of its functions. android.patch and
-# xtrans-android.patch adapt them to Android (no /tmp, no /bin/sh, no
-# xkbcomp next to the server); see there.
+# headers: the server uses none of its functions. For DRI3 (GPU clients
+# hand over their buffers instead of copying them through the socket):
+# libxshmfence, and libdrm's headers only. android.patch,
+# xtrans-android.patch and xshmfence-android.patch adapt them to Android
+# (no /tmp, no /bin/sh, no xkbcomp next to the server, no values.h); see
+# there.
 #
 # Installs into the app's native libraries (Android only runs app files from
 # there, named lib*.so):
@@ -47,6 +50,10 @@ XFONT2=2.0.10
 XFONT2_SHA=cef1f4ad9cd69f439bb1ac484bdc8f9d7f8e70215b92d8ca86b96e31513e5f9c
 XKBFILE=1.2.0
 XKBFILE_SHA=7f71884e5faf56fb0e823f3848599cf9b5a9afce51c90982baeb64f635233ebf
+XSHMFENCE=1.3.3
+XSHMFENCE_SHA=d4a4df096aba96fea02c029ee3a44e11a47eb7f7213c1a729be83e85ec3fde10
+LIBDRM=2.4.125
+LIBDRM_SHA=d4bae92797a50f81a93524762e0410a49cd84cfa0f997795bc0172ac8fb1d96a
 PIXMAN=0.46.4
 PIXMAN_SHA=d09c44ebc3bd5bee7021c79f922fe8fb2fb57f7320f55e97ff9914d2346a591c
 # Only for its GL headers (GLX in the server); the same release as ../turnip.
@@ -77,6 +84,8 @@ fetch "$X/lib/libXau-$XAU.tar.xz" "libXau-$XAU.tar.xz" "$XAU_SHA"
 fetch "$X/lib/libfontenc-$FONTENC.tar.xz" "libfontenc-$FONTENC.tar.xz" "$FONTENC_SHA"
 fetch "$X/lib/libXfont2-$XFONT2.tar.xz" "libXfont2-$XFONT2.tar.xz" "$XFONT2_SHA"
 fetch "$X/lib/libxkbfile-$XKBFILE.tar.xz" "libxkbfile-$XKBFILE.tar.xz" "$XKBFILE_SHA"
+fetch "$X/lib/libxshmfence-$XSHMFENCE.tar.xz" "libxshmfence-$XSHMFENCE.tar.xz" "$XSHMFENCE_SHA"
+fetch "https://dri.freedesktop.org/libdrm/libdrm-$LIBDRM.tar.xz" "libdrm-$LIBDRM.tar.xz" "$LIBDRM_SHA"
 fetch "https://cairographics.org/releases/pixman-$PIXMAN.tar.gz" "pixman-$PIXMAN.tar.gz" "$PIXMAN_SHA"
 fetch "https://archive.mesa3d.org/mesa-$MESA.tar.xz" "mesa-$MESA.tar.xz" "$MESA_SHA"
 
@@ -152,6 +161,23 @@ Version: $XKBFILE
 Cflags: -I$PREFIX/include
 EOF
 
+# Fences in shared memory, which DRI3 clients and the server both signal.
+XSHMFENCE_SRC=$(unpack "libxshmfence-$XSHMFENCE.tar.xz")
+patch -d "$XSHMFENCE_SRC" -p1 < xshmfence-android.patch
+autotools_build "$XSHMFENCE_SRC"
+
+# DRI3 needs libdrm's headers only (formats and modifiers of buffers): there
+# is no DRM device to talk to (android.patch: hw/vfb/vfbdri3.c).
+LIBDRM_SRC=$(unpack "libdrm-$LIBDRM.tar.xz")
+mkdir -p "$PREFIX/include/libdrm"
+cp "$LIBDRM_SRC"/include/drm/*.h "$PREFIX/include/libdrm/"
+cat > "$PREFIX/lib/pkgconfig/libdrm.pc" <<EOF
+Name: libdrm
+Description: libdrm's headers only
+Version: $LIBDRM
+Cflags: -I$PREFIX/include/libdrm
+EOF
+
 # GLX needs GL's headers only: clients render with their own driver, so the
 # server has none (android.patch: glx/glxdirect.c).
 rm -rf "$WORK/mesa-$MESA"
@@ -180,7 +206,7 @@ SRC=$(unpack "xorg-server-$XSERVER.tar.xz")
 patch -d "$SRC" -p1 < android.patch
 meson_build "$SRC" \
     -Dxvfb=true -Dxorg=false -Dxephyr=false -Dxnest=false -Dxwin=false \
-    -Dglamor=false -Dglx=true -Ddri1=false -Ddri2=false -Ddri3=false -Ddrm=false \
+    -Dglamor=false -Dglx=true -Ddri1=false -Ddri2=false -Ddri3=true -Ddrm=false \
     -Dudev=false -Dudev_kms=false -Dhal=false -Dsystemd_logind=false \
     -Dxdmcp=false -Dxdm-auth-1=false -Dsecure-rpc=false -Dxselinux=false \
     -Dlisten_tcp=false -Dlisten_local=false -Dlisten_unix=true \

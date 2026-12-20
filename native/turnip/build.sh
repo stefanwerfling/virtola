@@ -4,8 +4,8 @@
 # does. Debian's Turnip only knows the Linux kernel's msm driver, which
 # phones do not have. With Mesa's Zink (already in Debian) on top, OpenGL in
 # the machine runs on the GPU directly instead of through the virgl server.
-# Two changes to Mesa, wsi-sw-damage.patch and bo-reuse.patch: see there
-# and below.
+# Four changes to Mesa, wsi-sw-damage.patch, bo-reuse.patch,
+# kgsl-display.patch and wsi-wait-gpu.patch: see there and below.
 #
 # Installs into the guest files the app copies into every machine:
 #   usr/local/lib/virtola/libvulkan_virtola_turnip.so
@@ -120,6 +120,12 @@ patch -d "$SRC" -p1 < "$OLDPWD/wsi-sw-damage.patch"
 # Keep freed memory for a moment and hand it out again: Debian's Zink
 # allocates and frees two 4 MiB buffers per WebGL frame, past its own cache.
 patch -d "$SRC" -p1 < "$OLDPWD/bo-reuse.patch"
+# With libdrm (see below) Turnip offers VK_KHR_display, which its KGSL
+# backend refused outright; now it just finds no displays.
+patch -d "$SRC" -p1 < "$OLDPWD/kgsl-display.patch"
+# Kernels before 6.0 cannot attach the render fence to a dma-buf, and KGSL
+# Turnip has no other implicit sync: WSI waits for the GPU before presenting.
+patch -d "$SRC" -p1 < "$OLDPWD/wsi-wait-gpu.patch"
 
 FLAGS="'--target=aarch64-linux-gnu', '--sysroot=$SYSROOT'"
 cat > debian-arm64.ini <<INI
@@ -145,9 +151,12 @@ cpu = 'armv8'
 endian = 'little'
 INI
 
+# msm next to kgsl: with kgsl alone, Mesa leaves out libdrm and with it
+# the DRI3 half of its X11 WSI, so Vulkan could only present by copying.
+# Machines have libdrm; at run time Turnip still finds only KGSL.
 $MESON_CMD setup "$SRC/build" "$SRC" --cross-file debian-arm64.ini \
     -Dbuildtype=release -Db_ndebug=true \
-    -Dplatforms=x11 -Dvulkan-drivers=freedreno -Dfreedreno-kmds=kgsl \
+    -Dplatforms=x11 -Dvulkan-drivers=freedreno -Dfreedreno-kmds=kgsl,msm \
     -Dgallium-drivers= -Dopengl=false -Dglx=disabled -Degl=disabled -Dgbm=disabled \
     -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dvalgrind=disabled \
     -Dlibunwind=disabled -Dlmsensors=disabled -Dzstd=disabled -Dexpat=disabled \

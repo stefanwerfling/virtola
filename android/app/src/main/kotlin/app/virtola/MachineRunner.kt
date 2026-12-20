@@ -197,7 +197,7 @@ class MachineRunner(
                     "VIRTOLA_LOCALE" to (locale ?: MachineInstaller.androidLocale()),
                     // The time zone always follows the phone's.
                     "VIRTOLA_TZ" to java.util.TimeZone.getDefault().id,
-                ) + FIREFOX_ENV + (gpu?.env ?: emptyMap()) + (if (xServer != null) XServer.BOOT_ENV else emptyMap()),
+                ) + FIREFOX_ENV + (gpu?.env(dri3 = xServer != null) ?: emptyMap()) + (if (xServer != null) XServer.BOOT_ENV else emptyMap()),
             ).also { started = it }
             val outbox = FileTransfer.watchOutbox(context, runtime.rootfsDir(id))
             opened += java.io.Closeable { outbox.stopWatching() }
