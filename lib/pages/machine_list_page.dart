@@ -476,6 +476,7 @@ class MachineListPage extends StatelessWidget {
                       machine: m,
                       status: controller.statusOf(m),
                       installed: controller.isInstalled(m),
+                      outdated: controller.isOutdated(m),
                       error: controller.errorOf(m),
                       stats: controller.statsOf(m),
                       diskMb: controller.diskMbOf(m),
@@ -508,6 +509,7 @@ class _MachineCard extends StatelessWidget {
     required this.machine,
     required this.status,
     required this.installed,
+    this.outdated = false,
     required this.error,
     required this.install,
     required this.loadSetupLog,
@@ -527,6 +529,9 @@ class _MachineCard extends StatelessWidget {
   final Machine machine;
   final MachineStatus status;
   final bool installed;
+
+  /// Set up by an older version of Virtola; setting it up again updates it.
+  final bool outdated;
   final String? error;
   final InstallProgress? install;
   final Future<String?> Function() loadSetupLog;
@@ -562,6 +567,10 @@ class _MachineCard extends StatelessWidget {
       _ when installFailed => (
         'Setup failed: ${install!.message ?? 'unknown error'}',
         theme.colorScheme.error,
+      ),
+      _ when !installed && outdated => (
+        'Update needed',
+        theme.colorScheme.tertiary,
       ),
       _ when !installed => ('Not set up', theme.colorScheme.outline),
       MachineStatus.stopped => ('Stopped', theme.colorScheme.outline),
@@ -655,8 +664,8 @@ class _MachineCard extends StatelessWidget {
         else
           FilledButton.icon(
             onPressed: busy ? null : onInstall,
-            icon: const Icon(Icons.download),
-            label: const Text('Set up'),
+            icon: Icon(outdated ? Icons.system_update_alt : Icons.download),
+            label: Text(outdated ? 'Update' : 'Set up'),
           ),
       ],
     );

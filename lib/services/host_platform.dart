@@ -261,6 +261,17 @@ class HostPlatform {
     }
   }
 
+  /// Ids of machines set up by an older version of Virtola: setting them up
+  /// again brings them up to date.
+  Future<Set<String>> outdatedIds() async {
+    try {
+      final ids = await _channel.invokeListMethod<String>('outdatedIds');
+      return {...?ids};
+    } on MissingPluginException {
+      return {};
+    }
+  }
+
   /// Starts downloading and setting up the machine in the background.
   Future<void> install(Machine machine) => _channel.invokeMethod('install', {
     'id': machine.id,

@@ -70,6 +70,7 @@ class MainActivity : FlutterActivity() {
                     result.success(opened)
                 }
                 "installedIds" -> result.success(installer.installedIds())
+                "outdatedIds" -> result.success(installer.outdatedIds())
                 "install" -> {
                     val id = call.argument<String>("id")!!
                     runCatching { MachineInstaller.validateId(id) }

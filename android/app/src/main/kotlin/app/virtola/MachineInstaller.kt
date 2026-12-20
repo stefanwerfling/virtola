@@ -71,6 +71,13 @@ class MachineInstaller(
             ?.filter { isInstalled(it) }
             .orEmpty()
 
+    /** Set up with an older setup version: setting it up again updates it. */
+    fun outdatedIds(): List<String> =
+        File(context.filesDir, "machines").listFiles()
+            ?.map { it.name }
+            ?.filter { installedMarker(it).exists() && !isInstalled(it) }
+            .orEmpty()
+
     /** Starts installing in the background. Returns false if already running. */
     /** Sets up machine [id]; [locale] is Linux's language, null for the phone's. */
     fun install(id: String, locale: String? = null): Boolean {

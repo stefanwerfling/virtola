@@ -19,6 +19,7 @@ class MachineController extends ChangeNotifier {
   List<Machine> _machines = [];
   final Map<String, MachineStatus> _status = {};
   Set<String> _installed = {};
+  Set<String> _outdated = {};
   final Map<String, InstallProgress> _install = {};
   final Map<String, String> _errors = {};
   StreamSubscription<(String, InstallProgress)>? _events;
@@ -52,6 +53,9 @@ class MachineController extends ChangeNotifier {
   MachineStatus statusOf(Machine m) => _status[m.id] ?? MachineStatus.stopped;
 
   bool isInstalled(Machine m) => _installed.contains(m.id);
+
+  /// Set up by an older version of Virtola; [install] updates it.
+  bool isOutdated(Machine m) => _outdated.contains(m.id);
 
   /// Desktop session of a running machine.
   DesktopSession? sessionOf(Machine m) => _sessions[m.id];
@@ -90,6 +94,7 @@ class MachineController extends ChangeNotifier {
     hostInfo = await _host.hostInfo();
     _machines = await _repository.loadAll();
     _installed = await _host.installedIds();
+    _outdated = await _host.outdatedIds();
     for (final MapEntry(key: id, value: session)
         in (await _host.sessions()).entries) {
       _status[id] = MachineStatus.running;
@@ -329,6 +334,7 @@ class MachineController extends ChangeNotifier {
     if (progress.phase == InstallPhase.done) {
       _install.remove(id);
       _installed.add(id);
+      _outdated.remove(id);
       unawaited(_host.refreshDisk([id]));
     } else {
       _install[id] = progress;
@@ -413,6 +419,7 @@ class MachineController extends ChangeNotifier {
     _status.remove(machine.id);
     _install.remove(machine.id);
     _installed.remove(machine.id);
+    _outdated.remove(machine.id);
     _stats.remove(machine.id);
     _diskMb.remove(machine.id);
     _previews.remove(machine.id);

@@ -322,6 +322,34 @@ void main() {
     controller.dispose();
   });
 
+  testWidgets('A machine from an older setup offers an update', (tester) async {
+    tester.view.physicalSize = const Size(1600, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final m = sample.copyWith(backend: MachineBackend.container);
+    final host = _FakeHost()..outdated = {m.id};
+    final repo = _MemoryRepository();
+    await repo.saveAll([m]);
+    final controller = MachineController(repository: repo, host: host);
+    await controller.load();
+    await tester.pumpWidget(VirtolaApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Update needed'), findsOneWidget);
+    expect(find.text('Not set up'), findsNothing);
+    await tester.tap(find.text('Update'));
+    // Not pumpAndSettle: the setup's progress indicator keeps animating.
+    await tester.pump();
+    expect(host.installCalls, [m.id]);
+
+    host.events.add((m.id, const InstallProgress(InstallPhase.done)));
+    await tester.pumpAndSettle();
+    expect(find.text('Update needed'), findsNothing);
+    expect(find.text('Start'), findsOneWidget);
+    controller.dispose();
+  });
+
   testWidgets('Usage over the limit is marked', (tester) async {
     tester.view.physicalSize = const Size(1600, 1000);
     tester.view.devicePixelRatio = 1;
@@ -438,6 +466,11 @@ class _FakeHost extends HostPlatform {
 
   @override
   Future<Set<String>> installedIds() async => installed;
+
+  Set<String> outdated = {};
+
+  @override
+  Future<Set<String>> outdatedIds() async => outdated;
 
   @override
   Future<Map<String, DesktopSession>> sessions() async => {};
