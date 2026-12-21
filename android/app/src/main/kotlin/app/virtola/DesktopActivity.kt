@@ -391,16 +391,22 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
                 lastFrame = System.currentTimeMillis()
                 frameStats.frameStarted()
 
-                // Subtract first (it waits for the server): whatever changes
-                // afterwards raises a new event, so nothing is missed.
-                client.damageSubtract()
-                frameStats.synced()
+                // Take the reported changes, then subtract (it waits for the
+                // server): whatever changes afterwards raises a new event, so
+                // nothing is missed. In this order: an event that arrives while
+                // the subtract is on its way (the server may send one between
+                // the subtract and the reply it waits for) marks the next frame
+                // instead of being cleared with this one. Cleared, the server's
+                // damage would stay outstanding and, as it only reports a
+                // growing area, the picture would freeze.
                 synchronized(lock) {
                     dirty = false
                     area.set(changed)
                     changed.setEmpty()
                     if (!client.reportsDamage) area.set(0, 0, fb.width, fb.height)
                 }
+                client.damageSubtract()
+                frameStats.synced()
 
                 if (gl == null && canvas == null) {
                     gl = runCatching { DesktopGl(fb.width, fb.height, screen) }
