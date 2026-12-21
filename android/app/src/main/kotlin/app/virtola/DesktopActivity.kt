@@ -69,6 +69,9 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Volume keys set the media volume the machine's sound plays at,
+        // also while it is silent (otherwise they would set the ringer).
+        volumeControlStream = android.media.AudioManager.STREAM_MUSIC
         machineId = intent.getStringExtra(EXTRA_MACHINE) ?: return finish()
         val runner = Virtola.runner(this)
         session = runner.session(machineId) ?: run {
@@ -886,6 +889,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         if (e.keyCode == KeyEvent.KEYCODE_BACK && e.isFromSource(InputDevice.SOURCE_MOUSE)) return true
         // The system back key/gesture leaves the desktop; the machine keeps running.
         if (e.keyCode == KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(e)
+        // The phone's volume keys change the volume the machine plays at.
+        if (e.keyCode in VOLUME_KEYS) return super.dispatchKeyEvent(e)
         if (shielded) return true
         val client = x ?: return true
         val down = e.action == KeyEvent.ACTION_DOWN
@@ -946,6 +951,10 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     }
 
     companion object {
+        private val VOLUME_KEYS = setOf(
+            KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN, KeyEvent.KEYCODE_VOLUME_MUTE,
+        )
+
         const val EXTRA_MACHINE = "machine"
         const val EXTRA_LOCKED = "locked"
         /** Ask to unlock a locked machine before showing it. */
