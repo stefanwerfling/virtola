@@ -59,17 +59,27 @@ object GpuBridge {
         "MESA_VK_WSI_DEBUG" to "sw",
     )
 
+    /** Added to [TURNIP_ENV] for an X server with DRI3 (XServer in the app). */
+    private val DRI3_ENV = mapOf(
+        // Firefox draws pages on the CPU unless told otherwise. On the GPU a
+        // VP9 video at 720p takes ~100 % CPU instead of ~135 % (S23); without
+        // DRI3 every frame is copied back and the GPU is slower than the CPU.
+        "MOZ_ACCELERATED" to "1",
+        "MOZ_WEBRENDER" to "1",
+    )
+
     /** The way a machine reaches the GPU; closing it ends what it started. */
     class Gpu(
         private val baseEnv: Map<String, String>,
         private val copyPresentEnv: Map<String, String> = emptyMap(),
+        private val dri3Env: Map<String, String> = emptyMap(),
         private val onClose: () -> Unit = {},
     ) : Closeable {
         /**
          * Environment for the machine; [dri3] if its X server takes GPU
          * buffers (XServer), so frames need not be copied through the socket.
          */
-        fun env(dri3: Boolean) = if (dri3) baseEnv else baseEnv + copyPresentEnv
+        fun env(dri3: Boolean) = baseEnv + if (dri3) dri3Env else copyPresentEnv
 
         override fun close() = onClose()
     }
@@ -79,7 +89,7 @@ object GpuBridge {
      * the machine then draws on the CPU.
      */
     fun start(context: Context, id: String, rootfs: File): Gpu? =
-        if (canUseTurnip(rootfs)) Gpu(TURNIP_ENV, COPY_PRESENT_ENV).also { Log.i(TAG, "$id uses Zink on Turnip") }
+        if (canUseTurnip(rootfs)) Gpu(TURNIP_ENV, COPY_PRESENT_ENV, DRI3_ENV).also { Log.i(TAG, "$id uses Zink on Turnip") }
         else startVirgl(context, id, rootfs)
 
     private fun canUseTurnip(rootfs: File): Boolean {
