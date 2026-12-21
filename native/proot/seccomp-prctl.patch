@@ -1,0 +1,100 @@
+diff -ruN a/src/syscall/seccomp.c b/src/syscall/seccomp.c
+--- a/src/syscall/seccomp.c
++++ b/src/syscall/seccomp.c
+@@ -142,36 +142,59 @@
+ };
+ #define NB_TRACED_IOCTLS (sizeof(traced_ioctls) / sizeof(traced_ioctls[0]))
+ 
+-#define LENGTH_TRACE_IOCTL (NB_TRACED_IOCTLS + 4)
++#ifndef PR_GET_AUXV
++#define PR_GET_AUXV 0x41555856
++#endif
++
++/* The prctl(2) options PRoot handles, see translate_syscall_enter(),
++ * translate_syscall_exit() and fake_id0.  Programs name every thread
++ * they start with PR_SET_NAME, which runs without stopping them.  */
++static const uint32_t traced_prctls[] = {
++	PR_SET_DUMPABLE,
++	PR_SET_KEEPCAPS,
++	PR_SET_SECCOMP,
++	PR_SET_NO_NEW_PRIVS,
++	PR_GET_NO_NEW_PRIVS,
++	PR_GET_AUXV,
++};
++#define NB_TRACED_PRCTLS (sizeof(traced_prctls) / sizeof(traced_prctls[0]))
++
++#define LENGTH_TRACE_ARG(nb_values) ((nb_values) + 4)
+ 
+-static int add_trace_ioctl(struct sock_fprog *program, word_t syscall, int flag)
++/* Traces @syscall only if its argument @arg (its low 32 bits, as the
++ * kernel reads ioctl requests and prctl options) is one of @values.  */
++static int add_trace_arg(struct sock_fprog *program, word_t syscall, int flag,
++			 int arg, const uint32_t *values, size_t nb_values)
+ {
+-	const size_t request_offset = offsetof(struct seccomp_data, args[1]);
+-	struct sock_filter statements[LENGTH_TRACE_IOCTL];
++	const size_t arg_offset = offsetof(struct seccomp_data, args[0])
++				  + arg * sizeof(((struct seccomp_data *) NULL)->args[0]);
++	struct sock_filter statements[LENGTH_TRACE_ARG(NB_TRACED_IOCTLS > NB_TRACED_PRCTLS
++						       ? NB_TRACED_IOCTLS : NB_TRACED_PRCTLS)];
+ 	size_t i, n = 0;
+ 
+ 	/* Sanity check.  */
+-	if (syscall > UINT32_MAX || request_offset > UINT32_MAX)
++	if (syscall > UINT32_MAX || arg_offset > UINT32_MAX
++	    || LENGTH_TRACE_ARG(nb_values) > sizeof(statements) / sizeof(statements[0]))
+ 		return -ERANGE;
+ 
+-	/* Not ioctl(2): skip this block.  */
++	/* Not this syscall: skip this block.  */
+ 	statements[n++] = (struct sock_filter) BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, syscall,
+-							0, LENGTH_TRACE_IOCTL - 1);
++							0, LENGTH_TRACE_ARG(nb_values) - 1);
+ 
+-	/* Load the request (its low 32 bits, as the kernel reads it).  */
+-	statements[n++] = (struct sock_filter) BPF_STMT(BPF_LD + BPF_W + BPF_ABS, request_offset);
++	/* Load the argument.  */
++	statements[n++] = (struct sock_filter) BPF_STMT(BPF_LD + BPF_W + BPF_ABS, arg_offset);
+ 
+-	/* A handled request jumps to the last statement.  */
+-	for (i = 0; i < NB_TRACED_IOCTLS; i++)
++	/* A handled value jumps to the last statement.  */
++	for (i = 0; i < nb_values; i++)
+ 		statements[n++] = (struct sock_filter) BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K,
+-				traced_ioctls[i], NB_TRACED_IOCTLS - i, 0);
++				values[i], nb_values - i, 0);
+ 
+ 	/* The accumulator no longer holds the syscall number, so this
+ 	 * block decides either way.  */
+ 	statements[n++] = (struct sock_filter) BPF_STMT(BPF_RET + BPF_K, SECCOMP_RET_ALLOW);
+ 	statements[n++] = (struct sock_filter) BPF_STMT(BPF_RET + BPF_K, SECCOMP_RET_TRACE + flag);
+ 
+-	DEBUG_FILTER("FILTER:     trace if syscall == %ld and a handled request\n", syscall);
++	DEBUG_FILTER("FILTER:     trace if syscall == %ld and a handled argument\n", syscall);
+ 
+ 	return add_statements(program, n, statements);
+ }
+@@ -230,7 +253,9 @@
+ static size_t trace_length(word_t sysnum)
+ {
+ 	if (sysnum == PR_ioctl)
+-		return LENGTH_TRACE_IOCTL;
++		return LENGTH_TRACE_ARG(NB_TRACED_IOCTLS);
++	if (sysnum == PR_prctl)
++		return LENGTH_TRACE_ARG(NB_TRACED_PRCTLS);
+ 	if (socket_message_fd_base(sysnum) != 0)
+ 		return LENGTH_TRACE_SOCKET_FD;
+ 	return LENGTH_TRACE_SYSCALL;
+@@ -401,7 +426,11 @@
+ 
+ 				/* Filter: trace if handled syscall */
+ 				if (sysnums[k].value == PR_ioctl)
+-					status = add_trace_ioctl(&program, syscall, sysnums[k].flags);
++					status = add_trace_arg(&program, syscall, sysnums[k].flags, 1,
++							       traced_ioctls, NB_TRACED_IOCTLS);
++				else if (sysnums[k].value == PR_prctl)
++					status = add_trace_arg(&program, syscall, sysnums[k].flags, 0,
++							       traced_prctls, NB_TRACED_PRCTLS);
+ 				else if (socket_message_fd_base(sysnums[k].value) != 0)
+ 					status = add_trace_socket_fd(&program, syscall, sysnums[k].flags,
+ 								     socket_message_fd_base(sysnums[k].value));

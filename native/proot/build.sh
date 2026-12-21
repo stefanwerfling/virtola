@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds proot, which runs every machine, from Termux's sources: the same
-# version (5.1.107.105) the app shipped as Termux's prebuilt binary, with two
+# version (5.1.107.105) the app shipped as Termux's prebuilt binary, with three
 # changes. proot stops a machine's process for each syscall it may have to
 # translate, and each stop costs tens of microseconds:
 # - seccomp-ioctl.patch: it only handles a few terminal and network ioctl(2)
@@ -24,6 +24,10 @@
 #   to fewer than 513 open files (PulseAudio did: guest/etc/pulse/
 #   daemon.conf.d); the peer address a Unix domain stream socket reports to
 #   recvfrom(2) is a host path.
+# - seccomp-prctl.patch: of prctl(2) it only handles a few options, but
+#   programs name every thread they start with PR_SET_NAME (Firefox a few
+#   per second while it plays a video). The filter looks at the option, like
+#   at ioctl requests.
 #
 # Installs into the app's native libraries (Android only runs app files from
 # there, named lib*.so):
@@ -60,6 +64,7 @@ rm -rf "$SRC" "$WORK/include" "$WORK/lib"
 (cd "$WORK" && unzip -q proot.zip)
 patch -d "$SRC" -p1 < seccomp-ioctl.patch
 patch -d "$SRC" -p1 < socket-fd-range.patch
+patch -d "$SRC" -p1 < seccomp-prctl.patch
 
 # Only talloc's header is needed; proot links against the shipped library.
 mkdir -p "$WORK/include" "$WORK/lib"
