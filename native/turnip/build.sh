@@ -11,6 +11,10 @@
 #   usr/local/lib/virtola/libvulkan_virtola_turnip.so
 #   usr/share/vulkan/icd.d/virtola_turnip.json (the Vulkan loader's entry)
 #
+# And, built a second time for Android, into the app's native libraries:
+#   libvirtola-turnip.so  for the X server, which copies frames into windows
+#                         and the screen with it (xserver: hw/vfb/vfbgpu.c)
+#
 # Needs the Android NDK (clang, lld), curl, ninja, pkg-config, python3 with
 # mako, yaml and packaging, bison, flex and glslangValidator (Debian/Ubuntu:
 # glslang-tools); meson is fetched if missing.
@@ -24,6 +28,9 @@ SYSROOT=$WORK/sysroot
 GUEST=../../android/app/src/main/assets/guest
 OUT=$GUEST/usr/local/lib/virtola/libvulkan_virtola_turnip.so
 ICD=$GUEST/usr/share/vulkan/icd.d/virtola_turnip.json
+LIBS=../../android/app/src/main/jniLibs/arm64-v8a
+# As the X server (../xserver).
+ANDROID_API=26
 
 MESA=25.2.8
 MESA_SHA=097842f3e49d996868b38688db87b006f7d4541e93ce86d2f341d8b3e7be7c93
@@ -166,10 +173,49 @@ $MESON_CMD setup "$SRC/build" "$SRC" --cross-file debian-arm64.ini \
 ninja -C "$SRC/build" src/freedreno/vulkan/libvulkan_freedreno.so \
     src/freedreno/vulkan/freedreno_icd.armv8.json
 
+# For Android, without WSI or Android's platform layer: the X server
+# only copies between dma-bufs. android/ stands in for the platform parts
+# Mesa still uses on Android (see android/stubs.c).
+SHIM=$OLDPWD/android
+"$BIN/clang" --target=aarch64-linux-android$ANDROID_API -O2 -fPIC -fvisibility=hidden \
+    -c "$SHIM/stubs.c" -o android-stubs.o
+"$BIN/llvm-ar" rcs libandroid-stubs.a android-stubs.o
+cat > android-arm64.ini <<INI
+[binaries]
+c = ['$BIN/clang', '--target=aarch64-linux-android$ANDROID_API']
+cpp = ['$BIN/clang++', '--target=aarch64-linux-android$ANDROID_API']
+ar = '$BIN/llvm-ar'
+strip = '$BIN/llvm-strip'
+pkg-config = '/bin/false'
+
+[built-in options]
+c_args = ['-I$SHIM', '-idirafter', '$WORK/$SRC/include/android_stub']
+cpp_args = ['-I$SHIM', '-idirafter', '$WORK/$SRC/include/android_stub']
+c_link_args = ['-llog', '-lsync', '$WORK/libandroid-stubs.a']
+cpp_link_args = ['-llog', '-lsync', '$WORK/libandroid-stubs.a', '-static-libstdc++']
+
+[host_machine]
+system = 'android'
+cpu_family = 'aarch64'
+cpu = 'armv8'
+endian = 'little'
+INI
+$MESON_CMD setup "$SRC/build-android" "$SRC" --cross-file android-arm64.ini \
+    -Dbuildtype=release -Db_ndebug=true \
+    -Dplatforms= -Dvulkan-drivers=freedreno -Dfreedreno-kmds=kgsl \
+    -Dgallium-drivers= -Dopengl=false -Dglx=disabled -Degl=disabled -Dgbm=disabled \
+    -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dvalgrind=disabled \
+    -Dlibunwind=disabled -Dlmsensors=disabled -Dzstd=disabled -Dexpat=disabled \
+    -Dxmlconfig=disabled -Dvideo-codecs= -Dvulkan-layers= -Dandroid-libbacktrace=disabled \
+    -Dtools= -Dbuild-tests=false
+ninja -C "$SRC/build-android" src/freedreno/vulkan/libvulkan_freedreno.so
+
 cd "$OLDPWD"
-mkdir -p "$(dirname "$OUT")" "$(dirname "$ICD")"
+mkdir -p "$(dirname "$OUT")" "$(dirname "$ICD")" "$LIBS"
+"$BIN/llvm-strip" -o "$LIBS/libvirtola-turnip.so" \
+    "$WORK/$SRC/build-android/src/freedreno/vulkan/libvulkan_freedreno.so"
 "$BIN/llvm-strip" -o "$OUT" "$WORK/$SRC/build/src/freedreno/vulkan/libvulkan_freedreno.so"
 # The library path is the one inside the machine.
 sed "s#\"library_path\": \"[^\"]*\"#\"library_path\": \"/usr/local/lib/virtola/libvulkan_virtola_turnip.so\"#" \
     "$WORK/$SRC/build/src/freedreno/vulkan/freedreno_icd.armv8.json" > "$ICD"
-echo "Built $OUT and $ICD"
+echo "Built $OUT, $ICD and $LIBS/libvirtola-turnip.so"

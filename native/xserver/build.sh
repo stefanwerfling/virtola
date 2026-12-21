@@ -10,7 +10,9 @@
 # sha1/ (SHA-1 for xorg-server's "libsha1" choice). Of libxkbfile only the
 # headers: the server uses none of its functions. For DRI3 (GPU clients
 # hand over their buffers instead of copying them through the socket):
-# libxshmfence, and libdrm's headers only. android.patch,
+# libxshmfence, and libdrm's headers only; Vulkan's headers for copying
+# frames on the GPU with ../turnip's Android build (hw/vfb/vfbgpu.c,
+# loaded at run time). android.patch,
 # xtrans-android.patch and xshmfence-android.patch adapt them to Android
 # (no /tmp, no /bin/sh, no xkbcomp next to the server, no values.h); see
 # there.
@@ -56,7 +58,7 @@ LIBDRM=2.4.125
 LIBDRM_SHA=d4bae92797a50f81a93524762e0410a49cd84cfa0f997795bc0172ac8fb1d96a
 PIXMAN=0.46.4
 PIXMAN_SHA=d09c44ebc3bd5bee7021c79f922fe8fb2fb57f7320f55e97ff9914d2346a591c
-# Only for its GL headers (GLX in the server); the same release as ../turnip.
+# Only for its GL and Vulkan headers; the same release as ../turnip.
 MESA=25.2.8
 MESA_SHA=097842f3e49d996868b38688db87b006f7d4541e93ce86d2f341d8b3e7be7c93
 
@@ -181,8 +183,10 @@ EOF
 # GLX needs GL's headers only: clients render with their own driver, so the
 # server has none (android.patch: glx/glxdirect.c).
 rm -rf "$WORK/mesa-$MESA"
-tar -xf "$WORK/mesa-$MESA.tar.xz" -C "$WORK" "mesa-$MESA/include/GL" "mesa-$MESA/include/KHR"
-cp -r "$WORK/mesa-$MESA/include/GL" "$WORK/mesa-$MESA/include/KHR" "$PREFIX/include/"
+tar -xf "$WORK/mesa-$MESA.tar.xz" -C "$WORK" "mesa-$MESA/include/GL" "mesa-$MESA/include/KHR" \
+    "mesa-$MESA/include/vulkan" "mesa-$MESA/include/vk_video"
+cp -r "$WORK/mesa-$MESA/include/GL" "$WORK/mesa-$MESA/include/KHR" \
+    "$WORK/mesa-$MESA/include/vulkan" "$WORK/mesa-$MESA/include/vk_video" "$PREFIX/include/"
 cat > "$PREFIX/lib/pkgconfig/gl.pc" <<EOF
 Name: gl
 Description: GL's headers only

@@ -1,6 +1,6 @@
 diff -ruN a/glx/glstubs.c b/glx/glstubs.c
 --- a/glx/glstubs.c	1970-01-01 01:00:00.000000000 +0100
-+++ b/glx/glstubs.c	2026-12-20 01:16:20.602334118 +0100
++++ b/glx/glstubs.c	2026-12-21 23:52:29.650733627 +0100
 @@ -0,0 +1,324 @@
 +/*
 + * GL functions that GLX's indirect rendering calls (Android).
@@ -328,7 +328,7 @@ diff -ruN a/glx/glstubs.c b/glx/glstubs.c
 +STUB(glViewport)
 diff -ruN a/glx/glxdirect.c b/glx/glxdirect.c
 --- a/glx/glxdirect.c	1970-01-01 01:00:00.000000000 +0100
-+++ b/glx/glxdirect.c	2026-12-20 01:22:19.804169754 +0100
++++ b/glx/glxdirect.c	2026-12-21 23:52:29.651733627 +0100
 @@ -0,0 +1,211 @@
 +/*
 + * GLX for clients that render themselves (Android).
@@ -543,7 +543,7 @@ diff -ruN a/glx/glxdirect.c b/glx/glxdirect.c
 +};
 diff -ruN a/glx/meson.build b/glx/meson.build
 --- a/glx/meson.build	2026-11-10 15:44:45.000000000 +0100
-+++ b/glx/meson.build	2026-12-20 01:16:20.653334749 +0100
++++ b/glx/meson.build	2026-12-21 23:52:29.652733627 +0100
 @@ -13,8 +13,6 @@
      'glxcmds.c',
      'glxcmdsswap.c',
@@ -568,7 +568,7 @@ diff -ruN a/glx/meson.build b/glx/meson.build
  if build_glx
 diff -ruN a/hw/vfb/InitOutput.c b/hw/vfb/InitOutput.c
 --- a/hw/vfb/InitOutput.c	2026-11-10 15:44:45.000000000 +0100
-+++ b/hw/vfb/InitOutput.c	2026-12-20 13:24:52.339894068 +0100
++++ b/hw/vfb/InitOutput.c	2026-12-21 23:52:29.653733627 +0100
 @@ -55,6 +55,12 @@
  #endif                          /* HAVE_MMAP */
  #include <sys/stat.h>
@@ -707,19 +707,23 @@ diff -ruN a/hw/vfb/InitOutput.c b/hw/vfb/InitOutput.c
      pbits = vfbAllocateFramebufferMemory(pvfb);
      if (!pbits)
          return FALSE;
-@@ -928,6 +1002,11 @@
+@@ -928,6 +1002,15 @@
      if (!ret)
          return FALSE;
  
 +#ifdef DRI3
 +    if (!vfbDri3Init(pScreen))
 +        return FALSE;
++#ifdef __ANDROID__
++    if (fbmemtype == AHB_FB)
++        vfbDri3SetScreenBuffer(vfbAhbDmabuf(pvfb->ahb));
++#endif
 +#endif
 +
      if (!vfbRandRInit(pScreen))
         return FALSE;
  
-@@ -948,6 +1027,15 @@
+@@ -948,6 +1031,15 @@
      pvfb->closeScreen = pScreen->CloseScreen;
      pScreen->CloseScreen = vfbCloseScreen;
  
@@ -737,8 +741,8 @@ diff -ruN a/hw/vfb/InitOutput.c b/hw/vfb/InitOutput.c
  }                               /* end vfbScreenInit */
 diff -ruN a/hw/vfb/meson.build b/hw/vfb/meson.build
 --- a/hw/vfb/meson.build	2026-11-10 15:44:45.000000000 +0100
-+++ b/hw/vfb/meson.build	2026-12-20 13:25:09.825877669 +0100
-@@ -1,15 +1,25 @@
++++ b/hw/vfb/meson.build	2026-12-21 23:52:29.655733627 +0100
+@@ -1,15 +1,28 @@
  srcs = [
      'InitInput.c',
      'InitOutput.c',
@@ -747,7 +751,8 @@ diff -ruN a/hw/vfb/meson.build b/hw/vfb/meson.build
      '../../mi/miinitext.h',
  ]
 +if build_dri3
-+    srcs += 'vfbdri3.c'
++    # vfbgpu.c: Present's copies on the GPU (Android, with native/turnip).
++    srcs += ['vfbdri3.c', 'vfbgpu.c']
 +endif
  
  xvfb_server = executable(
@@ -761,14 +766,16 @@ diff -ruN a/hw/vfb/meson.build b/hw/vfb/meson.build
 +        libdrm_dep,
 +        # Android: the screen in a hardware buffer (vfbahb.c).
 +        cc.find_library('nativewindow', required: host_machine.system() == 'android'),
++        # vfbgpu.c loads the GPU driver.
++        cc.find_library('dl', required: false),
 +    ],
      link_with: [
          libxserver_main,
          libxserver_fb,
 diff -ruN a/hw/vfb/vfbahb.c b/hw/vfb/vfbahb.c
 --- a/hw/vfb/vfbahb.c	1970-01-01 01:00:00.000000000 +0100
-+++ b/hw/vfb/vfbahb.c	2026-12-20 12:58:59.760049073 +0100
-@@ -0,0 +1,92 @@
++++ b/hw/vfb/vfbahb.c	2026-12-21 23:52:29.656733627 +0100
+@@ -0,0 +1,114 @@
 +/*
 + * Android: the screen in an AHardwareBuffer that the app showing it can
 + * sample on the GPU, instead of copying changed pixels into a texture.
@@ -782,6 +789,7 @@ diff -ruN a/hw/vfb/vfbahb.c b/hw/vfb/vfbahb.c
 +#include <dix-config.h>
 +
 +#include <android/hardware_buffer.h>
++#include <dlfcn.h>
 +#include <errno.h>
 +#include <string.h>
 +#include <sys/socket.h>
@@ -853,6 +861,27 @@ diff -ruN a/hw/vfb/vfbahb.c b/hw/vfb/vfbahb.c
 +    return TRUE;
 +}
 +
++/*
++ * The NDK does not say what is behind a hardware buffer; the platform's
++ * native handle does: its first descriptor is the dma-buf. Where no such
++ * thing is exported, the buffer is only copied into with the CPU.
++ */
++int
++vfbAhbDmabuf(void *handle)
++{
++    typedef struct {
++        int version, numFds, numInts;
++        int data[];
++    } NativeHandle;
++    const NativeHandle *(*getNativeHandle)(const AHardwareBuffer *) =
++        dlsym(RTLD_DEFAULT, "AHardwareBuffer_getNativeHandle");
++    const NativeHandle *native = getNativeHandle ? getNativeHandle(handle) : NULL;
++
++    if (!native || native->numFds < 1)
++        return -1;
++    return native->data[0];
++}
++
 +void
 +vfbAhbFree(void *handle)
 +{
@@ -863,8 +892,8 @@ diff -ruN a/hw/vfb/vfbahb.c b/hw/vfb/vfbahb.c
 +#endif
 diff -ruN a/hw/vfb/vfbahb.h b/hw/vfb/vfbahb.h
 --- a/hw/vfb/vfbahb.h	1970-01-01 01:00:00.000000000 +0100
-+++ b/hw/vfb/vfbahb.h	2026-12-20 12:59:00.963040473 +0100
-@@ -0,0 +1,12 @@
++++ b/hw/vfb/vfbahb.h	2026-12-21 23:52:29.657733627 +0100
+@@ -0,0 +1,14 @@
 +#ifndef VFBAHB_H
 +#define VFBAHB_H
 +
@@ -875,12 +904,14 @@ diff -ruN a/hw/vfb/vfbahb.h b/hw/vfb/vfbahb.h
 +/* Hands the buffer to whoever listens on the unix socket at path. */
 +Bool vfbAhbSend(void *handle, const char *path);
 +void vfbAhbFree(void *handle);
++/* The buffer's dma-buf (the buffer keeps it), or -1. */
++int vfbAhbDmabuf(void *handle);
 +
 +#endif
 diff -ruN a/hw/vfb/vfbdri3.c b/hw/vfb/vfbdri3.c
 --- a/hw/vfb/vfbdri3.c	1970-01-01 01:00:00.000000000 +0100
-+++ b/hw/vfb/vfbdri3.c	2026-12-20 23:04:16.258474294 +0100
-@@ -0,0 +1,319 @@
++++ b/hw/vfb/vfbdri3.c	2026-12-21 23:52:29.658733627 +0100
+@@ -0,0 +1,492 @@
 +/*
 + * DRI3 for Xvfb: clients that render on the GPU (Mesa's Vulkan WSI, and
 + * Zink through it) hand the server their linear dma-bufs instead of sending
@@ -896,6 +927,12 @@ diff -ruN a/hw/vfb/vfbdri3.c b/hw/vfb/vfbdri3.c
 + *
 + * There is no render node to hand out, so DRI3Open fails: clients then use
 + * the device they opened themselves.
++ *
++ * Present copies a client's frame into its window on the GPU when both
++ * are in dma-bufs (and the screen, an AHardwareBuffer, counts as one):
++ * vfbgpu.c. So does Render for plain copies: Composite paints windows
++ * that it redirects by itself (depth 32 ones, as GPU clients often have)
++ * into their parents this way, each time they change.
 + */
 +#include <dix-config.h>
 +
@@ -914,7 +951,12 @@ diff -ruN a/hw/vfb/vfbdri3.c b/hw/vfb/vfbdri3.c
 +#include "privates.h"
 +#include "dri3.h"
 +#include "misyncshm.h"
++#include "damage.h"
++#include "present.h"
++#include "picturestr.h"
++#include "mipict.h"
 +#include "vfbdri3.h"
++#include "vfbgpu.h"
 +
 +/* A pixmap's pixels in a dma-buf the server mapped. */
 +typedef struct {
@@ -922,15 +964,23 @@ diff -ruN a/hw/vfb/vfbdri3.c b/hw/vfb/vfbdri3.c
 +    void *map;
 +    size_t size;
 +    uint32_t offset;
++    vfbGpuImagePtr gpu;         /* for copies on the GPU, once asked for */
++    Bool gpuTried;
 +} vfbDmabufRec, *vfbDmabufPtr;
 +
 +typedef struct {
 +    CreatePixmapProcPtr createPixmap;
 +    DestroyPixmapProcPtr destroyPixmap;
++    CompositeProcPtr composite;
 +} vfbDri3ScreenRec, *vfbDri3ScreenPtr;
 +
 +/* /dev/dma_heap/system, or -1: then backing pixmaps stay in ordinary memory. */
 +static int vfbDmaHeap = -1;
++
++/* The screen's pixels in a dma-buf (the server keeps it), or -1. */
++static int vfbScreenFd = -1;
++static vfbGpuImagePtr vfbScreenGpu;
++static int vfbScreenGpuWidth, vfbScreenGpuHeight, vfbScreenGpuStride;
 +
 +/* Line length of dma-bufs the server allocates: what GPUs import linearly. */
 +#define VFB_DMABUF_PITCH_ALIGN 256
@@ -964,6 +1014,7 @@ diff -ruN a/hw/vfb/vfbdri3.c b/hw/vfb/vfbdri3.c
 +    screen->DestroyPixmap = vfbDri3DestroyPixmap;
 +
 +    if (buf) {
++        vfbGpuRelease(buf->gpu);
 +        munmap(buf->map, buf->size);
 +        close(buf->fd);
 +        free(buf);
@@ -1066,6 +1117,152 @@ diff -ruN a/hw/vfb/vfbdri3.c b/hw/vfb/vfbdri3.c
 +    }
 +    dixSetPrivate(&pixmap->devPrivates, &vfbDmabufKey, buf);
 +    return buf;
++}
++
++void
++vfbDri3SetScreenBuffer(int fd)
++{
++    vfbScreenFd = fd;
++}
++
++/* The pixmap's pixels as the GPU copies them, or NULL. */
++static vfbGpuImagePtr
++vfbGpuImageOf(PixmapPtr pixmap)
++{
++    ScreenPtr screen = pixmap->drawable.pScreen;
++    vfbDmabufPtr buf = vfbGetDmabuf(pixmap);
++    int width = pixmap->drawable.width, height = pixmap->drawable.height;
++
++    if (pixmap->drawable.bitsPerPixel != 32)
++        return NULL;
++    if (buf) {
++        if (!buf->gpuTried) {
++            buf->gpuTried = TRUE;
++            buf->gpu = vfbGpuImport(buf->fd, buf->offset, pixmap->devKind, width, height);
++        }
++        return buf->gpu;
++    }
++    if (pixmap != screen->GetScreenPixmap(screen) || vfbScreenFd < 0)
++        return NULL;
++    /* The buffer stays; the screen's size within it may change (RandR). */
++    if (width != vfbScreenGpuWidth || height != vfbScreenGpuHeight ||
++        pixmap->devKind != vfbScreenGpuStride) {
++        vfbGpuRelease(vfbScreenGpu);
++        vfbScreenGpu = vfbGpuImport(vfbScreenFd, 0, pixmap->devKind, width, height);
++        vfbScreenGpuWidth = width;
++        vfbScreenGpuHeight = height;
++        vfbScreenGpuStride = pixmap->devKind;
++    }
++    return vfbScreenGpu;
++}
++
++/*
++ * Present's copy of a frame into its window (present_copy_region), on the
++ * GPU. Damage as CopyArea reports it: before drawing (the software cursor
++ * moves out of the way) and after.
++ */
++static Bool
++vfbDri3PresentCopy(DrawablePtr drawable, PixmapPtr pixmap, RegionPtr clip,
++                   int16_t x_off, int16_t y_off)
++{
++    ScreenPtr screen = drawable->pScreen;
++    PixmapPtr dst = drawable->type == DRAWABLE_WINDOW ?
++        screen->GetWindowPixmap((WindowPtr) drawable) : (PixmapPtr) drawable;
++    vfbGpuImagePtr srcImage, dstImage;
++    BoxRec box;
++    RegionRec region;
++    int dx = 0, dy = 0;
++    Bool done;
++
++    if (!clip || !(srcImage = vfbGpuImageOf(pixmap)) || !(dstImage = vfbGpuImageOf(dst)))
++        return FALSE;
++#ifdef COMPOSITE
++    /* Screen coordinates to those in the window's own pixmap. */
++    if (drawable->type == DRAWABLE_WINDOW) {
++        dx = -dst->screen_x;
++        dy = -dst->screen_y;
++    }
++#endif
++    box.x1 = drawable->x + x_off;
++    box.y1 = drawable->y + y_off;
++    box.x2 = box.x1 + pixmap->drawable.width;
++    box.y2 = box.y1 + pixmap->drawable.height;
++    RegionInit(&region, &box, 1);
++    RegionIntersect(&region, &region, clip);
++    DamageRegionAppend(drawable, &region);
++    done = vfbGpuCopy(srcImage, dstImage, RegionRects(&region), RegionNumRects(&region),
++                      -box.x1, -box.y1, dx, dy);
++    /* If not, CopyArea reports the same damage again. */
++    if (done)
++        DamageRegionProcessPending(drawable);
++    RegionUninit(&region);
++    return done;
++}
++
++/* The pixmap behind a drawable, and where the drawable is in it. */
++static PixmapPtr
++vfbDrawablePixmap(DrawablePtr drawable, int *dx, int *dy)
++{
++    PixmapPtr pixmap;
++
++    *dx = *dy = 0;
++    if (drawable->type != DRAWABLE_WINDOW)
++        return (PixmapPtr) drawable;
++    pixmap = drawable->pScreen->GetWindowPixmap((WindowPtr) drawable);
++#ifdef COMPOSITE
++    *dx = -pixmap->screen_x;
++    *dy = -pixmap->screen_y;
++#endif
++    return pixmap;
++}
++
++/* 32-bit pixels a byte copy turns from src's format into dst's. */
++static Bool
++vfbSameBytes(PicturePtr src, PicturePtr dst)
++{
++    CARD32 s = src->format, d = dst->format;
++
++    return PICT_FORMAT_BPP(s) == 32 && PICT_FORMAT_BPP(d) == 32 &&
++        PICT_FORMAT_TYPE(s) == PICT_FORMAT_TYPE(d) &&
++        (PICT_FORMAT_TYPE(s) == PICT_TYPE_ARGB || PICT_FORMAT_TYPE(s) == PICT_TYPE_ABGR) &&
++        PICT_FORMAT_R(s) == 8 && PICT_FORMAT_G(s) == 8 && PICT_FORMAT_B(s) == 8 &&
++        PICT_FORMAT_R(d) == 8 && PICT_FORMAT_G(d) == 8 && PICT_FORMAT_B(d) == 8 &&
++        /* Opaque from no alpha would need the alpha byte set. */
++        (PICT_FORMAT_A(d) == 0 || PICT_FORMAT_A(s) == 8);
++}
++
++/* Plain copies (Src, no mask, no transform) on the GPU; the rest as before. */
++static void
++vfbDri3Composite(CARD8 op, PicturePtr src, PicturePtr mask, PicturePtr dst,
++                 INT16 xSrc, INT16 ySrc, INT16 xMask, INT16 yMask,
++                 INT16 xDst, INT16 yDst, CARD16 width, CARD16 height)
++{
++    vfbDri3ScreenPtr ds = vfbGetDri3Screen(dst->pDrawable->pScreen);
++    vfbGpuImagePtr srcImage, dstImage;
++    PixmapPtr srcPixmap, dstPixmap;
++    int sdx, sdy, ddx, ddy;
++    RegionRec region;
++
++    if (op == PictOpSrc && !mask && src->pDrawable && !src->transform && !src->repeat &&
++        !src->alphaMap && !dst->alphaMap && vfbSameBytes(src, dst) &&
++        (srcPixmap = vfbDrawablePixmap(src->pDrawable, &sdx, &sdy)) &&
++        (dstPixmap = vfbDrawablePixmap(dst->pDrawable, &ddx, &ddy)) &&
++        (srcImage = vfbGpuImageOf(srcPixmap)) && (dstImage = vfbGpuImageOf(dstPixmap))) {
++        /* In dst's screen coordinates; the source point of each is
++           xSrc + src's origin, plus how far it is from xDst + dst's. */
++        if (!miComputeCompositeRegion(&region, src, NULL, dst, xSrc, ySrc, 0, 0,
++                                      xDst, yDst, width, height))
++            return;
++        sdx += xSrc + src->pDrawable->x - xDst - dst->pDrawable->x;
++        sdy += ySrc + src->pDrawable->y - yDst - dst->pDrawable->y;
++        if (vfbGpuCopy(srcImage, dstImage, RegionRects(&region), RegionNumRects(&region),
++                       sdx, sdy, ddx, ddy)) {
++            RegionUninit(&region);
++            return;
++        }
++        RegionUninit(&region);
++    }
++    ds->composite(op, src, mask, dst, xSrc, ySrc, xMask, yMask, xDst, yDst, width, height);
 +}
 +
 +static int
@@ -1195,6 +1392,13 @@ diff -ruN a/hw/vfb/vfbdri3.c b/hw/vfb/vfbdri3.c
 +    if (vfbDmaHeap < 0)
 +        ErrorF("vfb: no /dev/dma_heap/system: %s; compositors cannot sample windows\n",
 +               strerror(errno));
++    present_copy_region_hook = vfbDri3PresentCopy;
++    if (GetPictureScreenIfSet(screen)) {
++        PictureScreenPtr ps = GetPictureScreen(screen);
++
++        ds->composite = ps->Composite;
++        ps->Composite = vfbDri3Composite;
++    }
 +    /* Fences in shared memory (xshmfence): Present's idle fences. */
 +    if (!miSyncShmScreenInit(screen))
 +        return FALSE;
@@ -1202,8 +1406,8 @@ diff -ruN a/hw/vfb/vfbdri3.c b/hw/vfb/vfbdri3.c
 +}
 diff -ruN a/hw/vfb/vfbdri3.h b/hw/vfb/vfbdri3.h
 --- a/hw/vfb/vfbdri3.h	1970-01-01 01:00:00.000000000 +0100
-+++ b/hw/vfb/vfbdri3.h	2026-12-20 13:24:38.139907524 +0100
-@@ -0,0 +1,10 @@
++++ b/hw/vfb/vfbdri3.h	2026-12-21 23:52:29.659733627 +0100
+@@ -0,0 +1,12 @@
 +#ifndef VFBDRI3_H
 +#define VFBDRI3_H
 +
@@ -1212,11 +1416,455 @@ diff -ruN a/hw/vfb/vfbdri3.h b/hw/vfb/vfbdri3.h
 +/* DRI3 with linear dma-bufs mapped into the server; see vfbdri3.c. Call
 +   after fbScreenInit, which sets the screen's DestroyPixmap. */
 +Bool vfbDri3Init(ScreenPtr screen);
++/* The screen pixmap's pixels are in this dma-buf, which stays open. */
++void vfbDri3SetScreenBuffer(int fd);
++
++#endif
+diff -ruN a/hw/vfb/vfbgpu.c b/hw/vfb/vfbgpu.c
+--- a/hw/vfb/vfbgpu.c	1970-01-01 01:00:00.000000000 +0100
++++ b/hw/vfb/vfbgpu.c	2026-12-21 23:52:29.660733627 +0100
+@@ -0,0 +1,399 @@
++/*
++ * Android: copies between dma-bufs on the GPU, with Turnip (Mesa's Vulkan
++ * driver for Adreno, built for Android: native/turnip) talking to the GPU
++ * as the machines' own Turnip does. Present copies every frame of a GPU
++ * client into its window this way, and the compositor's frames into the
++ * screen, instead of with the CPU (vfbdri3.c).
++ *
++ * Android's own GPU driver cannot import dma-bufs, and Turnip is not
++ * registered with Android's Vulkan loader: the server loads it itself.
++ * Without it (other GPUs) nothing changes: the CPU copies.
++ */
++#ifdef __ANDROID__
++
++#include <dix-config.h>
++
++#include <dlfcn.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++/* The functions come from the driver the server loads. */
++#define VK_NO_PROTOTYPES
++#include <vulkan/vulkan.h>
++
++#include "os.h"
++#include "dix.h"
++#include "vfbgpu.h"
++
++#define VFB_GPU_LIBRARY "libvirtola-turnip.so"
++/* Below this many pixels, the CPU copies faster than the GPU is asked and
++   waited for. */
++#define VFB_GPU_MIN_PIXELS (256 * 256)
++/* A copy takes well under a millisecond; longer, and the GPU is stuck. */
++#define VFB_GPU_TIMEOUT_NS 2000000000ull
++
++struct vfbGpuImage {
++    VkImage image;
++    VkDeviceMemory memory;
++    int width, height;
++};
++
++#define VFB_GPU_INSTANCE_FUNCS(F) \
++    F(vkEnumeratePhysicalDevices) \
++    F(vkGetPhysicalDeviceQueueFamilyProperties) \
++    F(vkCreateDevice) \
++    F(vkGetDeviceProcAddr)
++
++#define VFB_GPU_DEVICE_FUNCS(F) \
++    F(vkGetDeviceQueue) \
++    F(vkCreateCommandPool) \
++    F(vkAllocateCommandBuffers) \
++    F(vkCreateFence) \
++    F(vkCreateImage) \
++    F(vkDestroyImage) \
++    F(vkGetImageMemoryRequirements) \
++    F(vkGetMemoryFdPropertiesKHR) \
++    F(vkAllocateMemory) \
++    F(vkFreeMemory) \
++    F(vkBindImageMemory) \
++    F(vkResetCommandBuffer) \
++    F(vkBeginCommandBuffer) \
++    F(vkEndCommandBuffer) \
++    F(vkCmdPipelineBarrier) \
++    F(vkCmdCopyImage) \
++    F(vkQueueSubmit) \
++    F(vkWaitForFences) \
++    F(vkResetFences)
++
++#define VFB_GPU_DECLARE(name) static PFN_##name name;
++VFB_GPU_INSTANCE_FUNCS(VFB_GPU_DECLARE)
++VFB_GPU_DEVICE_FUNCS(VFB_GPU_DECLARE)
++
++static enum { GPU_UNTRIED, GPU_READY, GPU_NONE } vfbGpuState;
++static VkInstance vfbGpuInstance;
++static VkDevice vfbGpuDevice;
++static VkQueue vfbGpuQueue;
++static uint32_t vfbGpuQueueFamily;
++static VkCommandBuffer vfbGpuCmd;
++static VkFence vfbGpuFence;
++
++static const char *const vfbGpuExtensions[] = {
++    VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
++    VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
++    VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
++    VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
++};
++
++static Bool
++vfbGpuStart(void)
++{
++    PFN_vkGetInstanceProcAddr getInstanceProcAddr;
++    PFN_vkCreateInstance createInstance;
++    VkApplicationInfo app = {
++        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
++        .pApplicationName = "Xvfb",
++        /* 1.2: image_drm_format_modifier needs image_format_list. */
++        .apiVersion = VK_API_VERSION_1_2,
++    };
++    VkInstanceCreateInfo instanceInfo = {
++        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
++        .pApplicationInfo = &app,
++    };
++    VkPhysicalDevice physical;
++    uint32_t count = 1, i;
++    VkQueueFamilyProperties families[8];
++    float priority = 1.0f;
++    VkDeviceQueueCreateInfo queueInfo = {
++        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
++        .queueCount = 1,
++        .pQueuePriorities = &priority,
++    };
++    VkDeviceCreateInfo deviceInfo = {
++        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
++        .queueCreateInfoCount = 1,
++        .pQueueCreateInfos = &queueInfo,
++        .enabledExtensionCount = ARRAY_SIZE(vfbGpuExtensions),
++        .ppEnabledExtensionNames = vfbGpuExtensions,
++    };
++    VkCommandPoolCreateInfo poolInfo = {
++        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
++        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
++    };
++    VkCommandPool pool;
++    VkCommandBufferAllocateInfo cmdInfo = {
++        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
++        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
++        .commandBufferCount = 1,
++    };
++    VkFenceCreateInfo fenceInfo = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
++    char path[PATH_MAX];
++    ssize_t len = readlink("/proc/self/exe", path, sizeof(path) - 1);
++    char *slash;
++    void *lib;
++
++    /* Next to the server among the app's libraries, which are not on the
++       search path of a program the app starts. */
++    if (len <= 0)
++        return FALSE;
++    path[len] = 0;
++    slash = strrchr(path, '/');
++    if (!slash || (size_t) (slash + 1 - path) + sizeof(VFB_GPU_LIBRARY) > sizeof(path))
++        return FALSE;
++    strcpy(slash + 1, VFB_GPU_LIBRARY);
++    lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
++    if (!lib) {
++        ErrorF("vfb: %s\n", dlerror());
++        return FALSE;
++    }
++    getInstanceProcAddr = (PFN_vkGetInstanceProcAddr) dlsym(lib, "vk_icdGetInstanceProcAddr");
++    createInstance = getInstanceProcAddr ?
++        (PFN_vkCreateInstance) getInstanceProcAddr(NULL, "vkCreateInstance") : NULL;
++    if (!createInstance || createInstance(&instanceInfo, NULL, &vfbGpuInstance) != VK_SUCCESS)
++        return FALSE;
++#define VFB_GPU_LOAD_INSTANCE(name) \
++    if (!(name = (PFN_##name) getInstanceProcAddr(vfbGpuInstance, #name))) \
++        return FALSE;
++    VFB_GPU_INSTANCE_FUNCS(VFB_GPU_LOAD_INSTANCE)
++
++    /* Turnip finds the one GPU through /dev/kgsl-3d0, or none. */
++    if (vkEnumeratePhysicalDevices(vfbGpuInstance, &count, &physical) < 0 || count < 1)
++        return FALSE;
++    count = ARRAY_SIZE(families);
++    vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, families);
++    for (i = 0; i < count && !(families[i].queueFlags & VK_QUEUE_TRANSFER_BIT) &&
++         !(families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT); i++)
++        ;
++    if (i == count)
++        return FALSE;
++    vfbGpuQueueFamily = queueInfo.queueFamilyIndex = poolInfo.queueFamilyIndex = i;
++    if (vkCreateDevice(physical, &deviceInfo, NULL, &vfbGpuDevice) != VK_SUCCESS)
++        return FALSE;
++#define VFB_GPU_LOAD_DEVICE(name) \
++    if (!(name = (PFN_##name) vkGetDeviceProcAddr(vfbGpuDevice, #name))) \
++        return FALSE;
++    VFB_GPU_DEVICE_FUNCS(VFB_GPU_LOAD_DEVICE)
++
++    vkGetDeviceQueue(vfbGpuDevice, vfbGpuQueueFamily, 0, &vfbGpuQueue);
++    if (vkCreateCommandPool(vfbGpuDevice, &poolInfo, NULL, &pool) != VK_SUCCESS)
++        return FALSE;
++    cmdInfo.commandPool = pool;
++    return vkAllocateCommandBuffers(vfbGpuDevice, &cmdInfo, &vfbGpuCmd) == VK_SUCCESS &&
++        vkCreateFence(vfbGpuDevice, &fenceInfo, NULL, &vfbGpuFence) == VK_SUCCESS;
++}
++
++static Bool
++vfbGpuReady(void)
++{
++    if (vfbGpuState == GPU_UNTRIED) {
++        vfbGpuState = vfbGpuStart() ? GPU_READY : GPU_NONE;
++        if (vfbGpuState == GPU_READY)
++            ErrorF("vfb: copying on the GPU (%s)\n", VFB_GPU_LIBRARY);
++        else
++            ErrorF("vfb: copying with the CPU: %s not usable\n", VFB_GPU_LIBRARY);
++    }
++    return vfbGpuState == GPU_READY;
++}
++
++vfbGpuImagePtr
++vfbGpuImport(int fd, uint32_t offset, uint32_t stride, int width, int height)
++{
++    VkSubresourceLayout plane = { .offset = offset, .rowPitch = stride };
++    VkImageDrmFormatModifierExplicitCreateInfoEXT modifier = {
++        .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
++        .drmFormatModifier = 0, /* DRM_FORMAT_MOD_LINEAR */
++        .drmFormatModifierPlaneCount = 1,
++        .pPlaneLayouts = &plane,
++    };
++    VkExternalMemoryImageCreateInfo external = {
++        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
++        .pNext = &modifier,
++        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++    };
++    /* Copies keep the bytes; the format only has to be the same on both sides. */
++    VkImageCreateInfo imageInfo = {
++        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++        .pNext = &external,
++        .imageType = VK_IMAGE_TYPE_2D,
++        .format = VK_FORMAT_B8G8R8A8_UNORM,
++        .extent = { width, height, 1 },
++        .mipLevels = 1,
++        .arrayLayers = 1,
++        .samples = VK_SAMPLE_COUNT_1_BIT,
++        .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
++        .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
++        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++    };
++    VkMemoryFdPropertiesKHR fdProps = { .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR };
++    VkImportMemoryFdInfoKHR import = {
++        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
++        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++    };
++    VkMemoryDedicatedAllocateInfo dedicated = {
++        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
++        .pNext = &import,
++    };
++    VkMemoryAllocateInfo allocInfo = {
++        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++        .pNext = &dedicated,
++    };
++    VkMemoryRequirements reqs;
++    vfbGpuImagePtr img;
++    off_t size;
++
++    if (!vfbGpuReady() || width <= 0 || height <= 0)
++        return NULL;
++    size = lseek(fd, 0, SEEK_END);
++    if (size <= 0)
++        return NULL;
++    img = calloc(1, sizeof(*img));
++    if (!img)
++        return NULL;
++    img->width = width;
++    img->height = height;
++    if (vkCreateImage(vfbGpuDevice, &imageInfo, NULL, &img->image) != VK_SUCCESS) {
++        free(img);
++        return NULL;
++    }
++    vkGetImageMemoryRequirements(vfbGpuDevice, img->image, &reqs);
++    if (vkGetMemoryFdPropertiesKHR(vfbGpuDevice, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++                                   fd, &fdProps) != VK_SUCCESS)
++        fdProps.memoryTypeBits = reqs.memoryTypeBits;
++    fdProps.memoryTypeBits &= reqs.memoryTypeBits;
++    dedicated.image = img->image;
++    allocInfo.allocationSize = size;
++    allocInfo.memoryTypeIndex = fdProps.memoryTypeBits ? ffs(fdProps.memoryTypeBits) - 1 : 0;
++    /* A successful import owns the descriptor. */
++    import.fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
++    if (import.fd < 0 || (uint64_t) size < reqs.size ||
++        vkAllocateMemory(vfbGpuDevice, &allocInfo, NULL, &img->memory) != VK_SUCCESS) {
++        if (import.fd >= 0)
++            close(import.fd);
++        vkDestroyImage(vfbGpuDevice, img->image, NULL);
++        free(img);
++        return NULL;
++    }
++    if (vkBindImageMemory(vfbGpuDevice, img->image, img->memory, 0) != VK_SUCCESS) {
++        vfbGpuRelease(img);
++        return NULL;
++    }
++    return img;
++}
++
++void
++vfbGpuRelease(vfbGpuImagePtr img)
++{
++    if (!img)
++        return;
++    vkDestroyImage(vfbGpuDevice, img->image, NULL);
++    vkFreeMemory(vfbGpuDevice, img->memory, NULL);
++    free(img);
++}
++
++/*
++ * Ownership of both images passes from whoever else uses the buffers
++ * (clients, the CPU) to the copy and back.
++ */
++static void
++vfbGpuBarrier(vfbGpuImagePtr src, vfbGpuImagePtr dst, Bool acquire)
++{
++    VkImageMemoryBarrier barriers[2];
++    int i;
++
++    for (i = 0; i < 2; i++) {
++        barriers[i] = (VkImageMemoryBarrier) {
++            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
++            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
++            .srcQueueFamilyIndex = acquire ? VK_QUEUE_FAMILY_FOREIGN_EXT : vfbGpuQueueFamily,
++            .dstQueueFamilyIndex = acquire ? vfbGpuQueueFamily : VK_QUEUE_FAMILY_FOREIGN_EXT,
++            .image = (i ? dst : src)->image,
++            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
++        };
++        if (acquire)
++            barriers[i].dstAccessMask = i ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_TRANSFER_READ_BIT;
++        else
++            barriers[i].srcAccessMask = i ? VK_ACCESS_TRANSFER_WRITE_BIT : 0;
++    }
++    vkCmdPipelineBarrier(vfbGpuCmd,
++                         acquire ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT,
++                         acquire ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++                         0, 0, NULL, 0, NULL, 2, barriers);
++}
++
++Bool
++vfbGpuCopy(vfbGpuImagePtr src, vfbGpuImagePtr dst, const BoxRec *boxes, int nbox,
++           int srcDx, int srcDy, int dstDx, int dstDy)
++{
++    VkCommandBufferBeginInfo begin = {
++        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
++        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
++    };
++    VkSubmitInfo submit = {
++        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
++        .commandBufferCount = 1,
++        .pCommandBuffers = &vfbGpuCmd,
++    };
++    VkImageCopy *regions;
++    VkResult result;
++    int i, n = 0;
++    long pixels = 0;
++
++    if (vfbGpuState != GPU_READY || src == dst)
++        return FALSE;
++    for (i = 0; i < nbox; i++)
++        pixels += (long) (boxes[i].x2 - boxes[i].x1) * (boxes[i].y2 - boxes[i].y1);
++    if (pixels < VFB_GPU_MIN_PIXELS)
++        return FALSE;
++    regions = calloc(nbox, sizeof(*regions));
++    if (!regions)
++        return FALSE;
++    for (i = 0; i < nbox; i++) {
++        const BoxRec *b = &boxes[i];
++        int sx = b->x1 + srcDx, sy = b->y1 + srcDy;
++        int dx = b->x1 + dstDx, dy = b->y1 + dstDy;
++        int w = b->x2 - b->x1, h = b->y2 - b->y1;
++
++        /* Callers pass boxes inside both; anything else is left to the CPU. */
++        if (w <= 0 || h <= 0 || sx < 0 || sy < 0 || dx < 0 || dy < 0 ||
++            sx + w > src->width || sy + h > src->height ||
++            dx + w > dst->width || dy + h > dst->height) {
++            free(regions);
++            return FALSE;
++        }
++        regions[n++] = (VkImageCopy) {
++            .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++            .srcOffset = { sx, sy, 0 },
++            .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++            .dstOffset = { dx, dy, 0 },
++            .extent = { w, h, 1 },
++        };
++    }
++    vkResetCommandBuffer(vfbGpuCmd, 0);
++    vkBeginCommandBuffer(vfbGpuCmd, &begin);
++    vfbGpuBarrier(src, dst, TRUE);
++    vkCmdCopyImage(vfbGpuCmd, src->image, VK_IMAGE_LAYOUT_GENERAL,
++                   dst->image, VK_IMAGE_LAYOUT_GENERAL, n, regions);
++    vfbGpuBarrier(src, dst, FALSE);
++    free(regions);
++    if (vkEndCommandBuffer(vfbGpuCmd) != VK_SUCCESS)
++        return FALSE;
++
++    /* Done before returning: the server reads and draws into the pixels
++       right after, with the CPU, and the client may reuse its buffer. */
++    vkResetFences(vfbGpuDevice, 1, &vfbGpuFence);
++    result = vkQueueSubmit(vfbGpuQueue, 1, &submit, vfbGpuFence);
++    if (result == VK_SUCCESS)
++        result = vkWaitForFences(vfbGpuDevice, 1, &vfbGpuFence, VK_TRUE, VFB_GPU_TIMEOUT_NS);
++    if (result != VK_SUCCESS) {
++        /* A copy may still be running into the pixels: no more of them. */
++        ErrorF("vfb: GPU copy failed (%d); copying with the CPU from now on\n", result);
++        vfbGpuState = GPU_NONE;
++        return FALSE;
++    }
++    return TRUE;
++}
++
++#endif
+diff -ruN a/hw/vfb/vfbgpu.h b/hw/vfb/vfbgpu.h
+--- a/hw/vfb/vfbgpu.h	1970-01-01 01:00:00.000000000 +0100
++++ b/hw/vfb/vfbgpu.h	2026-12-21 23:52:29.661733627 +0100
+@@ -0,0 +1,35 @@
++#ifndef VFBGPU_H
++#define VFBGPU_H
++
++#include <stdint.h>
++#include "misc.h"
++#include "miscstruct.h"
++
++/* A dma-buf as the GPU copies it: see vfbgpu.c. */
++typedef struct vfbGpuImage *vfbGpuImagePtr;
++
++#ifdef __ANDROID__
++/* Linear 32-bit pixels in the dma-buf fd (not taken), or NULL: no GPU. */
++vfbGpuImagePtr vfbGpuImport(int fd, uint32_t offset, uint32_t stride, int width, int height);
++void vfbGpuRelease(vfbGpuImagePtr img);
++/* Copies boxes, at their place plus srcDx/srcDy in src, to plus dstDx/dstDy
++   in dst; done when it returns. FALSE: nothing was copied (also when
++   too little for the GPU to be worth it). */
++Bool vfbGpuCopy(vfbGpuImagePtr src, vfbGpuImagePtr dst, const BoxRec *boxes, int nbox,
++                int srcDx, int srcDy, int dstDx, int dstDy);
++#else
++static inline vfbGpuImagePtr
++vfbGpuImport(int fd, uint32_t offset, uint32_t stride, int width, int height)
++{
++    return NULL;
++}
++static inline void vfbGpuRelease(vfbGpuImagePtr img) {}
++static inline Bool
++vfbGpuCopy(vfbGpuImagePtr src, vfbGpuImagePtr dst, const BoxRec *boxes, int nbox,
++           int srcDx, int srcDy, int dstDx, int dstDy)
++{
++    return FALSE;
++}
++#endif
 +
 +#endif
 diff -ruN a/include/meson.build b/include/meson.build
 --- a/include/meson.build	2026-11-10 15:44:45.000000000 +0100
-+++ b/include/meson.build	2026-12-20 01:13:32.716069296 +0100
++++ b/include/meson.build	2026-12-21 23:52:29.662733627 +0100
 @@ -6,7 +6,7 @@
  # convert to the old-style 1.x.y version scheme used up to 1.20.x for backwards compatibility
  release = 1 * 10000000 + major * 100000 + minor * 1000 + patch
@@ -1237,7 +1885,7 @@ diff -ruN a/include/meson.build b/include/meson.build
  conf_data.set('HAS_SHM', build_mitshm ? '1' : false)
 diff -ruN a/os/meson.build b/os/meson.build
 --- a/os/meson.build	2026-11-10 15:44:45.000000000 +0100
-+++ b/os/meson.build	2026-12-20 01:00:57.543786889 +0100
++++ b/os/meson.build	2026-12-21 23:52:29.664733627 +0100
 @@ -88,7 +88,7 @@
  endif
  
@@ -1249,7 +1897,7 @@ diff -ruN a/os/meson.build b/os/meson.build
  libxserver_os = static_library('libxserver_os',
 diff -ruN a/os/utils.c b/os/utils.c
 --- a/os/utils.c	2026-11-10 15:44:45.000000000 +0100
-+++ b/os/utils.c	2026-12-20 12:39:51.688733016 +0100
++++ b/os/utils.c	2026-12-21 23:52:29.665733627 +0100
 @@ -855,7 +855,8 @@
  #endif
  #ifdef LOCK_SERVER
@@ -1337,9 +1985,64 @@ diff -ruN a/os/utils.c b/os/utils.c
          if (*type == 'r') {
              if (pdes[1] != 1) {
                  /* stdout */
+diff -ruN a/present/present.c b/present/present.c
+--- a/present/present.c	2026-11-10 15:44:45.000000000 +0100
++++ b/present/present.c	2026-12-21 23:52:29.666733627 +0100
+@@ -59,6 +59,8 @@
+     return crtc;
+ }
+ 
++present_copy_region_proc present_copy_region_hook;
++
+ /*
+  * Copies the update region from a pixmap to the target drawable
+  */
+@@ -84,12 +86,14 @@
+         (*gc->funcs->ChangeClip)(gc, CT_REGION, update, 0);
+     }
+     ValidateGC(drawable, gc);
+-    (*gc->ops->CopyArea)(&pixmap->drawable,
+-                         drawable,
+-                         gc,
+-                         0, 0,
+-                         pixmap->drawable.width, pixmap->drawable.height,
+-                         x_off, y_off);
++    if (!present_copy_region_hook ||
++        !present_copy_region_hook(drawable, pixmap, gc->pCompositeClip, x_off, y_off))
++        (*gc->ops->CopyArea)(&pixmap->drawable,
++                             drawable,
++                             gc,
++                             0, 0,
++                             pixmap->drawable.width, pixmap->drawable.height,
++                             x_off, y_off);
+     if (update)
+         (*gc->funcs->ChangeClip)(gc, CT_NONE, NULL, 0);
+     FreeScratchGC(gc);
+diff -ruN a/present/present.h b/present/present.h
+--- a/present/present.h	2026-11-10 15:44:45.000000000 +0100
++++ b/present/present.h	2026-12-21 23:52:29.667733627 +0100
+@@ -164,4 +164,18 @@
+ 
+ extern _X_EXPORT uint32_t FakeScreenFps;
+ 
++/*
++ * Copies a presented pixmap into the drawable without the GC: 'clip' is
++ * what CopyArea would draw (screen coordinates for windows), pixmap's
++ * origin lands at x_off, y_off in the drawable. The hook reports damage
++ * itself; FALSE leaves the copy to CopyArea. Xvfb copies on the GPU.
++ */
++typedef Bool (*present_copy_region_proc)(DrawablePtr drawable,
++                                         PixmapPtr pixmap,
++                                         RegionPtr clip,
++                                         int16_t x_off,
++                                         int16_t y_off);
++
++extern _X_EXPORT present_copy_region_proc present_copy_region_hook;
++
+ #endif /* _PRESENT_H_ */
 diff -ruN a/present/present_scmd.c b/present/present_scmd.c
 --- a/present/present_scmd.c	2026-11-10 15:44:45.000000000 +0100
-+++ b/present/present_scmd.c	2026-12-20 22:46:43.226307868 +0100
++++ b/present/present_scmd.c	2026-12-21 23:52:29.668733627 +0100
 @@ -720,6 +720,17 @@
                                          divisor,
                                          remainder,
@@ -1360,7 +2063,7 @@ diff -ruN a/present/present_scmd.c b/present/present_scmd.c
       * Look for a matching presentation already on the list and
 diff -ruN a/xkb/ddxLoad.c b/xkb/ddxLoad.c
 --- a/xkb/ddxLoad.c	2026-11-10 15:44:45.000000000 +0100
-+++ b/xkb/ddxLoad.c	2026-12-20 12:42:47.006841432 +0100
++++ b/xkb/ddxLoad.c	2026-12-21 23:52:29.669733626 +0100
 @@ -80,6 +80,11 @@
  
      if (directory)
