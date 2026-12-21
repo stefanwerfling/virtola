@@ -7,6 +7,7 @@ network indicator works. Virtola writes the phone's state to STATE_FILE.
 The real NetworkManager cannot run here: Android owns the interfaces.
 """
 
+import os
 import uuid
 
 import gi
@@ -15,7 +16,10 @@ gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib  # noqa: E402
 
 STATE_FILE = "/var/lib/virtola/network/state"
+# How often to read the files: rarely when they are watched (catching a
+# change a watch missed), often when they cannot be.
 POLL_SECONDS = 3
+WATCHED_POLL_SECONDS = 60
 VERSION = (1, 52, 1)
 
 NM = "/org/freedesktop/NetworkManager"
@@ -213,6 +217,34 @@ def read_state():
     return state
 
 
+def watch(folders, callback):
+    """Calls callback shortly after a file in one of folders changes (Virtola
+    replaces them by renaming). Each look at a file costs a stop in proot, so
+    this beats reading them every few seconds. Returns the monitors, which
+    must be kept."""
+    monitors = []
+    pending = []
+
+    def fire():
+        pending.clear()
+        callback()
+        return False
+
+    def changed(*_):
+        if not pending:
+            pending.append(GLib.timeout_add(100, fire))
+
+    for folder in folders:
+        try:
+            monitor = Gio.File.new_for_path(folder).monitor_directory(
+                Gio.FileMonitorFlags.WATCH_MOVES, None)
+        except GLib.Error:
+            continue
+        monitor.connect("changed", changed)
+        monitors.append(monitor)
+    return monitors
+
+
 class Bridge:
     def __init__(self, connection):
         self.connection = connection
@@ -225,7 +257,9 @@ class Bridge:
         connection.register_object("/org/freedesktop", OBJECT_MANAGER,
                                    self.on_object_manager, None, None)
         self.refresh()
-        GLib.timeout_add_seconds(POLL_SECONDS, self.poll)
+        self.monitors = watch([os.path.dirname(STATE_FILE)], self.refresh)
+        seconds = WATCHED_POLL_SECONDS if self.monitors else POLL_SECONDS
+        GLib.timeout_add_seconds(seconds, self.poll)
 
     # --- Model -------------------------------------------------------------
 
