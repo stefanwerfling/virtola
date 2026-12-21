@@ -13,10 +13,17 @@
 #   socketpair(2) send thousands per second (Firefox: some 1500, each frame
 #   crossing several threads). Those sockets now get descriptors from 512
 #   up, and the seccomp filter lets the messages on all others through.
-#   Firefox shows 55-58 instead of 51-56 frames per second. Credentials sent
-#   on a socketpair(2) (SCM_CREDENTIALS) aren't adjusted to the fake user
-#   anymore, nor on any socket of a program that limits itself to fewer than
-#   513 open files (PulseAudio did: guest/etc/pulse/daemon.conf.d).
+#   Unix domain stream sockets only need what they send looked at (the
+#   credentials), so they stay below 768, and only from there on is what a
+#   socket receives too: X clients read every reply and event with
+#   recvmsg(2). With Firefox animating, proot stops the machine's processes
+#   some 140 instead of 1800 times per second (S23); Firefox shows 55-58
+#   instead of 51-56 frames per second with 65-80 % instead of ~100 % CPU.
+#   Credentials sent on a socketpair(2) (SCM_CREDENTIALS) aren't adjusted to
+#   the fake user anymore, nor on any socket of a program that limits itself
+#   to fewer than 513 open files (PulseAudio did: guest/etc/pulse/
+#   daemon.conf.d); the peer address a Unix domain stream socket reports to
+#   recvfrom(2) is a host path.
 #
 # Installs into the app's native libraries (Android only runs app files from
 # there, named lib*.so):

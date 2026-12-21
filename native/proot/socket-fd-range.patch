@@ -9,8 +9,8 @@ diff -ruN a/src/syscall/enter.c b/src/syscall/enter.c
 +		 * descriptor moves where the seccomp filter looks for
 +		 * them, at the exit stage.  */
 +		tracee->pending_socket_move =
-+			socket_fd_must_move(peek_reg(tracee, CURRENT, SYSARG_1), type);
-+		if (tracee->pending_socket_move) {
++			socket_fd_base(peek_reg(tracee, CURRENT, SYSARG_1), type);
++		if (tracee->pending_socket_move != 0) {
 +			tracee->sysexit_pending = true;
 +			tracee->restart_how = PTRACE_SYSCALL;
 +		}
@@ -21,31 +21,34 @@ diff -ruN a/src/syscall/enter.c b/src/syscall/enter.c
 diff -ruN a/src/syscall/exit.c b/src/syscall/exit.c
 --- a/src/syscall/exit.c
 +++ b/src/syscall/exit.c
-@@ -141,6 +141,14 @@
+@@ -141,6 +141,16 @@
  
  	case PR_accept:
  	case PR_accept4:
-+		/* A connection to a socket that moved moves as well, see
-+		 * socket_fd_must_move().  */
++		/* A connection to a socket that moved moves the same
++		 * way, see socket_fd_base().  */
 +		if ((int) syscall_result >= 0
 +		    && (int) peek_reg(tracee, ORIGINAL, SYSARG_1) >= SOCKET_FD_BASE)
 +			move_socket_fd(tracee, (int) syscall_result,
 +				       syscall_number == PR_accept4
-+				       ? peek_reg(tracee, ORIGINAL, SYSARG_4) : 0);
++				       ? peek_reg(tracee, ORIGINAL, SYSARG_4) : 0,
++				       (int) peek_reg(tracee, ORIGINAL, SYSARG_1) >= SOCKET_RECV_FD_BASE
++				       ? SOCKET_RECV_FD_BASE : SOCKET_FD_BASE);
 +
  		/* Nothing special to do if no sockaddr was specified.  */
  		if (peek_reg(tracee, ORIGINAL, SYSARG_2) == 0)
  			goto end;
-@@ -905,6 +913,13 @@
+@@ -905,6 +915,14 @@
  		/* Record the fd we substituted for an AF_NETLINK request,
  		 * or the NETLINK_ROUTE socket the host granted as is.  */
  		record_netlink_socket(tracee, (int) syscall_result);
 +
 +		/* See case PR_socket in enter.c.  */
-+		if (tracee->pending_socket_move) {
-+			tracee->pending_socket_move = false;
++		if (tracee->pending_socket_move != 0) {
 +			move_socket_fd(tracee, (int) syscall_result,
-+				       peek_reg(tracee, ORIGINAL, SYSARG_2));
++				       peek_reg(tracee, ORIGINAL, SYSARG_2),
++				       tracee->pending_socket_move);
++			tracee->pending_socket_move = 0;
 +		}
  		goto end;
  
@@ -99,32 +102,33 @@ diff -ruN a/src/syscall/seccomp.c b/src/syscall/seccomp.c
  #include "extension/extension.h"
  #include "cli/note.h"
  
-@@ -175,9 +176,63 @@
+@@ -175,9 +176,64 @@
  	return add_statements(program, n, statements);
  }
  
-+/* The syscalls that send or receive messages on a socket: PRoot
-+ * handles them only on the descriptors of SOCKET_FD_BASE or above, see
-+ * socket_fd_must_move().  */
-+static bool is_socket_message_syscall(word_t sysnum)
++/* The lowest descriptor on which PRoot handles the syscall @sysnum if
++ * it sends or receives messages on a socket, otherwise 0.  See
++ * socket_fd_base().  */
++static int socket_message_fd_base(word_t sysnum)
 +{
 +	switch (sysnum) {
 +	case PR_sendmsg:
 +	case PR_sendmmsg:
 +	case PR_sendto:
++		return SOCKET_FD_BASE;
 +	case PR_recvmsg:
 +	case PR_recvmmsg:
 +	case PR_recvmmsg_time64:
 +	case PR_recvfrom:
-+		return true;
++		return SOCKET_RECV_FD_BASE;
 +	default:
-+		return false;
++		return 0;
 +	}
 +}
 +
 +#define LENGTH_TRACE_SOCKET_FD 5
 +
-+static int add_trace_socket_fd(struct sock_fprog *program, word_t syscall, int flag)
++static int add_trace_socket_fd(struct sock_fprog *program, word_t syscall, int flag, int base)
 +{
 +	const size_t fd_offset = offsetof(struct seccomp_data, args[0]);
 +
@@ -140,7 +144,7 @@ diff -ruN a/src/syscall/seccomp.c b/src/syscall/seccomp.c
 +		 * kernel).  Compared unsigned, a negative one is traced
 +		 * too, as before.  */
 +		BPF_STMT(BPF_LD + BPF_W + BPF_ABS, fd_offset),
-+		BPF_JUMP(BPF_JMP + BPF_JGE + BPF_K, SOCKET_FD_BASE, 1, 0),
++		BPF_JUMP(BPF_JMP + BPF_JGE + BPF_K, base, 1, 0),
 +
 +		/* The accumulator no longer holds the syscall number, so
 +		 * this block decides either way.  */
@@ -148,7 +152,7 @@ diff -ruN a/src/syscall/seccomp.c b/src/syscall/seccomp.c
 +		BPF_STMT(BPF_RET + BPF_K, SECCOMP_RET_TRACE + flag),
 +	};
 +
-+	DEBUG_FILTER("FILTER:     trace if syscall == %ld and fd >= %d\n", syscall, SOCKET_FD_BASE);
++	DEBUG_FILTER("FILTER:     trace if syscall == %ld and fd >= %d\n", syscall, base);
 +
 +	return add_statements(program, LENGTH_TRACE_SOCKET_FD, statements);
 +}
@@ -158,13 +162,13 @@ diff -ruN a/src/syscall/seccomp.c b/src/syscall/seccomp.c
 -	return sysnum == PR_ioctl ? LENGTH_TRACE_IOCTL : LENGTH_TRACE_SYSCALL;
 +	if (sysnum == PR_ioctl)
 +		return LENGTH_TRACE_IOCTL;
-+	if (is_socket_message_syscall(sysnum))
++	if (socket_message_fd_base(sysnum) != 0)
 +		return LENGTH_TRACE_SOCKET_FD;
 +	return LENGTH_TRACE_SYSCALL;
  }
  
  static int end_arch_section(struct sock_fprog *program, size_t nb_trace_statements)
-@@ -344,9 +399,12 @@
+@@ -344,9 +400,13 @@
  					continue;
  
  				/* Filter: trace if handled syscall */
@@ -173,8 +177,9 @@ diff -ruN a/src/syscall/seccomp.c b/src/syscall/seccomp.c
 -					: add_trace_syscall(&program, syscall, sysnums[k].flags);
 +				if (sysnums[k].value == PR_ioctl)
 +					status = add_trace_ioctl(&program, syscall, sysnums[k].flags);
-+				else if (is_socket_message_syscall(sysnums[k].value))
-+					status = add_trace_socket_fd(&program, syscall, sysnums[k].flags);
++				else if (socket_message_fd_base(sysnums[k].value) != 0)
++					status = add_trace_socket_fd(&program, syscall, sysnums[k].flags,
++								     socket_message_fd_base(sysnums[k].value));
 +				else
 +					status = add_trace_syscall(&program, syscall, sysnums[k].flags);
  				if (status < 0)
@@ -193,54 +198,63 @@ diff -ruN a/src/syscall/socket.c b/src/syscall/socket.c
  #include "tracee/tracee.h"
  #include "tracee/mem.h"
  #include "tracee/abi.h"
-@@ -1406,3 +1409,80 @@
+@@ -1406,3 +1409,89 @@
  	poke_reg(tracee, SYSARG_2, address);
  	return 0;
  }
 +
 +/**
-+ * Tell whether the descriptor of a socket(@domain, @type, ...) has to
-+ * move to SOCKET_FD_BASE or above.  The seccomp filter stops a tracee
-+ * for sendmsg(2), recvmsg(2) and the like only on these descriptors:
-+ * each stop costs tens of microseconds, and programs that talk to
-+ * themselves through socketpair(2) -- browsers, for one -- send
-+ * thousands of messages per second.
++ * Tell where the descriptor of a socket(@domain, @type, ...) has to
++ * move: SOCKET_FD_BASE or above, SOCKET_RECV_FD_BASE or above, or
++ * nowhere (0).  The seccomp filter stops a tracee for sendmsg(2),
++ * recvmsg(2) and the like only on these descriptors: each stop costs
++ * tens of microseconds, and programs that talk to themselves through
++ * socketpair(2) -- browsers, for one -- send thousands of messages per
++ * second, X clients read every reply and event with recvmsg(2)
++ * (libxcb).
 + *
-+ * Every socket made with socket(2) may need PRoot: Unix domain sockets
-+ * for their addresses and the credentials sent on them (fake_id0),
-+ * netlink sockets for their emulation, datagram sockets of any domain
-+ * for the port_switch extension.  Except TCP sockets: a connected
-+ * stream ignores the address of sendto(2) and reports none to
-+ * recvfrom(2), and connect(2) is handled on its own.  The connections
-+ * accept(2) returns on a socket that moved move too: servers send
-+ * credentials on them (PulseAudio), which the kernel refuses unless
-+ * fake_id0 puts in the real user.  Descriptors made otherwise --
-+ * socketpair(2), received with SCM_RIGHTS, dup(2) to a lower number --
-+ * stay where they are.  */
-+bool socket_fd_must_move(word_t domain, word_t type)
++ * TCP sockets stay where they are: a connected stream ignores the
++ * address of sendto(2) and reports none to recvfrom(2), and connect(2)
++ * is handled on its own.  Unix domain stream sockets need PRoot for
++ * the credentials sent on them (fake_id0), but not for what they
++ * receive: only the address of their peer, a host path, isn't
++ * translated anymore.  All other sockets need it both ways: netlink
++ * sockets for their emulation, datagram sockets for their addresses
++ * (Unix domain) or the port_switch extension (Internet).
++ *
++ * The connections accept(2) returns on a socket that moved move the
++ * same way: servers send credentials on them (PulseAudio), which the
++ * kernel refuses unless fake_id0 puts in the real user.  Descriptors
++ * made otherwise -- socketpair(2), received with SCM_RIGHTS, dup(2) to
++ * a lower number -- stay where they are.  */
++int socket_fd_base(word_t domain, word_t type)
 +{
 +	const int base_type = (int) (type & 0xf);
 +
-+	return !((domain == AF_INET || domain == AF_INET6) && base_type == SOCK_STREAM);
++	if ((domain == AF_INET || domain == AF_INET6) && base_type == SOCK_STREAM)
++		return 0;
++	if (domain == AF_UNIX && base_type == SOCK_STREAM)
++		return SOCKET_FD_BASE;
++	return SOCKET_RECV_FD_BASE;
 +}
 +
 +/**
 + * Exit stage of the socket(2) or accept4(2) of @tracee that returned
-+ * @fd, made with @type (its SOCK_CLOEXEC flag): chain the fcntl(2) that copies @fd to SOCKET_FD_BASE or above,
-+ * see finish_socket_fd_move() for the rest.  The kernel picks the
-+ * lowest free number there, so the threads of a tracee can't take the
-+ * same one.
++ * @fd, made with @type (its SOCK_CLOEXEC flag): chain the fcntl(2)
++ * that copies @fd to @base or above, see finish_socket_fd_move() for
++ * the rest.  The kernel picks the lowest free number there, so the
++ * threads of a tracee can't take the same one.
 + */
-+void move_socket_fd(Tracee *tracee, int fd, word_t type)
++void move_socket_fd(Tracee *tracee, int fd, word_t type, int base)
 +{
 +	int status;
 +
-+	if (fd < 0 || fd >= SOCKET_FD_BASE)
++	if (fd < 0 || fd >= base)
 +		return;
 +
 +	status = register_chained_syscall(tracee, PR_fcntl, fd,
 +					  (type & SOCK_CLOEXEC) != 0 ? F_DUPFD_CLOEXEC : F_DUPFD,
-+					  SOCKET_FD_BASE, 0, 0, 0);
++					  base, 0, 0, 0);
 +	if (status < 0)
 +		return;
 +
@@ -250,8 +264,8 @@ diff -ruN a/src/syscall/socket.c b/src/syscall/socket.c
 +/**
 + * Exit stage of the fcntl(2) chained by move_socket_fd(): close the
 + * original descriptor and return the copy instead.  If the copy
-+ * failed -- the tracee lowered its RLIMIT_NOFILE below SOCKET_FD_BASE,
-+ * or has no descriptors left there -- the socket stays where it is,
++ * failed -- the tracee lowered its RLIMIT_NOFILE below the base, or
++ * has no descriptors left there -- the socket stays where it is,
 + * and the messages on it aren't translated.
 + */
 +void finish_socket_fd_move(Tracee *tracee)
@@ -262,8 +276,8 @@ diff -ruN a/src/syscall/socket.c b/src/syscall/socket.c
 +	tracee->moving_socket_fd = 0;
 +
 +	if (to < 0) {
-+		VERBOSE(tracee, 1, "socket: can't move fd %d to %d or above: %s",
-+			from, SOCKET_FD_BASE, strerror(-to));
++		VERBOSE(tracee, 1, "socket: can't move fd %d up: %s",
++			from, strerror(-to));
 +		force_chain_final_result(tracee, (word_t) from);
 +		return;
 +	}
@@ -277,21 +291,24 @@ diff -ruN a/src/syscall/socket.c b/src/syscall/socket.c
 diff -ruN a/src/syscall/socket.h b/src/syscall/socket.h
 --- a/src/syscall/socket.h
 +++ b/src/syscall/socket.h
-@@ -43,4 +43,17 @@
+@@ -43,4 +43,20 @@
  int peek_socketcall_args(const Tracee *tracee, word_t args_addr, word_t *args, size_t nb_args);
  int push_socketcall_args(Tracee *tracee, const word_t *args, size_t nb_args);
  
 +/* The descriptors of the sockets whose messages PRoot may have to
-+ * translate are moved to this number or above, so the seccomp filter
++ * translate are moved to these numbers or above, so the seccomp filter
 + * lets the messages on all other sockets through without stopping the
-+ * tracee, see syscall/seccomp.c.  Low enough for the 1024 descriptors
-+ * select(2) and the usual RLIMIT_NOFILE allow to leave room for 512
-+ * such sockets; a tracee with more files open than that only has the
-+ * messages on its others stopped for too.  */
++ * tracee, see syscall/seccomp.c: from SOCKET_FD_BASE up the messages
++ * sent, from SOCKET_RECV_FD_BASE up those received too.  Low enough
++ * for the 1024 descriptors select(2) and the usual RLIMIT_NOFILE allow
++ * to leave room for 256 sockets of each kind; more of the first kind
++ * take numbers of the second, a tracee with more files open than that
++ * only has the messages on its others stopped for too.  */
 +#define SOCKET_FD_BASE 512
++#define SOCKET_RECV_FD_BASE 768
 +
-+bool socket_fd_must_move(word_t domain, word_t type);
-+void move_socket_fd(Tracee *tracee, int fd, word_t type);
++int socket_fd_base(word_t domain, word_t type);
++void move_socket_fd(Tracee *tracee, int fd, word_t type, int base);
 +void finish_socket_fd_move(Tracee *tracee);
 +
  #endif /* SOCKET_H */
@@ -327,15 +344,16 @@ diff -ruN a/src/syscall/syscall.c b/src/syscall/syscall.c
 diff -ruN a/src/tracee/tracee.h b/src/tracee/tracee.h
 --- a/src/tracee/tracee.h
 +++ b/src/tracee/tracee.h
-@@ -153,6 +153,13 @@
+@@ -153,6 +153,14 @@
  	bool pending_real_netlink_socket;
  	bool pending_netlink_connect;
  
-+	/* The socket(2) PRoot moves the descriptor of, from its enter
-+	 * stage to its exit stage; then the descriptor being moved,
-+	 * plus one, until the fcntl(2) chained to copy it returns (0
-+	 * otherwise).  See move_socket_fd() in syscall/socket.c.  */
-+	bool pending_socket_move;
++	/* Where the descriptor of a socket(2) moves, from its enter
++	 * stage to its exit stage (0 otherwise); then the descriptor
++	 * being moved, plus one, until the fcntl(2) chained to copy it
++	 * returns (0 otherwise).  See move_socket_fd() in
++	 * syscall/socket.c.  */
++	int pending_socket_move;
 +	int moving_socket_fd;
 +
  	/* The bind(2) of a socket whose host path is too long for
