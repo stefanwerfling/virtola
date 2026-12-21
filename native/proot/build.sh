@@ -1,11 +1,22 @@
 #!/bin/sh
 # Builds proot, which runs every machine, from Termux's sources: the same
-# version (5.1.107.105) the app shipped as Termux's prebuilt binary, with one
-# change, seccomp-ioctl.patch. proot stops a machine's process for each
-# ioctl(2) to look at it, although it only handles a few terminal and
-# network requests; GPU drivers issue thousands per second (Turnip, through
-# /dev/kgsl-3d0), and each stop costs tens of microseconds. The seccomp
-# filter now looks at the request and lets all others run unstopped.
+# version (5.1.107.105) the app shipped as Termux's prebuilt binary, with two
+# changes. proot stops a machine's process for each syscall it may have to
+# translate, and each stop costs tens of microseconds:
+# - seccomp-ioctl.patch: it only handles a few terminal and network ioctl(2)
+#   requests, but GPU drivers issue thousands per second (Turnip, through
+#   /dev/kgsl-3d0). The seccomp filter now looks at the request and lets all
+#   others run unstopped.
+# - socket-fd-range.patch: it only translates the messages (sendmsg(2),
+#   recvmsg(2) and the like) on sockets made with socket(2) and their
+#   accepted connections, but programs that talk to themselves through
+#   socketpair(2) send thousands per second (Firefox: some 1500, each frame
+#   crossing several threads). Those sockets now get descriptors from 512
+#   up, and the seccomp filter lets the messages on all others through.
+#   Firefox shows 55-58 instead of 51-56 frames per second. Credentials sent
+#   on a socketpair(2) (SCM_CREDENTIALS) aren't adjusted to the fake user
+#   anymore, nor on any socket of a program that limits itself to fewer than
+#   513 open files (PulseAudio did: guest/etc/pulse/daemon.conf.d).
 #
 # Installs into the app's native libraries (Android only runs app files from
 # there, named lib*.so):
@@ -41,6 +52,7 @@ SRC=$WORK/proot-$PROOT
 rm -rf "$SRC" "$WORK/include" "$WORK/lib"
 (cd "$WORK" && unzip -q proot.zip)
 patch -d "$SRC" -p1 < seccomp-ioctl.patch
+patch -d "$SRC" -p1 < socket-fd-range.patch
 
 # Only talloc's header is needed; proot links against the shipped library.
 mkdir -p "$WORK/include" "$WORK/lib"
