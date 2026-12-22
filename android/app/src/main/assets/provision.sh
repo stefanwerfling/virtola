@@ -145,6 +145,7 @@ cat > /usr/local/lib/virtola/boot.sh <<'EOF'
 #   VIRTOLA_USER      desktop user
 #   VIRTOLA_X_SERVER  "native" if Virtola already runs the X server outside
 #                     the machine (faster); otherwise Xvfb is started here
+#   VIRTOLA_GPU       "turnip" if OpenGL runs on the GPU through Turnip
 # Virtola shows the framebuffer from /tmp/virtola-fb/$VIRTOLA_DISPLAY and
 # sends input through the X socket. Only the socket file is used (no TCP, no
 # abstract socket), so other Android apps cannot connect.
@@ -176,14 +177,22 @@ mkdir -p /run/dbus
 rm -f /run/dbus/pid
 dbus-daemon --system --fork
 
+# Cinnamon's full session when OpenGL runs on the GPU through Turnip
+# (VIRTOLA_GPU=turnip); it costs less CPU than cinnamon2d there. Otherwise
+# cinnamon2d, Cinnamon's session for software rendering, which virgl's
+# virpipe driver also counts as.
+SESSION=cinnamon2d
+if [ "${VIRTOLA_GPU:-}" = turnip ]; then
+    SESSION=cinnamon
+fi
+
 echo "VIRTOLA_READY display=:$D"
-# cinnamon2d: Cinnamon's software-rendering session, there is no GPU here.
 # Without logind the session type must come from the environment: otherwise
 # muffin exits ("Unsupported session type") and the session aborts.
 exec su "$U" -s /bin/sh -c "cd '$HOME_DIR' && \
     DISPLAY=:$D XDG_SESSION_TYPE=x11 XDG_SESSION_DESKTOP=cinnamon \
     DESKTOP_SESSION=cinnamon XDG_CURRENT_DESKTOP=X-Cinnamon \
-    exec dbus-launch --exit-with-session cinnamon-session --session cinnamon2d"
+    exec dbus-launch --exit-with-session cinnamon-session --session $SESSION"
 EOF
 chmod +x /usr/local/lib/virtola/boot.sh
 

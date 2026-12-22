@@ -43,7 +43,8 @@ object GpuBridge {
 
     /** Environment that makes Mesa in the machine use Zink on Turnip. */
     private val TURNIP_ENV = mapOf(
-        // Tells libvirtola-gl (native/gl) to let Cinnamon's 2D session use it.
+        // Makes the boot script start Cinnamon's full session, and tells
+        // libvirtola-gl (native/gl) to let a 2D session use Zink as well.
         "VIRTOLA_GPU" to "turnip",
         "MESA_LOADER_DRIVER_OVERRIDE" to "zink",
         // Without DRI3, GLX only takes Zink when told it may present

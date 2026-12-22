@@ -554,6 +554,7 @@ class MachineRunner(
         /** SHA-256 of desktop boot scripts older Virtola versions installed. */
         private val PREVIOUS_BOOT_SCRIPTS = setOf(
             "d5713cdce1b0e773d9d78c07b9a71980bc80d2596a08e9e2b89c2f77d8173cd7",
+            "1e1dbe6136abedc993f66b80b8dfd1228bef102f7eace86d8c5e97ed07b630d8",
         )
         private const val SETTINGS_SCRIPT = "/usr/local/lib/virtola/apply-settings.sh"
         private const val START_MARKER = "--- start"
