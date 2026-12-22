@@ -139,6 +139,7 @@ class MachineRunner(
         check(installer.isInstalled(id)) { "The machine is not set up yet." }
         check(!installer.isInstalling(id)) { "The machine is being set up." }
         check(!installer.isExporting(id)) { "The machine is being exported." }
+        check(!installer.isDeleting(id)) { "The machine is being deleted." }
         val encrypted = HomeVault.exists(machineDir(id))
         if (encrypted) {
             val key = homeKey(id, password)

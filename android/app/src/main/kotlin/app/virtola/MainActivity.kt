@@ -86,7 +86,6 @@ class MainActivity : FlutterActivity() {
                     Thread {
                         val r = runCatching {
                             MachineInstaller.validateId(id)
-                            check(!runner.isRunning(id)) { "Stop the machine first." }
                             installer.delete(id)
                             HomeVault.deleteDeviceKey(id)
                         }

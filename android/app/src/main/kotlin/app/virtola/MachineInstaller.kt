@@ -97,10 +97,31 @@ class MachineInstaller(
         return true
     }
 
-    /** Deletes all files of a machine. Never follows symlinks out of the rootfs. */
+    private val deleting = ConcurrentHashMap.newKeySet<String>()
+
+    /** Whether the machine's files are being deleted (it must not start meanwhile). */
+    fun isDeleting(id: String) = id in deleting
+
+    /**
+     * Deletes all files of a stopped machine. Never follows symlinks out of
+     * the rootfs. Large machines take a while; until done, the machine
+     * cannot be started, exported or deleted again.
+     */
     fun delete(id: String) {
         require(id !in running) { "Machine is being installed" }
-        deleteTree(machineDir(id).toPath())
+        val runner = Virtola.runner(context)
+        // Under the runner's lock (MachineRunner.start holds it): a start has
+        // either finished, and is seen here, or comes later and sees this.
+        synchronized(runner) {
+            check(!runner.isRunning(id)) { "Stop the machine first." }
+            check(id !in exporting) { "The machine is being exported." }
+            check(deleting.add(id)) { "The machine is being deleted." }
+        }
+        try {
+            deleteTree(machineDir(id).toPath())
+        } finally {
+            deleting.remove(id)
+        }
     }
 
     private fun installBlocking(id: String, locale: String?) {
@@ -296,7 +317,10 @@ class MachineInstaller(
         check(!HomeVault.exists(machineDir(id)) || HomeVault.isSealed(machineDir(id))) {
             "The home folder is not encrypted yet; start and stop the machine once."
         }
-        check(exporting.add(id)) { "The machine is being exported." }
+        synchronized(Virtola.runner(context)) {
+            check(id !in deleting) { "The machine is being deleted." }
+            check(exporting.add(id)) { "The machine is being exported." }
+        }
         ContainerService.update(context)
         Thread {
             try {

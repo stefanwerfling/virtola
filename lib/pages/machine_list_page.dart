@@ -212,7 +212,13 @@ class MachineListPage extends StatelessWidget {
       return;
     }
     final messenger = ScaffoldMessenger.of(context);
-    final error = await controller.delete(m);
+    // Deleting a large machine takes a while; the dialog keeps its buttons
+    // (start, delete again) out of reach meanwhile.
+    final error = await _withProgress(
+      context,
+      'Deleting "${m.name}" ...',
+      () => controller.delete(m),
+    );
     if (error != null) messenger.showSnackBar(SnackBar(content: Text(error)));
   }
 
