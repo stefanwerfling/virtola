@@ -39,23 +39,32 @@ object GuestFiles {
         val manifest = File(rootfs, MANIFEST)
         val placed = if (manifest.isFile) manifest.readLines().filter { it.isNotBlank() }
         else DROPPED_BEFORE_MANIFEST
-        // The guest can write the manifest: delete only inside the root
-        // filesystem, and never through a folder that links elsewhere.
-        val root = rootfs.canonicalPath + File.separator
         for (path in placed) {
             if (path in shipped) continue
-            val file = File(rootfs, path)
-            val folder = file.parentFile?.canonicalFile ?: continue
-            if (!(folder.path + File.separator).startsWith(root)) continue
-            val inside = File(folder, file.name)
-            if (inside.isFile && inside.delete()) Log.i(TAG, "Removed $path, no longer shipped")
+            val file = inside(rootfs, path) ?: continue
+            if (file.isFile && file.delete()) Log.i(TAG, "Removed $path, no longer shipped")
         }
         val text = shipped.sorted().joinToString("\n", postfix = "\n")
         if (manifest.isFile && manifest.readText() == text) return
-        manifest.parentFile?.mkdirs()
-        val tmp = File(manifest.parentFile, ".${manifest.name}.virtola-tmp")
+        val target = inside(rootfs, MANIFEST) ?: return
+        target.parentFile?.mkdirs()
+        val tmp = File(target.parentFile, ".${target.name}.virtola-tmp")
         tmp.writeText(text)
-        if (!tmp.renameTo(manifest)) tmp.delete()
+        if (!tmp.renameTo(target)) tmp.delete()
+    }
+
+    /**
+     * [path] in [rootfs] with its folder resolved, or null when a folder on
+     * the way links outside [rootfs]. The guest owns the root filesystem
+     * and may have planted such links, or written the manifest; following
+     * them would let it make the app change its own files.
+     */
+    private fun inside(rootfs: File, path: String): File? {
+        val file = File(rootfs, path)
+        val folder = file.parentFile?.canonicalFile ?: return null
+        val root = rootfs.canonicalFile
+        if (folder != root && !folder.path.startsWith(root.path + File.separator)) return null
+        return File(folder, file.name)
     }
 
     private fun copyTree(context: Context, assetPath: String, rootfs: File, shipped: MutableList<String>) {
@@ -65,7 +74,10 @@ object GuestFiles {
             val bytes = context.assets.open(assetPath).use { it.readBytes() }
             val path = assetPath.removePrefix("$ROOT/")
             shipped += path
-            val target = File(rootfs, path)
+            val target = inside(rootfs, path) ?: run {
+                Log.w(TAG, "Not placing $path: a folder on the way leads out of the machine")
+                return
+            }
             if (target.isFile && target.readBytes().contentEquals(bytes)) return
             target.parentFile?.mkdirs()
             val tmp = File(target.parentFile, ".${target.name}.virtola-tmp")
