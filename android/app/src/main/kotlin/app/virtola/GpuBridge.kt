@@ -35,6 +35,8 @@ object GpuBridge {
     private const val KGSL = "/dev/kgsl-3d0"
     /** Guest path of Turnip's Vulkan driver manifest (from the guest files). */
     private const val TURNIP_ICD = "/usr/share/vulkan/icd.d/virtola_turnip.json"
+    /** Guest path of Virtola's Mesa build (from the guest files). */
+    private const val MESA_DIR = "/usr/local/lib/virtola/mesa"
     /** Vulkan's loader, which Debian's Mesa always pulls in. */
     private const val VULKAN_LOADER = "usr/lib/aarch64-linux-gnu/libvulkan.so.1"
 
@@ -52,6 +54,9 @@ object GpuBridge {
         "LIBGL_KOPPER_DRI2" to "1",
         // Only Turnip: Debian's own freedreno driver knows no KGSL.
         "VK_ICD_FILENAMES" to TURNIP_ICD,
+        // Virtola's build of Mesa's OpenGL side (native/mesa), Zink only,
+        // in place of Debian's; without it, Debian's is used as before.
+        "LD_LIBRARY_PATH" to MESA_DIR,
     )
 
     /** Added to [TURNIP_ENV] for an X server without DRI3 (Xvfb in the machine). */
