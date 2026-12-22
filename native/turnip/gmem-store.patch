@@ -1,0 +1,25 @@
+--- a/src/freedreno/vulkan/tu_pass.cc
++++ b/src/freedreno/vulkan/tu_pass.cc
+@@ -816,6 +816,22 @@
+          stencil_load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+    }
+ 
++   /* Virtola: drawing straight to memory (sysmem) keeps what a render pass
++    * drew whatever its store op, so drivers and apps that discard contents
++    * they later load again work there and break only when drawing in GMEM.
++    * Debian's Zink (26.1) does this: when it splits one OpenGL render pass
++    * into several, the first part gets the DONT_CARE meant for the end of
++    * the whole pass, so Firefox's tiles lost their depth between the parts
++    * and kept stale content. Store single-sampled attachments in GMEM too,
++    * as sysmem does; multisampled ones, often only resolved, still skip it.
++    */
++   if (att->samples == 1) {
++      if (store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE)
++         store_op = VK_ATTACHMENT_STORE_OP_STORE;
++      if (stencil_store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE)
++         stencil_store_op = VK_ATTACHMENT_STORE_OP_STORE;
++   }
++
+    /* load/store ops */
+    att->clear_mask =
+       (load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) ? VK_IMAGE_ASPECT_COLOR_BIT : 0;

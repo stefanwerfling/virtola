@@ -4,8 +4,9 @@
 # does. Debian's Turnip only knows the Linux kernel's msm driver, which
 # phones do not have. With Mesa's Zink (already in Debian) on top, OpenGL in
 # the machine runs on the GPU directly instead of through the virgl server.
-# Four changes to Mesa, wsi-sw-damage.patch, bo-reuse.patch,
-# kgsl-display.patch and wsi-wait-gpu.patch: see there and below.
+# Five changes to Mesa, wsi-sw-damage.patch, bo-reuse.patch,
+# kgsl-display.patch, wsi-wait-gpu.patch and gmem-store.patch: see there and
+# below.
 #
 # Installs into the guest files the app copies into every machine:
 #   usr/local/lib/virtola/libvulkan_virtola_turnip.so
@@ -134,6 +135,10 @@ patch -d "$SRC" -p1 < "$OLDPWD/kgsl-display.patch"
 # Turnip has no other implicit sync: WSI waits for the GPU before presenting,
 # in X11's present thread so the app can already record the next frame.
 patch -d "$SRC" -p1 < "$OLDPWD/wsi-wait-gpu.patch"
+# Store what a render pass drew in GMEM even when told not to, as drawing
+# straight to memory does: Debian's Zink drops depth between the parts of a
+# split render pass, which left stale tiles in Firefox.
+patch -d "$SRC" -p1 < "$OLDPWD/gmem-store.patch"
 
 FLAGS="'--target=aarch64-linux-gnu', '--sysroot=$SYSROOT'"
 cat > debian-arm64.ini <<INI
