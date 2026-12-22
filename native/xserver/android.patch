@@ -566,9 +566,8 @@ diff -ruN a/glx/meson.build b/glx/meson.build
  
  libxserver_glx = []
  if build_glx
-diff -ruN a/hw/vfb/InitOutput.c b/hw/vfb/InitOutput.c
 --- a/hw/vfb/InitOutput.c	2026-11-10 15:44:45.000000000 +0100
-+++ b/hw/vfb/InitOutput.c	2026-12-21 23:52:29.653733627 +0100
++++ b/hw/vfb/InitOutput.c	2026-12-22 01:09:36.880749495 +0100
 @@ -55,6 +55,12 @@
  #endif                          /* HAVE_MMAP */
  #include <sys/stat.h>
@@ -681,7 +680,21 @@ diff -ruN a/hw/vfb/InitOutput.c b/hw/vfb/InitOutput.c
      }
  
      if (pvfb->pXWDHeader) {
-@@ -869,12 +930,25 @@
+@@ -826,6 +887,13 @@
+     memset (&modeInfo, '\0', sizeof (modeInfo));
+     modeInfo.width = pScreen->width;
+     modeInfo.height = pScreen->height;
++    /* Virtola: give the mode a 60 Hz timing, the rate Present's fake vblank
++     * runs at. Without one, clients compute 0/0 as the refresh rate: Muffin
++     * (Cinnamon) then scheduled frames so that it stopped drawing after the
++     * first, spinning on the CPU over a black screen. */
++    modeInfo.hTotal = pScreen->width;
++    modeInfo.vTotal = pScreen->height;
++    modeInfo.dotClock = (CARD32) pScreen->width * pScreen->height * 60;
+     modeInfo.nameLength = strlen (name);
+ 
+     mode = RRModeGet (&modeInfo, name);
+@@ -869,12 +937,25 @@
      if (dpiy == 0)
          dpiy = 100;
  
@@ -707,7 +720,7 @@ diff -ruN a/hw/vfb/InitOutput.c b/hw/vfb/InitOutput.c
      pbits = vfbAllocateFramebufferMemory(pvfb);
      if (!pbits)
          return FALSE;
-@@ -928,6 +1002,15 @@
+@@ -928,6 +1009,15 @@
      if (!ret)
          return FALSE;
  
@@ -723,7 +736,7 @@ diff -ruN a/hw/vfb/InitOutput.c b/hw/vfb/InitOutput.c
      if (!vfbRandRInit(pScreen))
         return FALSE;
  
-@@ -948,6 +1031,15 @@
+@@ -948,6 +1038,15 @@
      pvfb->closeScreen = pScreen->CloseScreen;
      pScreen->CloseScreen = vfbCloseScreen;
  
