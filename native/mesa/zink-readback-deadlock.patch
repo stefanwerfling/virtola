@@ -1,0 +1,53 @@
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -46,6 +46,7 @@
+ #include "util/u_memory.h"
+ #include "util/u_upload_mgr.h"
+ #include "util/os_file.h"
++#include "util/os_time.h"
+ #include "frontend/winsys_handle.h"
+ 
+ #if !defined(__APPLE__)
+@@ -2614,6 +2615,33 @@
+    return NULL;
+ }
+ 
++/* Virtola: the multi-context sync when reading an image waited without
++ * limit for the context that wrote it to flush. A context that only
++ * deferred its flush, and whose thread then waits for this one, never
++ * does: Firefox's WebGL readback (glReadPixels) hung that way for good.
++ * GL does not require another context's unflushed writes to be visible,
++ * so wait a bounded time, then read what is there.
++ */
++static void
++wait_unflushed_write(struct zink_context *ctx, struct zink_resource *res)
++{
++   struct zink_bo *bo = res->obj->bo;
++   int64_t deadline = os_time_get_nano() + 100 * 1000 * 1000;
++   while (bo->writes.u && bo->writes.submit_count == bo->writes.u->submit_count &&
++          zink_batch_usage_is_unflushed(bo->writes.u)) {
++      if (os_time_get_nano() > deadline) {
++         static bool warned;
++         if (!warned) {
++            warned = true;
++            mesa_logw("zink: reading an image without another context's unflushed write");
++         }
++         return;
++      }
++      zink_resource_usage_try_wait(ctx, res, ZINK_RESOURCE_ACCESS_WRITE);
++   }
++   zink_resource_usage_wait(ctx, res, ZINK_RESOURCE_ACCESS_WRITE);
++}
++
+ static void *
+ zink_image_map(struct pipe_context *pctx,
+                   struct pipe_resource *pres,
+@@ -2679,7 +2707,7 @@
+          assert(!(usage & TC_TRANSFER_MAP_THREADED_UNSYNC));
+          /* force multi-context sync */
+          if (zink_resource_usage_is_unflushed_write(res))
+-            zink_resource_usage_wait(ctx, res, ZINK_RESOURCE_ACCESS_WRITE);
++            wait_unflushed_write(ctx, res);
+          zink_transfer_copy_bufimage(ctx, staging_res, res, trans);
+          /* need to wait for rendering to finish */
+          zink_fence_wait(pctx);
