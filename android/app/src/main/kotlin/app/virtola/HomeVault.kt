@@ -1,6 +1,7 @@
 package app.virtola
 
 import android.os.Build
+import android.system.Os
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
@@ -22,6 +23,8 @@ import java.nio.ByteBuffer
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.Paths
+import java.nio.file.StandardOpenOption
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
@@ -55,8 +58,14 @@ import javax.crypto.spec.SecretKeySpec
  *
  * Android gives apps no way to mount an encrypted filesystem, so files are
  * encrypted one by one when the machine stops ("sealing") and decrypted when
- * it starts ("unsealing"). Unchanged files keep their encrypted copy, so
- * sealing after a session only encrypts what changed.
+ * it starts ("unsealing"). Files left untouched since unsealing (same inode
+ * and change time, which programs cannot set back, unlike the modification
+ * time) keep their encrypted copy, so sealing after a session only encrypts
+ * what changed.
+ *
+ * Unsealing writes only into real folders below /home and /root, never
+ * through a symbolic link: the index (or a crafted archive's vault) could
+ * otherwise send writes outside the machine, into the app's own files.
  *
  * Keys:
  *  - Files and the index (paths, modes, times, links) are encrypted with
@@ -106,8 +115,17 @@ object HomeVault {
         val target: String?,
     )
 
+    /** Identifies a file's content as written by unsealing: inode and change time (ns). */
+    private data class Stamp(val inode: Long, val ctime: Long)
+
     /** What an unsealed vault needs to seal again without re-encrypting all. */
-    private class Unlocked(val keys: Map<Int, SecretKey>, val entries: Map<String, Entry>, val session: Int)
+    private class Unlocked(
+        val keys: Map<Int, SecretKey>,
+        val entries: Map<String, Entry>,
+        val session: Int,
+        /** Files as unsealing wrote them; only these may keep their encrypted copy. */
+        val stamps: Map<String, Stamp>,
+    )
 
     private val unlocked = ConcurrentHashMap<String, Unlocked>()
     private val locks = ConcurrentHashMap<String, Any>()
@@ -275,36 +293,45 @@ object HomeVault {
         setState(machineDir, UNSEALING)
         val started = System.nanoTime()
         val dirs = ArrayList<Entry>()
-        for (e in entries) {
-            val target = File(rootfs, e.path)
-            when (e.kind) {
-                'd' -> {
-                    target.mkdirs()
-                    dirs += e
-                }
-                'l' -> {
-                    target.parentFile?.mkdirs()
-                    Files.createSymbolicLink(target.toPath(), File(e.target!!).toPath())
-                }
-                'f' -> {
-                    target.parentFile?.mkdirs()
-                    val sessionKey = keys[e.session] ?: throw IOException("Missing key for ${e.path}")
-                    File(blobDir(machineDir), e.blob!!).inputStream().buffered().use { input ->
-                        FileOutputStream(target).use { decryptStream(sessionKey, input, it) }
+        val stamps = HashMap<String, Stamp>()
+        try {
+            for (e in entries) {
+                val target = realFolder(rootfs, e.path.substringBeforeLast('/')).resolve(e.path.substringAfterLast('/'))
+                when (e.kind) {
+                    'd' -> {
+                        if (!Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS)) Files.createDirectory(target)
+                        dirs += e
                     }
-                    setMode(target.toPath(), e.mode)
-                    target.setLastModified(e.mtime)
+                    'l' -> Files.createSymbolicLink(target, Paths.get(e.target!!))
+                    'f' -> {
+                        val sessionKey = keys[e.session] ?: throw IOException("Missing key for ${e.path}")
+                        File(blobDir(machineDir), e.blob!!).inputStream().buffered().use { input ->
+                            // A new file only: never one already there, nor through a link.
+                            Files.newOutputStream(
+                                target, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS,
+                            ).use { decryptStream(sessionKey, input, it) }
+                        }
+                        setMode(target, e.mode)
+                        Files.setLastModifiedTime(target, FileTime.fromMillis(e.mtime))
+                        stamps[e.path] = stamp(target)
+                    }
+                    else -> throw IOException("Unknown entry ${e.kind} for ${e.path}")
                 }
             }
-        }
-        // Directories last, deepest first: a read-only one would block its files.
-        for (e in dirs.asReversed()) {
-            val p = File(rootfs, e.path).toPath()
-            setMode(p, e.mode)
-            runCatching { Files.setLastModifiedTime(p, FileTime.fromMillis(e.mtime)) }
+            // Directories last, deepest first: a read-only one would block its files.
+            for (e in dirs.asReversed()) {
+                val p = File(rootfs, e.path).toPath()
+                setMode(p, e.mode)
+                runCatching { Files.setLastModifiedTime(p, FileTime.fromMillis(e.mtime)) }
+            }
+        } catch (t: Throwable) {
+            // The vault still holds everything: drop the partial plain files.
+            runCatching { wipePlain(rootfs); setState(machineDir, SEALED) }
+                .onFailure { Log.e(TAG, "Cannot drop the partial home of $id", it) }
+            throw t
         }
         setState(machineDir, OPEN)
-        unlocked[id] = Unlocked(keys, entries.associateBy { it.path }, session)
+        unlocked[id] = Unlocked(keys, entries.associateBy { it.path }, session, stamps)
         Log.i(TAG, "Unsealed $id: ${entries.size} entries in ${(System.nanoTime() - started) / 1_000_000} ms")
     }
 
@@ -341,8 +368,11 @@ object HomeVault {
                             val mtime = attrs.lastModifiedTime().toMillis()
                             val size = attrs.size()
                             val before = old[path]
+                            // Size and modification time alone could be kept by a
+                            // program that changed the file; the change time cannot.
                             val reuse = before != null && before.kind == 'f' && before.size == size &&
-                                before.mtime == mtime && File(blobs, before.blob!!).exists()
+                                before.mtime == mtime && previous?.stamps?.get(path) == stamp(file) &&
+                                File(blobs, before.blob!!).exists()
                             entries += if (reuse) {
                                 Entry(path, 'f', mode(file), mtime, size, before!!.blob, before.session, null)
                             } else {
@@ -374,11 +404,44 @@ object HomeVault {
         Log.i(TAG, "Sealed $id: ${entries.size} entries, $encrypted encrypted, in ${(System.nanoTime() - started) / 1_000_000} ms")
     }
 
-    /** Empties /home and /root, keeping the folders themselves. */
+    /**
+     * Empties /home and /root, keeping the folders themselves. One the guest
+     * replaced with a link is removed as a link (and made a folder again),
+     * never followed: that would empty the folder it points to.
+     */
     private fun wipePlain(rootfs: File) {
         for (top in PROTECTED) {
-            File(rootfs, top).listFiles().orEmpty().forEach { MachineInstaller.deleteTree(it.toPath()) }
+            val dir = realFolder(rootfs, top)
+            dir.toFile().listFiles().orEmpty().forEach { MachineInstaller.deleteTree(it.toPath()) }
         }
+    }
+
+    /**
+     * The folder [path] (relative, '/'-separated) in [rootfs], made where
+     * missing. Every step must be a real folder; a link or a file among them
+     * is an error, except a top folder (/home, /root) that is no folder: the
+     * guest may replace it, so it is removed and made a folder again.
+     */
+    internal fun realFolder(rootfs: File, path: String): Path {
+        var p = rootfs.toPath()
+        for ((i, name) in path.split('/').withIndex()) {
+            require(name.isNotEmpty() && name != "." && name != "..") { "Bad path $path" }
+            p = p.resolve(name)
+            if (Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) continue
+            if (Files.exists(p, LinkOption.NOFOLLOW_LINKS)) {
+                if (i > 0) throw IOException("Not a folder: ${rootfs.toPath().relativize(p)}")
+                Files.delete(p) // deletes a link itself, not what it points to
+            }
+            Files.createDirectory(p)
+        }
+        return p
+    }
+
+    private fun stamp(p: Path): Stamp {
+        val st = Os.lstat(p.toString())
+        val ctime = if (Build.VERSION.SDK_INT >= 27) st.st_ctim.tv_sec * 1_000_000_000L + st.st_ctim.tv_nsec
+        else st.st_ctime * 1_000_000_000L
+        return Stamp(st.st_ino, ctime)
     }
 
     // --- Index ---------------------------------------------------------------
@@ -429,7 +492,10 @@ object HomeVault {
             val o = list.getJSONObject(i)
             val path = o.getString("p")
             // Never write outside /home and /root, whatever the index says.
-            require(PROTECTED.any { path.startsWith("$it/") } && ".." !in path.split('/')) { "Bad path $path" }
+            require(
+                PROTECTED.any { path.startsWith("$it/") } &&
+                    path.split('/').all { it.isNotEmpty() && it != "." && it != ".." },
+            ) { "Bad path $path" }
             Entry(
                 path, o.getString("k")[0], o.optInt("m", 0x1ed), o.optLong("t"), o.optLong("s"),
                 o.optString("b").takeIf { it.isNotEmpty() }, o.optInt("n"), o.optString("l").takeIf { it.isNotEmpty() },

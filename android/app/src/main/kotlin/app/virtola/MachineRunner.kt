@@ -142,6 +142,7 @@ class MachineRunner(
         val encrypted = HomeVault.exists(machineDir(id))
         if (encrypted) {
             val key = homeKey(id, password)
+            // Undoes itself on failure: no partial plain home is left behind.
             HomeVault.unseal(id, machineDir(id), runtime.rootfsDir(id), key)
         }
         // From here on, a failure must undo every step taken so far: no
