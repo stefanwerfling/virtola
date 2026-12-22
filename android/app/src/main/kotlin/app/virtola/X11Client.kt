@@ -169,7 +169,14 @@ class X11Client private constructor(
 
     // --- Input -------------------------------------------------------------
 
-    fun motion(x: Int, y: Int) = fakeInput(MOTION, 0, x, y)
+    /** When the pointer was last moved (uptime ms), 0 if never. */
+    @Volatile var movedAt = 0L
+        private set
+
+    fun motion(x: Int, y: Int) {
+        fakeInput(MOTION, 0, x, y)
+        movedAt = android.os.SystemClock.uptimeMillis()
+    }
     fun button(button: Int, down: Boolean) = fakeInput(if (down) BUTTON_PRESS else BUTTON_RELEASE, button)
     fun key(keycode: Int, down: Boolean) = fakeInput(if (down) KEY_PRESS else KEY_RELEASE, keycode)
 

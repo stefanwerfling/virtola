@@ -57,6 +57,10 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     @Volatile private var renderThread: Thread? = null
     private val lock = Object()
     @Volatile private var dirty = true
+    /** When [dirty] last became true (uptime ms). */
+    @Volatile private var dirtySince = 0L
+    /** When the last frame reached the screen (uptime ms). */
+    @Volatile private var shownAt = 0L
     /** Screen area changed since the last frame; guarded by [lock]. */
     private val changed = Rect()
     /** The render thread still draws into the surface; guarded by [lock]. */
@@ -241,9 +245,41 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
             ContainerService.allowDevices(this)
         }
         running = true
+        shownAt = android.os.SystemClock.uptimeMillis()
         Thread(::renderLoop).apply { name = "desktop-render" }.also {
             renderThread = it
             it.start()
+            Thread { watchRendering(it) }.apply { name = "desktop-watchdog"; isDaemon = true }.start()
+        }
+    }
+
+    /**
+     * Logs where drawing [render] got stuck when the picture stops changing:
+     * a change waits to be drawn, or the pointer moved (the X server draws
+     * it into the screen) without anything drawn since.
+     */
+    private fun watchRendering(render: Thread) {
+        var reported = false
+        while (running && renderThread === render) {
+            Thread.sleep(1000)
+            val now = android.os.SystemClock.uptimeMillis()
+            val shown = shownAt
+            val waiting = dirty && holder != null && now - dirtySince > STALL_MS && dirtySince > shown
+            val moved = x?.movedAt ?: 0L
+            val unanswered = moved - shown > STALL_MS
+            if (!waiting && !unanswered) {
+                reported = false
+                continue
+            }
+            if (reported) continue
+            reported = true
+            val stacks = Thread.getAllStackTraces().filterKeys { it.name in WATCHED_THREADS }
+                .entries.joinToString("\n") { (t, s) ->
+                    "${t.name} (${t.state}):\n" + s.take(25).joinToString("\n") { "    at $it" }
+                }
+            Log.w(TAG, "Desktop stalled: last frame ${now - shown} ms ago, change waiting " +
+                "${if (dirty) now - dirtySince else 0} ms, pointer moved ${if (moved > 0) now - moved else -1} ms ago, " +
+                "render thread alive=${render.isAlive}\n$stacks")
         }
     }
 
@@ -333,6 +369,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
                 synchronized(lock) {
                     changed.union(x, y, x + w, y + h)
                     if (!dirty) {
+                        dirtySince = android.os.SystemClock.uptimeMillis()
                         dirty = true
                         lock.notifyAll()
                     }
@@ -442,6 +479,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
                 } else {
                     (fb.pixels ?: screen?.read())?.let { canvas?.draw(h, it, area, dst) }
                 }
+                shownAt = android.os.SystemClock.uptimeMillis()
             }
         } catch (e: Exception) {
             Log.w(TAG, "Drawing the desktop failed", e)
@@ -962,6 +1000,10 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         )
 
         const val EXTRA_MACHINE = "machine"
+        /** Time without a new frame that [watchRendering] reports. */
+        private const val STALL_MS = 3000L
+        private val WATCHED_THREADS = setOf("desktop-render", "x11-events")
+
         const val EXTRA_LOCKED = "locked"
         /** Ask to unlock a locked machine before showing it. */
         const val EXTRA_UNLOCK_FIRST = "unlockFirst"
