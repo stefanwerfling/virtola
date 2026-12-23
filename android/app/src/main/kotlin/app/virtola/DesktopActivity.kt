@@ -462,6 +462,19 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
                 }
                 client.damageSubtract()
                 frameStats.synced()
+                // The X server may have kept that waiting long enough for the
+                // surface to go: let go of it before touching it again.
+                if (holder !== h) {
+                    gl?.detach()
+                    synchronized(lock) {
+                        // The changes taken are still to be drawn, on the next surface.
+                        changed.union(area)
+                        dirty = true
+                        surfaceInUse = false
+                        lock.notifyAll()
+                    }
+                    continue
+                }
 
                 if (gl == null && canvas == null) {
                     gl = runCatching { DesktopGl(fb.width, fb.height, screen) }
