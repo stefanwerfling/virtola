@@ -43,24 +43,32 @@ a pixmap on a DRI3-less server is never filled.
 ## Fix
 
 Skip the fill only when the pixmap's buffer was actually imported, i.e.
-`drawable->image` is set (`kopper_get_pixmap_buffer()` stores it there):
+`drawable->image` is set (`kopper_get_pixmap_buffer()` stores it there).
+The fill needs the swrast loader, which the DRI3 and EGL kopper loaders
+lack, so that check (on main already) has to stay; without it a failed
+import there would now dereference NULL in `get_drawable_info()`
+instead of leaving the texture empty. Against main:
 
 ```diff
 --- a/src/gallium/frontends/dri/kopper.c
 +++ b/src/gallium/frontends/dri/kopper.c
-@@ -450,8 +450,7 @@
-                          struct dri_context *ctx,
-                          struct pipe_resource *res)
+@@ kopper_update_tex_buffer
  {
--   struct dri_screen *screen = drawable->screen;
--   if (screen->has_dmabuf || drawable->is_window || drawable->info.bos.sType != VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR)
-+   if (drawable->image || drawable->is_window || drawable->info.bos.sType != VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR)
+    struct dri_screen *screen = drawable->screen;
+-   if (!screen->loader.swrast || screen->has_dmabuf || drawable->is_window ||
++   if (!screen->loader.swrast || drawable->image || drawable->is_window ||
+        drawable->info.bos.sType != VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR)
        return;
     drisw_update_tex_buffer(drawable, ctx, res);
- }
 ```
 
-(against 26.1.6; on main the `!screen->loader.swrast` check stays).
+26.1.6 has no swrast check there; the same change for it is
+`!screen->swrast_loader || drawable->image || ...` in place of
+`screen->has_dmabuf || ...`.
+
+One cost: an X server with DRI3 that refuses a pixmap's import now gets
+a full GetImage per bind instead of an empty texture; correct, but slow
+for large windows.
 
 Tested both ways: on Xvfb without DRI3 the desktop is complete; on an X
 server with DRI3 nothing changes, since the import succeeds and

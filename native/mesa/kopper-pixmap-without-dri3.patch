@@ -1,6 +1,6 @@
 --- a/src/gallium/frontends/dri/kopper.c
 +++ b/src/gallium/frontends/dri/kopper.c
-@@ -450,8 +450,13 @@
+@@ -450,8 +450,16 @@
                           struct dri_context *ctx,
                           struct pipe_resource *res)
  {
@@ -10,9 +10,12 @@
 +    * already. Whether the driver could share buffers (has_dmabuf) does not
 +    * tell: an X server without DRI3 (Xvfb) gives none, and the texture,
 +    * made empty in its place, stayed empty, so a compositor such as
-+    * Cinnamon showed no window contents and no wallpaper.
++    * Cinnamon showed no window contents and no wallpaper. Filling needs
++    * the swrast loader, which the DRI3 and EGL kopper loaders lack (main
++    * checks it as well).
 +    */
-+   if (drawable->image || drawable->is_window || drawable->info.bos.sType != VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR)
++   if (!drawable->screen->swrast_loader || drawable->image || drawable->is_window ||
++       drawable->info.bos.sType != VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR)
        return;
     drisw_update_tex_buffer(drawable, ctx, res);
  }

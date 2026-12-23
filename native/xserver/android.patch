@@ -1633,8 +1633,8 @@ diff -ruN a/hw/vfb/vfbgpu.c b/hw/vfb/vfbgpu.c
 +    if (vfbGpuState == GPU_UNTRIED) {
 +        const char *copy = getenv("VFB_GPU_COPY");
 +
-+        /* VFB_GPU_COPY=0: all copies with the CPU, to tell GPU copy
-+           problems from others. */
++        /* VFB_GPU_COPY=0: no GPU at all (no imports, all copies with
++           the CPU), to tell problems of the GPU code from others. */
 +        if (copy && strcmp(copy, "0") == 0) {
 +            vfbGpuState = GPU_NONE;
 +            ErrorF("vfb: copying with the CPU (VFB_GPU_COPY=0)\n");
