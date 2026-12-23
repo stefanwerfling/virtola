@@ -12,6 +12,8 @@
 #                         from the library directory, named lib*.so)
 #   libvirtola-display.so the app's JNI library for the X screen in a
 #                         hardware buffer (HardwareScreen.kt)
+#   libvirtola-video.so   the app's JNI library writing decoded pictures into
+#                         the VA-API driver's surfaces (VideoBridge.kt)
 #
 # Needs the Android NDK (for clang and lld). The glibc, kernel and libva
 # headers come from Debian packages matching the machine image, downloaded
@@ -80,3 +82,9 @@ echo "Built $JNI/libvirtola-serial.so"
     -o "$JNI/libvirtola-display.so" display/virtola-display.c -landroid -lnativewindow -lEGL -lGLESv2
 "$BIN/llvm-strip" "$JNI/libvirtola-display.so"
 echo "Built $JNI/libvirtola-display.so"
+
+"$BIN/aarch64-linux-android26-clang" -O2 -Wall -Wextra -Werror -fPIC -shared \
+    -Wl,-soname,libvirtola-video.so -Wl,-z,defs \
+    -o "$JNI/libvirtola-video.so" video/virtola-video.c
+"$BIN/llvm-strip" "$JNI/libvirtola-video.so"
+echo "Built $JNI/libvirtola-video.so"

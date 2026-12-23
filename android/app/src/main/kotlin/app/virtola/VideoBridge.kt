@@ -7,6 +7,7 @@ import android.net.LocalServerSocket
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
 import android.os.Build
+import android.os.ParcelFileDescriptor
 import android.system.Os
 import android.system.OsConstants
 import android.util.Log
@@ -18,14 +19,17 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Decodes video for machines on the phone's hardware decoder. Virtola's
  * VA-API driver in the machine (native/va/virtola-va.c) connects to a Unix
  * socket in the machine's /tmp for every video a program decodes and sends
- * the frames; this feeds them to Android's MediaCodec and sends the pictures
- * back as NV12. See virtola-va.c for the protocol.
+ * the frames; this feeds them to Android's MediaCodec and writes the
+ * pictures into the driver's surfaces, dma-bufs it shares (as NV12, through
+ * libvirtola-video.so; sent back over the socket where a surface cannot be
+ * mapped). See virtola-va.c for the protocol.
  *
  * The program waits for each picture before it asks for the next frame, so
  * the decoder must hand out pictures right away: the low-latency variant is
@@ -39,6 +43,43 @@ object VideoBridge {
     private const val MAX_FRAME = 16 shl 20
     private const val MAX_SIZE = 4096
     private const val DEQUEUE_US = 20_000L
+
+    init {
+        System.loadLibrary("virtola-video")
+    }
+
+    @JvmStatic private external fun map(fd: Int, size: Long): Long
+
+    @JvmStatic private external fun unmap(address: Long, size: Long)
+
+    @JvmStatic private external fun copyPicture(
+        fd: Int, address: Long, stride: Int, uvOffset: Int, surfaceWidth: Int, surfaceHeight: Int,
+        y: ByteBuffer, yStride: Int, u: ByteBuffer, v: ByteBuffer, uvStride: Int, uvPixelStride: Int,
+        left: Int, top: Int, width: Int, height: Int,
+    ): Boolean
+
+    /** A surface of the driver, mapped (address 0 if it could not be). */
+    private class Surface(
+        val file: ParcelFileDescriptor, val address: Long, val size: Long,
+        val width: Int, val height: Int, val stride: Int, val uvOffset: Int,
+    )
+
+    /** What one connection knows: the surfaces, and the surface of each frame. */
+    private class Session {
+        val surfaces = ConcurrentHashMap<Int, Surface>()
+        val targets = ConcurrentHashMap<Long, Int>()
+        /** Surfaces replaced while a picture may still be written into them. */
+        val retired = mutableListOf<Surface>()
+
+        fun close() {
+            for (s in surfaces.values + retired) {
+                if (s.address != 0L) unmap(s.address, s.size)
+                runCatching { s.file.close() }
+            }
+            surfaces.clear()
+            retired.clear()
+        }
+    }
 
     private val MIME = mapOf("vp9" to MediaFormat.MIMETYPE_VIDEO_VP9, "av1" to MediaFormat.MIMETYPE_VIDEO_AV1)
 
@@ -66,7 +107,9 @@ object VideoBridge {
     }
 
     private fun serve(client: LocalSocket) {
-        val input = DataInputStream(client.inputStream.buffered(1 shl 16))
+        // Unbuffered: a surface's dma-buf comes with the read that takes
+        // its message, and reading ahead would mix them up.
+        val input = DataInputStream(client.inputStream)
         val out = client.outputStream
         val request = readLine(input)?.split(' ')
         val mime = request?.getOrNull(1)?.let { MIME[it] }
@@ -86,13 +129,14 @@ object VideoBridge {
         Log.i(TAG, "Decoding $mime ${width}x$height with ${codec.name}")
         out.write("OK\n".toByteArray())
         val done = AtomicBoolean(false)
-        val pictures = Thread { sendPictures(codec, out, done) }.apply {
+        val session = Session()
+        val pictures = Thread { sendPictures(codec, session, out, done) }.apply {
             name = "video-out"
             isDaemon = true
             start()
         }
         try {
-            feedFrames(codec, input, done)
+            feedFrames(codec, client, input, session, done)
         } catch (e: IOException) {
             // The machine closed the connection: the video is over.
         } catch (e: RuntimeException) {
@@ -103,6 +147,7 @@ object VideoBridge {
             pictures.join(1000)
             runCatching { codec.stop() }
             codec.release()
+            if (!pictures.isAlive) session.close() // else leaked rather than unmapped under it
         }
     }
 
@@ -127,16 +172,41 @@ object VideoBridge {
         return codec
     }
 
-    /** Reads "VFRM" frames from the machine into the decoder until it closes. */
-    private fun feedFrames(codec: MediaCodec, input: DataInputStream, done: AtomicBoolean) {
-        val head = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+    /** Takes a surface the driver shares ("VSRF", the head's first 4 bytes read). */
+    private fun addSurface(client: LocalSocket, input: DataInputStream, session: Session) {
+        val head = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
+        input.readFully(head.array())
+        val fd = client.ancillaryFileDescriptors?.singleOrNull() ?: throw IOException("surface without dma-buf")
+        val file = ParcelFileDescriptor.dup(fd)
+        runCatching { Os.close(fd) }
+        val id = head.getInt(0)
+        val size = head.getInt(20).toLong() and 0xffffffffL
+        val surface = Surface(
+            file, map(file.fd, size), size,
+            width = head.getInt(4), height = head.getInt(8), stride = head.getInt(12), uvOffset = head.getInt(16),
+        )
+        if (surface.address == 0L) Log.w(TAG, "Cannot map surface ${Integer.toHexString(id)}")
+        session.surfaces.put(id, surface)?.let { synchronized(session.retired) { session.retired += it } }
+    }
+
+    /** Reads frames from the machine into the decoder until it closes. */
+    private fun feedFrames(
+        codec: MediaCodec, client: LocalSocket, input: DataInputStream, session: Session, done: AtomicBoolean,
+    ) {
+        val head = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
         val chunk = ByteArray(1 shl 16)
         while (!done.get()) {
             head.clear()
-            input.readFully(head.array())
+            input.readFully(head.array(), 0, 4)
+            if (head.getInt(0) == MAGIC_SURFACE) {
+                addSurface(client, input, session)
+                continue
+            }
+            input.readFully(head.array(), 4, 16)
             if (head.getInt(0) != MAGIC_FRAME) throw IOException("bad frame header")
             val seq = head.getInt(4).toLong() and 0xffffffffL
             val size = head.getInt(12)
+            if (head.getInt(8) and 1 != 0) session.targets[seq] = head.getInt(16)
             if (size !in 0..MAX_FRAME) throw IOException("bad frame size $size")
             var index: Int
             do index = codec.dequeueInputBuffer(DEQUEUE_US) while (index < 0 && !done.get())
@@ -157,8 +227,8 @@ object VideoBridge {
         }
     }
 
-    /** Sends each decoded picture to the machine as NV12, in order. */
-    private fun sendPictures(codec: MediaCodec, out: OutputStream, done: AtomicBoolean) {
+    /** Hands each decoded picture to the machine, in order. */
+    private fun sendPictures(codec: MediaCodec, session: Session, out: OutputStream, done: AtomicBoolean) {
         val info = MediaCodec.BufferInfo()
         var picture = ByteArray(0)
         val head = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
@@ -173,11 +243,27 @@ object VideoBridge {
                         // NV12 rows hold whole U-V pairs: an odd width gets one more column.
                         val width = (crop.width() + 1) and 1.inv()
                         val height = crop.height()
+                        val seq = info.presentationTimeUs
+                        val surface = session.targets.remove(seq)?.let { id -> session.surfaces[id] }
+                        if (surface != null && surface.address != 0L) {
+                            val (y, u, v) = it.planes
+                            if (copyPicture(
+                                    surface.file.fd, surface.address, surface.stride, surface.uvOffset,
+                                    surface.width, surface.height, y.buffer, y.rowStride, u.buffer, v.buffer,
+                                    u.rowStride, u.pixelStride, crop.left, crop.top, width, height,
+                                )
+                            ) {
+                                head.clear()
+                                head.putInt(MAGIC_WRITTEN).putInt(seq.toInt()).putInt(width).putInt(height)
+                                synchronized(out) { out.write(head.array(), 0, 16) }
+                                return@use
+                            }
+                        }
                         val size = width * height + width * ((height + 1) / 2)
                         if (picture.size < size) picture = ByteArray(size)
                         toNv12(it, crop.left, crop.top, width, height, picture)
                         head.clear()
-                        head.putInt(MAGIC_PICTURE).putInt(info.presentationTimeUs.toInt())
+                        head.putInt(MAGIC_PICTURE).putInt(seq.toInt())
                             .putInt(width).putInt(height).putInt(size)
                         synchronized(out) {
                             out.write(head.array())
@@ -258,7 +344,9 @@ object VideoBridge {
     private fun magic(text: String) =
         ByteBuffer.wrap(text.toByteArray()).order(ByteOrder.LITTLE_ENDIAN).int
 
+    private val MAGIC_SURFACE = magic("VSRF")
     private val MAGIC_FRAME = magic("VFRM")
+    private val MAGIC_WRITTEN = magic("VPIC")
     private val MAGIC_PICTURE = magic("VOUT")
     private val MAGIC_ERROR = magic("VERR")
 }

@@ -10,12 +10,19 @@
  * Protocol, one connection per decoding context, little-endian:
  *   driver: "START <codec> <width> <height>\n" app: "OK\n" or "ERR <reason>\n"
  *           (codec: vp9 or av1)
- *   driver: "VFRM" seq flags size, then size bytes of one frame (AV1: one
- *           temporal unit), flags bit 0: it gives a picture
+ *   driver: "VSRF" surface width height stride uv_offset size, with the
+ *           surface's dma-buf (SCM_RIGHTS); before the first frame for it
+ *   driver: "VFRM" seq flags size surface, then size bytes of one frame
+ *           (AV1: one temporal unit), flags bit 0: it gives a picture, for
+ *           surface
+ *   app:    "VPIC" seq width height: the picture is in the frame's surface
  *   app:    "VOUT" seq width height size, then NV12 rows of width bytes
- *           (height rows of Y, then (height + 1) / 2 rows of UV)
+ *           (height rows of Y, then (height + 1) / 2 rows of UV), for
+ *           surfaces the app could not map
  *   app:    "VERR" size, then a message; the decoder failed
  * A picture carries the seq of its frame, which tells the surface it is for.
+ * The app writes pictures straight into the surfaces: one copy, from the
+ * decoder's buffer.
  *
  * VP9 arrives as whole frames. AV1 arrives as tiles with parsed headers,
  * which av1.c turns back into a bitstream.
@@ -84,6 +91,8 @@ typedef struct {
     struct Context *owner;
     uint32_t seq;
     int pending;
+    /* The connection that has the surface's dma-buf (Context.serial). */
+    uint32_t shared_with;
 } Surface;
 
 typedef struct Context {
@@ -97,7 +106,7 @@ typedef struct Context {
     /* The connection to the app, and the frames on their way. */
     int fd;
     int failed;
-    uint32_t next_seq, hidden;
+    uint32_t serial, next_seq, hidden;
     struct { uint32_t seq; VASurfaceID surface; } in_flight[IN_FLIGHT];
     uint8_t *picture;
     size_t picture_capacity;
@@ -239,6 +248,15 @@ static void store_picture(Surface *s, const uint8_t *data, int width, int height
         memcpy(s->map + s->uv_offset + (size_t)y * s->stride, uv + (size_t)y * width, (w + 1) & ~1);
 }
 
+/* The surface waiting for the picture of frame seq, if any. */
+static Surface *picture_for(VADriverContextP ctx, Context *c, uint32_t seq) {
+    int slot = seq % IN_FLIGHT;
+    if (c->in_flight[slot].seq != seq) return NULL; /* no one waits for it any more */
+    Surface *s = find(ctx, SURFACE, c->in_flight[slot].surface);
+    c->in_flight[slot].surface = VA_INVALID_ID;
+    return s && s->owner == c && s->seq == seq ? s : NULL;
+}
+
 /* Takes one message from the app; the caller holds c->io. */
 static int receive(VADriverContextP ctx, Context *c, int timeout_ms) {
     uint32_t head[5];
@@ -252,6 +270,15 @@ static int receive(VADriverContextP ctx, Context *c, int timeout_ms) {
         read_full(c->fd, message, n, PICTURE_TIMEOUT_MS);
         fail_context(ctx, c, message);
         return -1;
+    }
+    if (memcmp(head, "VPIC", 4) == 0) {
+        if (read_full(c->fd, head + 2, 8, PICTURE_TIMEOUT_MS) != 0) {
+            fail_context(ctx, c, "connection lost");
+            return -1;
+        }
+        Surface *s = picture_for(ctx, c, head[1]);
+        if (s) s->pending = 0;
+        return 0;
     }
     if (memcmp(head, "VOUT", 4) != 0 || read_full(c->fd, head + 2, 12, PICTURE_TIMEOUT_MS) != 0) {
         fail_context(ctx, c, "bad message");
@@ -276,11 +303,8 @@ static int receive(VADriverContextP ctx, Context *c, int timeout_ms) {
         fail_context(ctx, c, "connection lost");
         return -1;
     }
-    int slot = seq % IN_FLIGHT;
-    if (c->in_flight[slot].seq != seq) return 0; /* no one waits for it any more */
-    Surface *s = find(ctx, SURFACE, c->in_flight[slot].surface);
-    c->in_flight[slot].surface = VA_INVALID_ID;
-    if (s && s->owner == c && s->seq == seq) {
+    Surface *s = picture_for(ctx, c, seq);
+    if (s) {
         store_picture(s, c->picture, width, height);
         s->pending = 0;
     }
@@ -313,6 +337,42 @@ static int send_all(VADriverContextP ctx, Context *c, const void *data, size_t s
     return c->failed ? -1 : 0;
 }
 
+/* Hands the app surface s's dma-buf, so that it writes pictures into it;
+ * the caller holds c->io. */
+static int share_surface(VADriverContextP ctx, Context *c, VASurfaceID id, Surface *s) {
+    uint32_t head[7] = { 0, id, s->width, s->height, s->stride, s->uv_offset, (uint32_t)s->size };
+    memcpy(head, "VSRF", 4);
+    char control[CMSG_SPACE(sizeof(int))] = { 0 };
+    struct iovec v = { head, sizeof(head) };
+    struct msghdr m = { .msg_iov = &v, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof(control) };
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&m);
+    cm->cmsg_level = SOL_SOCKET;
+    cm->cmsg_type = SCM_RIGHTS;
+    cm->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cm), &s->fd, sizeof(int));
+    while (!c->failed) {
+        int ready = wait_socket(c->fd, POLLIN | POLLOUT, PICTURE_TIMEOUT_MS);
+        if (ready <= 0) {
+            fail_context(ctx, c, "app does not take frames");
+            return -1;
+        }
+        if (ready & POLLIN) {
+            if (receive(ctx, c, PICTURE_TIMEOUT_MS) != 0) return -1;
+            continue;
+        }
+        ssize_t n = sendmsg(c->fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (n <= 0) {
+            fail_context(ctx, c, "connection lost");
+            return -1;
+        }
+        s->shared_with = c->serial;
+        /* The rest, if the socket took only part of it, without the dma-buf again. */
+        return send_all(ctx, c, (uint8_t *)head + n, sizeof(head) - n);
+    }
+    return -1;
+}
+
 /* Sends one frame, whose picture goes to surface picture (VA_INVALID_ID:
  * it gives none); the caller holds c->io. */
 static int send_frame(VADriverContextP ctx, Context *c, VASurfaceID picture, const void *data, size_t size) {
@@ -322,6 +382,7 @@ static int send_frame(VADriverContextP ctx, Context *c, VASurfaceID picture, con
     Surface *old = find(ctx, SURFACE, c->in_flight[slot].surface);
     if (old && old->owner == c && old->seq == c->in_flight[slot].seq) old->pending = 0;
     Surface *s = picture == VA_INVALID_ID ? NULL : find(ctx, SURFACE, picture);
+    if (s && s->shared_with != c->serial && share_surface(ctx, c, picture, s) != 0) return -1;
     if (s) {
         s->owner = c;
         s->seq = seq;
@@ -329,7 +390,7 @@ static int send_frame(VADriverContextP ctx, Context *c, VASurfaceID picture, con
     }
     c->in_flight[slot].seq = seq;
     c->in_flight[slot].surface = s ? picture : VA_INVALID_ID;
-    uint32_t head[4] = { 0, seq, s ? 1u : 0u, (uint32_t)size };
+    uint32_t head[5] = { 0, seq, s ? 1u : 0u, (uint32_t)size, s ? picture : VA_INVALID_ID };
     memcpy(head, "VFRM", 4);
     if (seq % 300 == 0) debug("frame %u (%zu bytes)", seq, size);
     return send_all(ctx, c, head, sizeof(head)) == 0 && send_all(ctx, c, data, size) == 0 ? 0 : -1;
@@ -662,6 +723,8 @@ static VAStatus create_context(VADriverContextP ctx, VAConfigID config_id, int w
         free_context(ctx, c);
         return VA_STATUS_ERROR_ALLOCATION_FAILED;
     }
+    static uint32_t serials;
+    c->serial = __atomic_add_fetch(&serials, 1, __ATOMIC_RELAXED);
     c->fd = connect_app(av1 ? "av1" : "vp9", width, height);
     if (c->fd < 0) {
         /* The program then decodes some other way. */
