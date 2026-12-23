@@ -71,6 +71,8 @@ class XServer private constructor(
             id: String,
             session: MachineRunner.Session,
             log: File,
+            /** Added to the server's environment (GpuBridge.Gpu.xServerEnv). */
+            env: Map<String, String>,
             onExit: () -> Unit,
         ): XServer? {
             val rootfs = runtime.rootfsDir(id)
@@ -138,6 +140,7 @@ class XServer private constructor(
                         if (Log.isLoggable("VirtolaXCpuCopy", Log.DEBUG)) {
                             put("VFB_GPU_COPY", "0")
                         }
+                        putAll(env)
                     }
                 }
                 .start()

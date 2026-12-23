@@ -4,6 +4,8 @@
 #   libvirtola-camera.so  the phone's cameras as /dev/video0 and /dev/video1
 #   libvirtola-usb.so     USB devices shared from Android, for libusb
 #   libvirtola-gl.so      works around Mesa bugs with the phone's GPU
+#   va/virtola_drv_video.so  a VA-API driver decoding video on the phone's
+#                         hardware through the app (VideoBridge.kt)
 # and, for Android itself:
 #   libvirtola-serial.so  the program the app runs for each serial port of a
 #                         machine (an executable; Android only runs app files
@@ -11,9 +13,9 @@
 #   libvirtola-display.so the app's JNI library for the X screen in a
 #                         hardware buffer (HardwareScreen.kt)
 #
-# Needs the Android NDK (for clang and lld). The glibc and kernel headers
-# come from Debian packages matching the machine image, downloaded once
-# into a local sysroot.
+# Needs the Android NDK (for clang and lld). The glibc, kernel and libva
+# headers come from Debian packages matching the machine image, downloaded
+# once into a local sysroot.
 set -eu
 cd "$(dirname "$0")"
 
@@ -28,25 +30,28 @@ PACKAGES="
 g/glibc/libc6_2.41-12+deb13u6_arm64.deb ebcfd639bfc151e63d4826ea573aebc2a1cda2e0558b544fe712ea0fbd58ac30
 g/glibc/libc6-dev_2.41-12+deb13u6_arm64.deb 8d673c98e7eace49037a0133dbb17dd0387ce7d23bee6d9b717df0c4f0e04a77
 l/linux/linux-libc-dev_6.12.95-1~bpo12+1_all.deb 92b5dbdfb468b91d129e56cc0f361f3efbf16bf7aabf8db997b69e0d80482280
+libv/libva/libva-dev_2.22.0-3_arm64.deb 578baf0cef67d9b99fc94f7d2c570287859ef67eacbcc0e3bff6afc91e1af755
 "
 
-if [ ! -e "$SYSROOT/usr/include/linux/videodev2.h" ]; then
-    mkdir -p "$SYSROOT/debs"
-    echo "$PACKAGES" | while read -r p sha; do
-        [ -n "$p" ] || continue
-        f=$SYSROOT/debs/${p##*/}
-        curl -sSfL -o "$f" "$POOL/$p"
-        echo "$sha  $f" | sha256sum -c --quiet || { rm -f "$f"; exit 1; }
-        dpkg-deb -x "$f" "$SYSROOT"
-    done
-fi
+# Each package once; a package added later is fetched into an existing sysroot.
+mkdir -p "$SYSROOT/debs"
+echo "$PACKAGES" | while read -r p sha; do
+    [ -n "$p" ] || continue
+    f=$SYSROOT/debs/${p##*/}
+    [ -e "$f" ] && continue
+    curl -sSfL -o "$f.part" "$POOL/$p"
+    echo "$sha  $f.part" | sha256sum -c --quiet || { rm -f "$f.part"; exit 1; }
+    dpkg-deb -x "$f.part" "$SYSROOT"
+    mv "$f.part" "$f"
+done
 
-build() { # <name> <source>
+build() { # <path under $OUT> <source>
+    mkdir -p "$(dirname "$OUT/$1")"
     "$BIN/clang" --target=aarch64-linux-gnu --sysroot="$SYSROOT" -fuse-ld=lld \
         -isystem "$SYSROOT/usr/include/aarch64-linux-gnu" \
         -O2 -fPIC -shared -nostdlib -fvisibility=hidden -U_FORTIFY_SOURCE \
         -Wall -Wextra -Werror \
-        -Wl,-soname,"$1" -Wl,--as-needed -Wl,-z,defs \
+        -Wl,-soname,"$(basename "$1")" -Wl,--as-needed -Wl,-z,defs \
         -o "$OUT/$1" "$2" \
         "$SYSROOT/usr/lib/aarch64-linux-gnu/libc.so.6" \
         "$SYSROOT/usr/lib/aarch64-linux-gnu/libc_nonshared.a"
@@ -57,6 +62,9 @@ build() { # <name> <source>
 build libvirtola-camera.so camera/virtola-camera.c
 build libvirtola-usb.so usb/virtola-usb.c
 build libvirtola-gl.so gl/virtola-gl.c
+# libva looks for <name>_drv_video.so (LIBVA_DRIVER_NAME, LIBVA_DRIVERS_PATH
+# in GpuBridge.kt).
+build va/virtola_drv_video.so va/virtola-va.c
 
 # For Android, not the machine.
 JNI=../android/app/src/main/jniLibs/arm64-v8a

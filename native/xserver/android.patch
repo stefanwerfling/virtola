@@ -924,7 +924,7 @@ diff -ruN a/hw/vfb/vfbahb.h b/hw/vfb/vfbahb.h
 diff -ruN a/hw/vfb/vfbdri3.c b/hw/vfb/vfbdri3.c
 --- a/hw/vfb/vfbdri3.c	1970-01-01 01:00:00.000000000 +0100
 +++ b/hw/vfb/vfbdri3.c	2026-12-21 23:52:29.658733627 +0100
-@@ -0,0 +1,497 @@
+@@ -0,0 +1,513 @@
 +/*
 + * DRI3 for Xvfb: clients that render on the GPU (Mesa's Vulkan WSI, and
 + * Zink through it) hand the server their linear dma-bufs instead of sending
@@ -1283,10 +1283,26 @@ diff -ruN a/hw/vfb/vfbdri3.c b/hw/vfb/vfbdri3.c
 +    ds->composite(op, src, mask, dst, xSrc, ySrc, xMask, yMask, xDst, yDst, width, height);
 +}
 +
++/*
++ * The device clients render with, if the app names one (VFB_DRI3_DEVICE).
++ * The machine sees it as a DRM render node (see GpuBridge.kt), and Mesa
++ * then gives OpenGL a hardware EGL device: Firefox needs one to use VA-API
++ * and to show decoded video frames (dma-bufs) without copying them.
++ * Without it clients render as before, through their own device.
++ */
 +static int
 +vfbDri3Open(ClientPtr client, ScreenPtr screen, RRProviderPtr provider, int *fd)
 +{
-+    return BadMatch;
++    const char *device = getenv("VFB_DRI3_DEVICE");
++    int f;
++
++    if (!device || !*device)
++        return BadMatch;
++    f = open(device, O_RDWR | O_CLOEXEC);
++    if (f < 0)
++        return BadMatch;
++    *fd = f;
++    return Success;
 +}
 +
 +static PixmapPtr

@@ -49,9 +49,6 @@ object GpuBridge {
         // libvirtola-gl (native/gl) to let a 2D session use Zink as well.
         "VIRTOLA_GPU" to "turnip",
         "MESA_LOADER_DRIVER_OVERRIDE" to "zink",
-        // Without DRI3, GLX only takes Zink when told it may present
-        // without it; otherwise it falls back to drawing nothing.
-        "LIBGL_KOPPER_DRI2" to "1",
         // Only Turnip: Debian's own freedreno driver knows no KGSL.
         "VK_ICD_FILENAMES" to TURNIP_ICD,
         // Virtola's build of Mesa's OpenGL side (native/mesa), Zink only,
@@ -61,6 +58,9 @@ object GpuBridge {
 
     /** Added to [TURNIP_ENV] for an X server without DRI3 (Xvfb in the machine). */
     private val COPY_PRESENT_ENV = mapOf(
+        // Without DRI3, GLX only takes Zink when told it may present
+        // without it; otherwise it falls back to drawing nothing.
+        "LIBGL_KOPPER_DRI2" to "1",
         // Present by copying, as that server cannot take GPU buffers.
         "MESA_VK_WSI_DEBUG" to "sw",
     )
@@ -72,6 +72,11 @@ object GpuBridge {
         // DRI3 every frame is copied back and the GPU is slower than the CPU.
         "MOZ_ACCELERATED" to "1",
         "MOZ_WEBRENDER" to "1",
+        // Virtola's VA-API driver (native/va): video decoded on the phone's
+        // hardware (VideoBridge.kt). Firefox uses it on its own once it
+        // finds a render node (renderNode()) and a hardware EGL device.
+        "LIBVA_DRIVER_NAME" to "virtola",
+        "LIBVA_DRIVERS_PATH" to "/usr/local/lib/virtola/va",
     )
 
     /** The way a machine reaches the GPU; closing it ends what it started. */
@@ -79,6 +84,10 @@ object GpuBridge {
         private val baseEnv: Map<String, String>,
         private val copyPresentEnv: Map<String, String> = emptyMap(),
         private val dri3Env: Map<String, String> = emptyMap(),
+        /** Folders the machine needs to see (the render node). */
+        val binds: List<ContainerRuntime.Bind> = emptyList(),
+        /** Environment for XServer in the app (the device DRI3 hands out). */
+        val xServerEnv: Map<String, String> = emptyMap(),
         private val onClose: () -> Unit = {},
     ) : Closeable {
         /**
@@ -95,8 +104,59 @@ object GpuBridge {
      * the machine then draws on the CPU.
      */
     fun start(context: Context, id: String, rootfs: File): Gpu? =
-        if (canUseTurnip(rootfs)) Gpu(TURNIP_ENV, COPY_PRESENT_ENV, DRI3_ENV).also { Log.i(TAG, "$id uses Zink on Turnip") }
-        else startVirgl(context, id, rootfs)
+        if (canUseTurnip(rootfs)) {
+            val node = renderNode(File(rootfs.parentFile, "render-node"))
+            Gpu(
+                TURNIP_ENV, COPY_PRESENT_ENV, DRI3_ENV,
+                binds = node?.binds.orEmpty(),
+                xServerEnv = if (node != null) mapOf("VFB_DRI3_DEVICE" to KGSL) else emptyMap(),
+            ).also { Log.i(TAG, "$id uses Zink on Turnip" + if (node != null) " with a render node" else "") }
+        } else {
+            startVirgl(context, id, rootfs)
+        }
+
+    private class RenderNode(val binds: List<ContainerRuntime.Bind>)
+
+    /**
+     * Shows the machine KGSL as a DRM render node, /dev/dri/renderD<minor>,
+     * as libdrm finds one: the device file and its sysfs entry (a "drm"
+     * folder, the bus, the device tree names). Android denies apps the
+     * phone's own DRM nodes (the display's). With it, Mesa gives OpenGL on
+     * Zink a hardware EGL device, which Firefox needs to use VA-API and to
+     * show the decoded frames (dma-bufs) without copying them. Nothing
+     * talks DRM to the device: Zink and Turnip only need to find it, and
+     * VA-API programs open it but leave decoding to the driver.
+     */
+    private fun renderNode(dir: File): RenderNode? = runCatching {
+        val rdev = Os.stat(KGSL).st_rdev
+        // Linux's dev_t layout (major/minor in <sys/sysmacros.h>).
+        val major = ((rdev ushr 8) and 0xfff) or ((rdev ushr 32) and 0xfffff000L)
+        val minor = (rdev and 0xff) or ((rdev ushr 12) and 0xffffff00L)
+        val name = "renderD$minor"
+        MachineInstaller.deleteTree(dir.toPath())
+        val dri = File(dir, "dri").apply { mkdirs() }
+        Os.symlink(KGSL, File(dri, name).path)
+        val device = File(dir, "sys/device")
+        File(device, "drm/$name").mkdirs()
+        // libdrm only reads the link's last part.
+        Os.symlink("../../../bus/platform", File(device, "subsystem").path)
+        File(device, "uevent").writeText(
+            """
+            |DRIVER=kgsl
+            |OF_NAME=kgsl-3d0
+            |OF_FULLNAME=/soc/qcom,kgsl-3d0
+            |OF_COMPATIBLE_0=qcom,kgsl-3d0
+            |OF_COMPATIBLE_N=1
+            |MODALIAS=of:Nkgsl-3d0T(null)Cqcom,kgsl-3d0
+            |""".trimMargin(),
+        )
+        RenderNode(
+            listOf(
+                ContainerRuntime.Bind(dri.path, "/dev/dri"),
+                ContainerRuntime.Bind(File(dir, "sys").path, "/sys/dev/char/$major:$minor"),
+            ),
+        )
+    }.onFailure { Log.w(TAG, "No render node for the machine", it) }.getOrNull()
 
     private fun canUseTurnip(rootfs: File): Boolean {
         val kgsl = File(KGSL)

@@ -1,0 +1,978 @@
+/*
+ * Virtola VA-API driver: decodes video on the phone's hardware decoder.
+ *
+ * Programs (Firefox, mpv) hand VA-API the frames to decode. This driver
+ * sends each one through a Unix socket to the Virtola app, which feeds
+ * Android's MediaCodec and sends the picture back (VideoBridge.kt). Surfaces
+ * are NV12 dma-bufs from /dev/dma_heap/system, which programs can export
+ * (DRM PRIME) and show without a copy.
+ *
+ * Protocol, one connection per decoding context, little-endian:
+ *   driver: "START vp9 <width> <height>\n"     app: "OK\n" or "ERR <reason>\n"
+ *   driver: "VFRM" seq flags size, then size bytes of one frame
+ *           (flags bit 0: the frame is shown; hidden ones give no picture)
+ *   app:    "VOUT" seq width height size, then NV12 rows of width bytes
+ *           (height rows of Y, then (height + 1) / 2 rows of UV)
+ *   app:    "VERR" size, then a message; the decoder failed
+ * A picture carries the seq of its frame, which tells the surface it is for.
+ *
+ * Only VP9 so far. A hidden frame that a later frame shows with
+ * show_existing_frame never reaches the driver (FFmpeg handles that frame
+ * itself), so its surface keeps no picture; the debug log counts hidden
+ * frames to tell whether videos have them. VIRTOLA_VA_DEBUG=1 logs to
+ * stderr.
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <linux/dma-heap.h>
+#include <drm/drm_fourcc.h>
+
+#include <va/va.h>
+#include <va/va_backend.h>
+#include <va/va_drmcommon.h>
+#include <va/va_dec_vp9.h>
+
+#define EXPORT __attribute__((visibility("default")))
+
+#define PITCH_ALIGN 256
+#define MAX_SIZE 4096
+#define MAX_OBJECTS 4096
+#define SOCKET_PATH "/tmp/virtola-video.sock"
+/* How long a picture may take before the surface is given up on. */
+#define PICTURE_TIMEOUT_MS 2000
+/* Frames sent but not yet back that the context keeps track of. */
+#define IN_FLIGHT 64
+
+enum { CONFIG = 1, CONTEXT, SURFACE, BUFFER, IMAGE };
+#define ID(kind, index) ((VAGenericID)(((kind) << 24) | ((index) + 1)))
+
+typedef struct {
+    VAProfile profile;
+    VAEntrypoint entrypoint;
+} Config;
+
+struct Context;
+
+typedef struct {
+    int width, height, stride, uv_offset;
+    size_t size;
+    int fd;
+    uint8_t *map;
+    /* The context whose picture the surface waits for, and which. */
+    struct Context *owner;
+    uint32_t seq;
+    int pending;
+} Surface;
+
+typedef struct Context {
+    VAProfile profile;
+    int width, height;
+    VASurfaceID target;
+    /* The frame being put together (slice data) and whether it is shown. */
+    uint8_t *frame;
+    size_t frame_size, frame_capacity;
+    int shown;
+    /* The connection to the app, and the frames on their way. */
+    int fd;
+    int failed;
+    uint32_t next_seq, hidden;
+    struct { uint32_t seq; VASurfaceID surface; } in_flight[IN_FLIGHT];
+    uint8_t *picture;
+    size_t picture_capacity;
+    pthread_mutex_t io;
+} Context;
+
+typedef struct {
+    VABufferType type;
+    unsigned int size, num_elements;
+    uint8_t *data;
+    int owned;
+} Buffer;
+
+typedef struct {
+    VAImage image;
+} Image;
+
+typedef struct {
+    void *objects[IMAGE + 1][MAX_OBJECTS];
+    int heap;
+    /* Guards the objects; a context's connection has its own lock. */
+    pthread_mutex_t lock;
+} Driver;
+
+static int debug_enabled = -1;
+
+static void debug(const char *format, ...) {
+    if (debug_enabled < 0) {
+        const char *value = getenv("VIRTOLA_VA_DEBUG");
+        debug_enabled = value && *value && strcmp(value, "0") != 0;
+    }
+    if (!debug_enabled) return;
+    va_list args;
+    va_start(args, format);
+    fputs("virtola-va: ", stderr);
+    vfprintf(stderr, format, args);
+    fputc('\n', stderr);
+    va_end(args);
+}
+
+static Driver *driver(VADriverContextP ctx) { return ctx->pDriverData; }
+
+static VAGenericID add(VADriverContextP ctx, int kind, void *object) {
+    Driver *d = driver(ctx);
+    VAGenericID id = VA_INVALID_ID;
+    pthread_mutex_lock(&d->lock);
+    for (int i = 0; i < MAX_OBJECTS; i++) {
+        if (!d->objects[kind][i]) {
+            d->objects[kind][i] = object;
+            id = ID(kind, i);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&d->lock);
+    return id;
+}
+
+static void *lookup(VADriverContextP ctx, int kind, VAGenericID id, int remove) {
+    Driver *d = driver(ctx);
+    unsigned index = (id & 0xffffff) - 1;
+    if ((int)(id >> 24) != kind || index >= MAX_OBJECTS) return NULL;
+    pthread_mutex_lock(&d->lock);
+    void *object = d->objects[kind][index];
+    if (remove) d->objects[kind][index] = NULL;
+    pthread_mutex_unlock(&d->lock);
+    return object;
+}
+
+static void *find(VADriverContextP ctx, int kind, VAGenericID id) { return lookup(ctx, kind, id, 0); }
+static void *take(VADriverContextP ctx, int kind, VAGenericID id) { return lookup(ctx, kind, id, 1); }
+
+static const VAProfile profiles[] = { VAProfileVP9Profile0 };
+#define PROFILE_COUNT ((int)(sizeof(profiles) / sizeof(profiles[0])))
+
+static int known_profile(VAProfile profile) {
+    for (int i = 0; i < PROFILE_COUNT; i++)
+        if (profiles[i] == profile) return 1;
+    return 0;
+}
+
+static VAStatus unimplemented(void) { return VA_STATUS_ERROR_UNIMPLEMENTED; }
+
+/* The connection to the app */
+
+/* Waits up to timeout_ms for the socket to be readable (POLLIN) or
+ * writable (POLLOUT); returns the events, 0 on timeout, -1 on error. */
+static int wait_socket(int fd, short events, int timeout_ms) {
+    struct pollfd p = { .fd = fd, .events = events };
+    int n;
+    do n = poll(&p, 1, timeout_ms);
+    while (n < 0 && errno == EINTR);
+    if (n < 0) return -1;
+    if (n == 0) return 0;
+    if (p.revents & (POLLERR | POLLNVAL)) return -1;
+    return p.revents;
+}
+
+static int read_full(int fd, void *data, size_t size, int timeout_ms) {
+    uint8_t *p = data;
+    while (size) {
+        int ready = wait_socket(fd, POLLIN, timeout_ms);
+        if (ready <= 0) return -1;
+        ssize_t n = recv(fd, p, size, 0);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (n <= 0) return -1;
+        p += n;
+        size -= n;
+    }
+    return 0;
+}
+
+/* Gives up on every frame on its way, so no one waits for it; why is
+ * NULL when the context just closes. */
+static void fail_context(VADriverContextP ctx, Context *c, const char *why) {
+    if (!c->failed && why) debug("decoder failed: %s", why);
+    c->failed = 1;
+    for (int i = 0; i < IN_FLIGHT; i++) {
+        Surface *s = find(ctx, SURFACE, c->in_flight[i].surface);
+        if (s && s->owner == c) s->pending = 0;
+        c->in_flight[i].surface = VA_INVALID_ID;
+    }
+}
+
+/* Copies a picture of width x height (NV12, rows of width bytes) into s. */
+static void store_picture(Surface *s, const uint8_t *data, int width, int height) {
+    int w = width < s->width ? width : s->width;
+    int h = height < s->height ? height : s->height;
+    for (int y = 0; y < h; y++) memcpy(s->map + (size_t)y * s->stride, data + (size_t)y * width, w);
+    const uint8_t *uv = data + (size_t)width * height;
+    for (int y = 0; y < (h + 1) / 2; y++)
+        memcpy(s->map + s->uv_offset + (size_t)y * s->stride, uv + (size_t)y * width, (w + 1) & ~1);
+}
+
+/* Takes one message from the app; the caller holds c->io. */
+static int receive(VADriverContextP ctx, Context *c, int timeout_ms) {
+    uint32_t head[5];
+    if (read_full(c->fd, head, 8, timeout_ms) != 0) {
+        fail_context(ctx, c, "connection lost");
+        return -1;
+    }
+    if (memcmp(head, "VERR", 4) == 0) {
+        char message[256] = "";
+        uint32_t n = head[1] < sizeof(message) - 1 ? head[1] : sizeof(message) - 1;
+        read_full(c->fd, message, n, PICTURE_TIMEOUT_MS);
+        fail_context(ctx, c, message);
+        return -1;
+    }
+    if (memcmp(head, "VOUT", 4) != 0 || read_full(c->fd, head + 2, 12, PICTURE_TIMEOUT_MS) != 0) {
+        fail_context(ctx, c, "bad message");
+        return -1;
+    }
+    uint32_t seq = head[1], width = head[2], height = head[3], size = head[4];
+    if (width == 0 || height == 0 || width > MAX_SIZE || height > MAX_SIZE ||
+        size != width * height + width * ((height + 1) / 2)) {
+        fail_context(ctx, c, "bad picture size");
+        return -1;
+    }
+    if (size > c->picture_capacity) {
+        uint8_t *p = realloc(c->picture, size);
+        if (!p) {
+            fail_context(ctx, c, "out of memory");
+            return -1;
+        }
+        c->picture = p;
+        c->picture_capacity = size;
+    }
+    if (read_full(c->fd, c->picture, size, PICTURE_TIMEOUT_MS) != 0) {
+        fail_context(ctx, c, "connection lost");
+        return -1;
+    }
+    int slot = seq % IN_FLIGHT;
+    if (c->in_flight[slot].seq != seq) return 0; /* no one waits for it any more */
+    Surface *s = find(ctx, SURFACE, c->in_flight[slot].surface);
+    c->in_flight[slot].surface = VA_INVALID_ID;
+    if (s && s->owner == c && s->seq == seq) {
+        store_picture(s, c->picture, width, height);
+        s->pending = 0;
+    }
+    return 0;
+}
+
+/* Sends all of data, taking pictures in between so that neither side
+ * waits for the other; the caller holds c->io. */
+static int send_all(VADriverContextP ctx, Context *c, const void *data, size_t size) {
+    const uint8_t *p = data;
+    while (size && !c->failed) {
+        int ready = wait_socket(c->fd, POLLIN | POLLOUT, PICTURE_TIMEOUT_MS);
+        if (ready <= 0) {
+            fail_context(ctx, c, "app does not take frames");
+            return -1;
+        }
+        if (ready & POLLIN) {
+            if (receive(ctx, c, PICTURE_TIMEOUT_MS) != 0) return -1;
+            continue;
+        }
+        ssize_t n = send(c->fd, p, size, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (n <= 0) {
+            fail_context(ctx, c, "connection lost");
+            return -1;
+        }
+        p += n;
+        size -= n;
+    }
+    return c->failed ? -1 : 0;
+}
+
+static int connect_app(const char *codec, int width, int height) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_un address = { .sun_family = AF_UNIX };
+    strncpy(address.sun_path, SOCKET_PATH, sizeof(address.sun_path) - 1);
+    if (fd < 0 || connect(fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
+        debug("cannot reach the app at %s: %s", SOCKET_PATH, strerror(errno));
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    char line[128];
+    int n = snprintf(line, sizeof(line), "START %s %d %d\n", codec, width, height);
+    if (send(fd, line, n, MSG_NOSIGNAL) != n) goto fail;
+    /* The answer: one line, once the decoder is open. */
+    for (n = 0; n < (int)sizeof(line) - 1; n++) {
+        if (read_full(fd, line + n, 1, 5000) != 0) goto fail;
+        if (line[n] == '\n') break;
+    }
+    line[n] = 0;
+    if (strcmp(line, "OK") != 0) {
+        debug("app: %s", line);
+        goto fail;
+    }
+    return fd;
+fail:
+    close(fd);
+    return -1;
+}
+
+/* Waits until surface s has its picture (or never will). */
+static void await_picture(VADriverContextP ctx, Surface *s) {
+    Context *c = s->owner;
+    if (!c || !s->pending) return;
+    pthread_mutex_lock(&c->io);
+    while (s->pending && !c->failed) {
+        if (receive(ctx, c, PICTURE_TIMEOUT_MS) != 0) break;
+    }
+    s->pending = 0;
+    pthread_mutex_unlock(&c->io);
+}
+
+/* Configurations */
+
+static VAStatus query_config_profiles(VADriverContextP ctx, VAProfile *list, int *count) {
+    (void)ctx;
+    memcpy(list, profiles, sizeof(profiles));
+    *count = PROFILE_COUNT;
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus query_config_entrypoints(VADriverContextP ctx, VAProfile profile,
+                                         VAEntrypoint *list, int *count) {
+    (void)ctx;
+    if (!known_profile(profile)) return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+    list[0] = VAEntrypointVLD;
+    *count = 1;
+    return VA_STATUS_SUCCESS;
+}
+
+static void fill_attribute(VAConfigAttrib *attrib) {
+    switch (attrib->type) {
+    case VAConfigAttribRTFormat: attrib->value = VA_RT_FORMAT_YUV420; break;
+    case VAConfigAttribDecSliceMode: attrib->value = VA_DEC_SLICE_MODE_NORMAL; break;
+    case VAConfigAttribMaxPictureWidth:
+    case VAConfigAttribMaxPictureHeight: attrib->value = MAX_SIZE; break;
+    default: attrib->value = VA_ATTRIB_NOT_SUPPORTED; break;
+    }
+}
+
+static VAStatus get_config_attributes(VADriverContextP ctx, VAProfile profile,
+                                      VAEntrypoint entrypoint, VAConfigAttrib *list, int count) {
+    (void)ctx;
+    if (!known_profile(profile)) return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+    if (entrypoint != VAEntrypointVLD) return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
+    for (int i = 0; i < count; i++) fill_attribute(&list[i]);
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus create_config(VADriverContextP ctx, VAProfile profile, VAEntrypoint entrypoint,
+                              VAConfigAttrib *list, int count, VAConfigID *id) {
+    if (!known_profile(profile)) return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+    if (entrypoint != VAEntrypointVLD) return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
+    for (int i = 0; i < count; i++)
+        if (list[i].type == VAConfigAttribRTFormat && !(list[i].value & VA_RT_FORMAT_YUV420))
+            return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+    Config *config = calloc(1, sizeof(*config));
+    if (!config) return VA_STATUS_ERROR_ALLOCATION_FAILED;
+    config->profile = profile;
+    config->entrypoint = entrypoint;
+    *id = add(ctx, CONFIG, config);
+    debug("CreateConfig profile %d -> %#x", profile, *id);
+    return *id == VA_INVALID_ID ? (free(config), VA_STATUS_ERROR_ALLOCATION_FAILED) : VA_STATUS_SUCCESS;
+}
+
+static VAStatus destroy_config(VADriverContextP ctx, VAConfigID id) {
+    void *config = take(ctx, CONFIG, id);
+    if (!config) return VA_STATUS_ERROR_INVALID_CONFIG;
+    free(config);
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus query_config_attributes(VADriverContextP ctx, VAConfigID id, VAProfile *profile,
+                                        VAEntrypoint *entrypoint, VAConfigAttrib *list, int *count) {
+    Config *config = find(ctx, CONFIG, id);
+    if (!config) return VA_STATUS_ERROR_INVALID_CONFIG;
+    *profile = config->profile;
+    *entrypoint = config->entrypoint;
+    list[0].type = VAConfigAttribRTFormat;
+    list[0].value = VA_RT_FORMAT_YUV420;
+    *count = 1;
+    return VA_STATUS_SUCCESS;
+}
+
+/* Surfaces */
+
+static void free_surface(Surface *surface) {
+    if (!surface) return;
+    if (surface->map && surface->map != MAP_FAILED) munmap(surface->map, surface->size);
+    if (surface->fd >= 0) close(surface->fd);
+    free(surface);
+}
+
+static Surface *new_surface(VADriverContextP ctx, int width, int height) {
+    struct dma_heap_allocation_data alloc = { .fd_flags = O_RDWR | O_CLOEXEC };
+    Surface *surface = calloc(1, sizeof(*surface));
+    if (!surface) return NULL;
+    surface->fd = -1;
+    surface->width = width;
+    surface->height = height;
+    surface->stride = (width + PITCH_ALIGN - 1) & ~(PITCH_ALIGN - 1);
+    surface->uv_offset = surface->stride * ((height + 31) & ~31);
+    surface->size = ((size_t)surface->uv_offset + (size_t)surface->stride * ((height + 1) / 2) + 4095) &
+                    ~(size_t)4095;
+    alloc.len = surface->size;
+    if (driver(ctx)->heap < 0 || ioctl(driver(ctx)->heap, DMA_HEAP_IOCTL_ALLOC, &alloc) != 0) {
+        debug("dma-buf of %zu bytes failed: %s", surface->size, strerror(errno));
+        free(surface);
+        return NULL;
+    }
+    surface->fd = alloc.fd;
+    surface->map = mmap(NULL, surface->size, PROT_READ | PROT_WRITE, MAP_SHARED, surface->fd, 0);
+    if (surface->map == MAP_FAILED) {
+        free_surface(surface);
+        return NULL;
+    }
+    /* Black: Y 16, U and V 128. */
+    memset(surface->map, 16, surface->uv_offset);
+    memset(surface->map + surface->uv_offset, 128, surface->size - surface->uv_offset);
+    return surface;
+}
+
+static VAStatus destroy_surfaces(VADriverContextP ctx, VASurfaceID *list, int count) {
+    for (int i = 0; i < count; i++) free_surface(take(ctx, SURFACE, list[i]));
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus create_surfaces2(VADriverContextP ctx, unsigned int format, unsigned int width,
+                                 unsigned int height, VASurfaceID *list, unsigned int count,
+                                 VASurfaceAttrib *attribs, unsigned int attrib_count) {
+    if (!(format & VA_RT_FORMAT_YUV420)) return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+    if (width == 0 || height == 0 || width > MAX_SIZE || height > MAX_SIZE)
+        return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
+    for (unsigned int i = 0; i < attrib_count; i++)
+        if (attribs[i].type == VASurfaceAttribPixelFormat &&
+            attribs[i].value.value.i != VA_FOURCC_NV12)
+            return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+    for (unsigned int i = 0; i < count; i++) {
+        Surface *surface = new_surface(ctx, width, height);
+        list[i] = surface ? add(ctx, SURFACE, surface) : VA_INVALID_ID;
+        if (list[i] == VA_INVALID_ID) {
+            free_surface(surface);
+            destroy_surfaces(ctx, list, i);
+            return VA_STATUS_ERROR_ALLOCATION_FAILED;
+        }
+    }
+    debug("CreateSurfaces %ux%u x%u", width, height, count);
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus create_surfaces(VADriverContextP ctx, int width, int height, int format,
+                                int count, VASurfaceID *list) {
+    return create_surfaces2(ctx, format, width, height, list, count, NULL, 0);
+}
+
+static VAStatus query_surface_attributes(VADriverContextP ctx, VAConfigID id,
+                                         VASurfaceAttrib *list, unsigned int *count) {
+    if (!find(ctx, CONFIG, id)) return VA_STATUS_ERROR_INVALID_CONFIG;
+    VASurfaceAttrib attribs[] = {
+        { VASurfaceAttribPixelFormat, VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE,
+          { VAGenericValueTypeInteger, { .i = VA_FOURCC_NV12 } } },
+        { VASurfaceAttribMemoryType, VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE,
+          { VAGenericValueTypeInteger,
+            { .i = VA_SURFACE_ATTRIB_MEM_TYPE_VA | VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 } } },
+        { VASurfaceAttribMinWidth, VA_SURFACE_ATTRIB_GETTABLE, { VAGenericValueTypeInteger, { .i = 16 } } },
+        { VASurfaceAttribMinHeight, VA_SURFACE_ATTRIB_GETTABLE, { VAGenericValueTypeInteger, { .i = 16 } } },
+        { VASurfaceAttribMaxWidth, VA_SURFACE_ATTRIB_GETTABLE, { VAGenericValueTypeInteger, { .i = MAX_SIZE } } },
+        { VASurfaceAttribMaxHeight, VA_SURFACE_ATTRIB_GETTABLE, { VAGenericValueTypeInteger, { .i = MAX_SIZE } } },
+    };
+    unsigned int n = sizeof(attribs) / sizeof(attribs[0]);
+    if (!list) {
+        *count = n;
+        return VA_STATUS_SUCCESS;
+    }
+    if (*count < n) {
+        *count = n;
+        return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
+    }
+    memcpy(list, attribs, sizeof(attribs));
+    *count = n;
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus sync_surface(VADriverContextP ctx, VASurfaceID id) {
+    Surface *s = find(ctx, SURFACE, id);
+    if (!s) return VA_STATUS_ERROR_INVALID_SURFACE;
+    await_picture(ctx, s);
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus sync_surface2(VADriverContextP ctx, VASurfaceID id, uint64_t timeout) {
+    (void)timeout;
+    return sync_surface(ctx, id);
+}
+
+static VAStatus query_surface_status(VADriverContextP ctx, VASurfaceID id, VASurfaceStatus *status) {
+    Surface *s = find(ctx, SURFACE, id);
+    if (!s) return VA_STATUS_ERROR_INVALID_SURFACE;
+    *status = s->pending ? VASurfaceRendering : VASurfaceReady;
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus export_surface_handle(VADriverContextP ctx, VASurfaceID id, uint32_t mem_type,
+                                      uint32_t flags, void *descriptor) {
+    Surface *surface = find(ctx, SURFACE, id);
+    if (!surface) return VA_STATUS_ERROR_INVALID_SURFACE;
+    if (mem_type != VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2) return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
+    VADRMPRIMESurfaceDescriptor *d = descriptor;
+    memset(d, 0, sizeof(*d));
+    d->fourcc = VA_FOURCC_NV12;
+    d->width = surface->width;
+    d->height = surface->height;
+    d->num_objects = 1;
+    d->objects[0].fd = fcntl(surface->fd, F_DUPFD_CLOEXEC, 0);
+    if (d->objects[0].fd < 0) return VA_STATUS_ERROR_OPERATION_FAILED;
+    d->objects[0].size = surface->size;
+    d->objects[0].drm_format_modifier = DRM_FORMAT_MOD_LINEAR;
+    if (flags & VA_EXPORT_SURFACE_SEPARATE_LAYERS) {
+        d->num_layers = 2;
+        d->layers[0] = (typeof(d->layers[0])){ DRM_FORMAT_R8, 1, { 0 }, { 0 }, { surface->stride } };
+        d->layers[1] = (typeof(d->layers[1])){ DRM_FORMAT_GR88, 1, { 0 }, { surface->uv_offset },
+                                               { surface->stride } };
+    } else {
+        d->num_layers = 1;
+        d->layers[0] = (typeof(d->layers[0])){ DRM_FORMAT_NV12, 2, { 0, 0 },
+                                               { 0, surface->uv_offset },
+                                               { surface->stride, surface->stride } };
+    }
+    debug("ExportSurfaceHandle %#x flags %#x", id, flags);
+    return VA_STATUS_SUCCESS;
+}
+
+/* Contexts and decoding */
+
+static void free_context(VADriverContextP ctx, Context *c) {
+    if (!c) return;
+    if (c->fd >= 0) {
+        pthread_mutex_lock(&c->io);
+        fail_context(ctx, c, NULL);
+        pthread_mutex_unlock(&c->io);
+        close(c->fd);
+        debug("context closed after %u frames, %u hidden", c->next_seq, c->hidden);
+    }
+    /* Surfaces outlive their context. */
+    Driver *d = driver(ctx);
+    pthread_mutex_lock(&d->lock);
+    for (int i = 0; i < MAX_OBJECTS; i++) {
+        Surface *s = d->objects[SURFACE][i];
+        if (s && s->owner == c) s->owner = NULL;
+    }
+    pthread_mutex_unlock(&d->lock);
+    pthread_mutex_destroy(&c->io);
+    free(c->frame);
+    free(c->picture);
+    free(c);
+}
+
+static VAStatus create_context(VADriverContextP ctx, VAConfigID config_id, int width, int height,
+                               int flag, VASurfaceID *targets, int count, VAContextID *id) {
+    (void)flag; (void)targets; (void)count;
+    Config *config = find(ctx, CONFIG, config_id);
+    if (!config) return VA_STATUS_ERROR_INVALID_CONFIG;
+    Context *c = calloc(1, sizeof(*c));
+    if (!c) return VA_STATUS_ERROR_ALLOCATION_FAILED;
+    pthread_mutex_init(&c->io, NULL);
+    c->profile = config->profile;
+    c->width = width;
+    c->height = height;
+    c->target = VA_INVALID_ID;
+    for (int i = 0; i < IN_FLIGHT; i++) c->in_flight[i].surface = VA_INVALID_ID;
+    c->fd = connect_app("vp9", width, height);
+    if (c->fd < 0) {
+        /* The program then decodes some other way. */
+        free_context(ctx, c);
+        return VA_STATUS_ERROR_OPERATION_FAILED;
+    }
+    *id = add(ctx, CONTEXT, c);
+    debug("CreateContext %dx%d -> %#x", width, height, *id);
+    if (*id == VA_INVALID_ID) {
+        free_context(ctx, c);
+        return VA_STATUS_ERROR_ALLOCATION_FAILED;
+    }
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus destroy_context(VADriverContextP ctx, VAContextID id) {
+    Context *c = take(ctx, CONTEXT, id);
+    if (!c) return VA_STATUS_ERROR_INVALID_CONTEXT;
+    free_context(ctx, c);
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus begin_picture(VADriverContextP ctx, VAContextID id, VASurfaceID target) {
+    Context *context = find(ctx, CONTEXT, id);
+    if (!context) return VA_STATUS_ERROR_INVALID_CONTEXT;
+    if (!find(ctx, SURFACE, target)) return VA_STATUS_ERROR_INVALID_SURFACE;
+    context->target = target;
+    context->frame_size = 0;
+    context->shown = 1;
+    return VA_STATUS_SUCCESS;
+}
+
+static int append_frame(Context *c, const void *data, size_t size) {
+    if (c->frame_size + size > c->frame_capacity) {
+        size_t capacity = (c->frame_size + size) * 2;
+        uint8_t *p = realloc(c->frame, capacity);
+        if (!p) return -1;
+        c->frame = p;
+        c->frame_capacity = capacity;
+    }
+    memcpy(c->frame + c->frame_size, data, size);
+    c->frame_size += size;
+    return 0;
+}
+
+/* VP9 hands over the whole frame as slice data; the picture parameters
+ * tell whether it is shown. */
+static VAStatus render_picture(VADriverContextP ctx, VAContextID id, VABufferID *buffers, int count) {
+    Context *c = find(ctx, CONTEXT, id);
+    if (!c) return VA_STATUS_ERROR_INVALID_CONTEXT;
+    for (int i = 0; i < count; i++) {
+        Buffer *b = find(ctx, BUFFER, buffers[i]);
+        if (!b) return VA_STATUS_ERROR_INVALID_BUFFER;
+        size_t size = (size_t)b->size * (b->num_elements ? b->num_elements : 1);
+        if (b->type == VAPictureParameterBufferType && size >= sizeof(VADecPictureParameterBufferVP9)) {
+            const VADecPictureParameterBufferVP9 *p = (const void *)b->data;
+            c->shown = p->pic_fields.bits.show_frame;
+        } else if (b->type == VASliceDataBufferType) {
+            if (append_frame(c, b->data, size) != 0) return VA_STATUS_ERROR_ALLOCATION_FAILED;
+        }
+    }
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus end_picture(VADriverContextP ctx, VAContextID id) {
+    Context *c = find(ctx, CONTEXT, id);
+    if (!c) return VA_STATUS_ERROR_INVALID_CONTEXT;
+    VASurfaceID target = c->target;
+    Surface *s = find(ctx, SURFACE, target);
+    c->target = VA_INVALID_ID;
+    if (!s) return VA_STATUS_ERROR_INVALID_SURFACE;
+    if (c->frame_size == 0) return VA_STATUS_SUCCESS;
+
+    pthread_mutex_lock(&c->io);
+    if (c->failed) {
+        pthread_mutex_unlock(&c->io);
+        return VA_STATUS_ERROR_DECODING_ERROR;
+    }
+    uint32_t seq = c->next_seq++;
+    int slot = seq % IN_FLIGHT;
+    /* A frame still on its way in this slot is given up on. */
+    Surface *old = find(ctx, SURFACE, c->in_flight[slot].surface);
+    if (old && old->owner == c && old->seq == c->in_flight[slot].seq) old->pending = 0;
+    s->owner = c;
+    s->seq = seq;
+    s->pending = c->shown;
+    if (!c->shown) c->hidden++;
+    c->in_flight[slot].seq = seq;
+    c->in_flight[slot].surface = c->shown ? target : VA_INVALID_ID;
+    uint32_t head[4] = { 0, seq, c->shown ? 1u : 0u, (uint32_t)c->frame_size };
+    memcpy(head, "VFRM", 4);
+    int ok = send_all(ctx, c, head, sizeof(head)) == 0 && send_all(ctx, c, c->frame, c->frame_size) == 0;
+    pthread_mutex_unlock(&c->io);
+    if (seq % 300 == 0) debug("frame %u (%zu bytes)%s", seq, c->frame_size, c->shown ? "" : " hidden");
+    return ok ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_DECODING_ERROR;
+}
+
+/* Buffers */
+
+static VAStatus create_buffer(VADriverContextP ctx, VAContextID context, VABufferType type,
+                              unsigned int size, unsigned int num_elements, void *data,
+                              VABufferID *id) {
+    (void)context;
+    Buffer *buffer = calloc(1, sizeof(*buffer));
+    size_t total = (size_t)size * (num_elements ? num_elements : 1);
+    if (!buffer || !(buffer->data = malloc(total ? total : 1))) {
+        free(buffer);
+        return VA_STATUS_ERROR_ALLOCATION_FAILED;
+    }
+    buffer->type = type;
+    buffer->size = size;
+    buffer->num_elements = num_elements;
+    buffer->owned = 1;
+    if (data) memcpy(buffer->data, data, total);
+    *id = add(ctx, BUFFER, buffer);
+    if (*id == VA_INVALID_ID) {
+        free(buffer->data);
+        free(buffer);
+        return VA_STATUS_ERROR_ALLOCATION_FAILED;
+    }
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus buffer_set_num_elements(VADriverContextP ctx, VABufferID id, unsigned int n) {
+    Buffer *buffer = find(ctx, BUFFER, id);
+    if (!buffer) return VA_STATUS_ERROR_INVALID_BUFFER;
+    if (n > buffer->num_elements) return VA_STATUS_ERROR_INVALID_PARAMETER;
+    buffer->num_elements = n;
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus map_buffer(VADriverContextP ctx, VABufferID id, void **data) {
+    Buffer *buffer = find(ctx, BUFFER, id);
+    if (!buffer) return VA_STATUS_ERROR_INVALID_BUFFER;
+    *data = buffer->data;
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus map_buffer2(VADriverContextP ctx, VABufferID id, void **data, uint32_t flags) {
+    (void)flags;
+    return map_buffer(ctx, id, data);
+}
+
+static VAStatus unmap_buffer(VADriverContextP ctx, VABufferID id) {
+    return find(ctx, BUFFER, id) ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_INVALID_BUFFER;
+}
+
+static VAStatus destroy_buffer(VADriverContextP ctx, VABufferID id) {
+    Buffer *buffer = take(ctx, BUFFER, id);
+    if (!buffer) return VA_STATUS_ERROR_INVALID_BUFFER;
+    if (buffer->owned) free(buffer->data);
+    free(buffer);
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus buffer_info(VADriverContextP ctx, VABufferID id, VABufferType *type,
+                            unsigned int *size, unsigned int *num_elements) {
+    Buffer *buffer = find(ctx, BUFFER, id);
+    if (!buffer) return VA_STATUS_ERROR_INVALID_BUFFER;
+    *type = buffer->type;
+    *size = buffer->size;
+    *num_elements = buffer->num_elements;
+    return VA_STATUS_SUCCESS;
+}
+
+/* Images (NV12, for programs that read frames back) */
+
+static const VAImageFormat nv12 = { VA_FOURCC_NV12, VA_LSB_FIRST, 12, 0, 0, 0, 0, 0, { 0 } };
+
+static VAStatus query_image_formats(VADriverContextP ctx, VAImageFormat *list, int *count) {
+    (void)ctx;
+    list[0] = nv12;
+    *count = 1;
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus new_image(VADriverContextP ctx, int width, int height, uint8_t *data,
+                          size_t size, int stride, int uv_offset, VAImage *out) {
+    Image *image = calloc(1, sizeof(*image));
+    Buffer *buffer = calloc(1, sizeof(*buffer));
+    if (!image || !buffer) goto fail;
+    buffer->type = VAImageBufferType;
+    buffer->size = size;
+    buffer->num_elements = 1;
+    buffer->data = data ? data : malloc(size);
+    buffer->owned = !data;
+    if (!buffer->data) goto fail;
+    VAImage *i = &image->image;
+    i->format = nv12;
+    i->width = width;
+    i->height = height;
+    i->data_size = size;
+    i->num_planes = 2;
+    i->pitches[0] = i->pitches[1] = stride;
+    i->offsets[0] = 0;
+    i->offsets[1] = uv_offset;
+    i->buf = add(ctx, BUFFER, buffer);
+    i->image_id = add(ctx, IMAGE, image);
+    if (i->buf == VA_INVALID_ID || i->image_id == VA_INVALID_ID) goto fail;
+    *out = *i;
+    return VA_STATUS_SUCCESS;
+fail:
+    if (buffer && buffer->owned) free(buffer->data);
+    free(buffer);
+    free(image);
+    return VA_STATUS_ERROR_ALLOCATION_FAILED;
+}
+
+static VAStatus create_image(VADriverContextP ctx, VAImageFormat *format, int width, int height,
+                             VAImage *out) {
+    if (format->fourcc != VA_FOURCC_NV12) return VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
+    int stride = (width + PITCH_ALIGN - 1) & ~(PITCH_ALIGN - 1);
+    int uv_offset = stride * height;
+    return new_image(ctx, width, height, NULL, (size_t)uv_offset + (size_t)stride * ((height + 1) / 2),
+                     stride, uv_offset, out);
+}
+
+static VAStatus derive_image(VADriverContextP ctx, VASurfaceID id, VAImage *out) {
+    Surface *s = find(ctx, SURFACE, id);
+    if (!s) return VA_STATUS_ERROR_INVALID_SURFACE;
+    await_picture(ctx, s);
+    return new_image(ctx, s->width, s->height, s->map, s->size, s->stride, s->uv_offset, out);
+}
+
+static VAStatus destroy_image(VADriverContextP ctx, VAImageID id) {
+    Image *image = take(ctx, IMAGE, id);
+    if (!image) return VA_STATUS_ERROR_INVALID_IMAGE;
+    destroy_buffer(ctx, image->image.buf);
+    free(image);
+    return VA_STATUS_SUCCESS;
+}
+
+static void copy_planes(uint8_t *dst, int dst_stride, int dst_uv, const uint8_t *src,
+                        int src_stride, int src_uv, int width, int height) {
+    for (int y = 0; y < height; y++)
+        memcpy(dst + (size_t)y * dst_stride, src + (size_t)y * src_stride, width);
+    for (int y = 0; y < (height + 1) / 2; y++)
+        memcpy(dst + dst_uv + (size_t)y * dst_stride, src + src_uv + (size_t)y * src_stride,
+               (width + 1) & ~1);
+}
+
+static VAStatus get_image(VADriverContextP ctx, VASurfaceID surface_id, int x, int y,
+                          unsigned int width, unsigned int height, VAImageID image_id) {
+    Surface *s = find(ctx, SURFACE, surface_id);
+    Image *image = find(ctx, IMAGE, image_id);
+    if (!s) return VA_STATUS_ERROR_INVALID_SURFACE;
+    if (!image) return VA_STATUS_ERROR_INVALID_IMAGE;
+    Buffer *buffer = find(ctx, BUFFER, image->image.buf);
+    await_picture(ctx, s);
+    if (x || y || width > (unsigned)s->width || height > (unsigned)s->height ||
+        width > image->image.width || height > image->image.height)
+        return VA_STATUS_ERROR_INVALID_PARAMETER;
+    copy_planes(buffer->data, image->image.pitches[0], image->image.offsets[1], s->map, s->stride,
+                s->uv_offset, width, height);
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus put_image(VADriverContextP ctx, VASurfaceID surface_id, VAImageID image_id,
+                          int src_x, int src_y, unsigned int src_width, unsigned int src_height,
+                          int dest_x, int dest_y, unsigned int dest_width, unsigned int dest_height) {
+    Surface *s = find(ctx, SURFACE, surface_id);
+    Image *image = find(ctx, IMAGE, image_id);
+    if (!s) return VA_STATUS_ERROR_INVALID_SURFACE;
+    if (!image) return VA_STATUS_ERROR_INVALID_IMAGE;
+    Buffer *buffer = find(ctx, BUFFER, image->image.buf);
+    if (src_x || src_y || dest_x || dest_y || src_width != dest_width || src_height != dest_height ||
+        dest_width > (unsigned)s->width || dest_height > (unsigned)s->height ||
+        src_width > image->image.width || src_height > image->image.height)
+        return VA_STATUS_ERROR_INVALID_PARAMETER;
+    copy_planes(s->map, s->stride, s->uv_offset, buffer->data, image->image.pitches[0],
+                image->image.offsets[1], dest_width, dest_height);
+    return VA_STATUS_SUCCESS;
+}
+
+/* What a decoder without subpictures and display attributes answers. */
+
+static VAStatus query_subpicture_formats(VADriverContextP ctx, VAImageFormat *list,
+                                         unsigned int *flags, unsigned int *count) {
+    (void)ctx; (void)list; (void)flags;
+    *count = 0;
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus query_display_attributes(VADriverContextP ctx, VADisplayAttribute *list, int *count) {
+    (void)ctx; (void)list;
+    *count = 0;
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus terminate(VADriverContextP ctx) {
+    Driver *d = driver(ctx);
+    for (int i = 0; i < MAX_OBJECTS; i++) {
+        free_context(ctx, d->objects[CONTEXT][i]);
+        d->objects[CONTEXT][i] = NULL;
+    }
+    for (int i = 0; i < MAX_OBJECTS; i++) {
+        free_surface(d->objects[SURFACE][i]);
+        free(d->objects[CONFIG][i]);
+        Buffer *buffer = d->objects[BUFFER][i];
+        if (buffer && buffer->owned) free(buffer->data);
+        free(buffer);
+        free(d->objects[IMAGE][i]);
+    }
+    if (d->heap >= 0) close(d->heap);
+    pthread_mutex_destroy(&d->lock);
+    free(d);
+    ctx->pDriverData = NULL;
+    return VA_STATUS_SUCCESS;
+}
+
+EXPORT VAStatus __vaDriverInit_1_22(VADriverContextP ctx) {
+    Driver *d = calloc(1, sizeof(*d));
+    if (!d) return VA_STATUS_ERROR_ALLOCATION_FAILED;
+    pthread_mutex_init(&d->lock, NULL);
+    d->heap = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+    if (d->heap < 0) debug("no /dev/dma_heap/system: %s", strerror(errno));
+    ctx->pDriverData = d;
+    ctx->version_major = VA_MAJOR_VERSION;
+    ctx->version_minor = VA_MINOR_VERSION;
+    ctx->max_profiles = PROFILE_COUNT;
+    ctx->max_entrypoints = 1;
+    ctx->max_attributes = 8;
+    ctx->max_image_formats = 1;
+    ctx->max_subpic_formats = 1;
+    ctx->max_display_attributes = 1;
+    ctx->str_vendor = "Virtola VA-API (Android MediaCodec) 0.1";
+
+    struct VADriverVTable *v = ctx->vtable;
+    v->vaTerminate = terminate;
+    v->vaQueryConfigProfiles = query_config_profiles;
+    v->vaQueryConfigEntrypoints = query_config_entrypoints;
+    v->vaGetConfigAttributes = get_config_attributes;
+    v->vaCreateConfig = create_config;
+    v->vaDestroyConfig = destroy_config;
+    v->vaQueryConfigAttributes = query_config_attributes;
+    v->vaCreateSurfaces = create_surfaces;
+    v->vaCreateSurfaces2 = create_surfaces2;
+    v->vaDestroySurfaces = destroy_surfaces;
+    v->vaQuerySurfaceAttributes = query_surface_attributes;
+    v->vaCreateContext = create_context;
+    v->vaDestroyContext = destroy_context;
+    v->vaCreateBuffer = create_buffer;
+    v->vaBufferSetNumElements = buffer_set_num_elements;
+    v->vaMapBuffer = map_buffer;
+    v->vaMapBuffer2 = map_buffer2;
+    v->vaUnmapBuffer = unmap_buffer;
+    v->vaDestroyBuffer = destroy_buffer;
+    v->vaBufferInfo = buffer_info;
+    v->vaBeginPicture = begin_picture;
+    v->vaRenderPicture = render_picture;
+    v->vaEndPicture = end_picture;
+    v->vaSyncSurface = sync_surface;
+    v->vaSyncSurface2 = sync_surface2;
+    v->vaQuerySurfaceStatus = query_surface_status;
+    v->vaExportSurfaceHandle = export_surface_handle;
+    v->vaQueryImageFormats = query_image_formats;
+    v->vaCreateImage = create_image;
+    v->vaDeriveImage = derive_image;
+    v->vaDestroyImage = destroy_image;
+    v->vaGetImage = get_image;
+    v->vaPutImage = put_image;
+    v->vaQuerySubpictureFormats = query_subpicture_formats;
+    v->vaQueryDisplayAttributes = query_display_attributes;
+    /* The rest only answer that they are not there. */
+    v->vaQuerySurfaceError = (void *)unimplemented;
+    v->vaPutSurface = (void *)unimplemented;
+    v->vaSetImagePalette = (void *)unimplemented;
+    v->vaCreateSubpicture = (void *)unimplemented;
+    v->vaDestroySubpicture = (void *)unimplemented;
+    v->vaSetSubpictureImage = (void *)unimplemented;
+    v->vaSetSubpictureChromakey = (void *)unimplemented;
+    v->vaSetSubpictureGlobalAlpha = (void *)unimplemented;
+    v->vaAssociateSubpicture = (void *)unimplemented;
+    v->vaDeassociateSubpicture = (void *)unimplemented;
+    v->vaGetDisplayAttributes = (void *)unimplemented;
+    v->vaSetDisplayAttributes = (void *)unimplemented;
+    v->vaLockSurface = (void *)unimplemented;
+    v->vaUnlockSurface = (void *)unimplemented;
+    debug("initialised (dma heap %s)", d->heap >= 0 ? "open" : "missing");
+    return VA_STATUS_SUCCESS;
+}

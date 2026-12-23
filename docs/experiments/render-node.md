@@ -1,8 +1,12 @@
-# Experiment: a DRM render node for machines (not adopted)
+# Experiment: a DRM render node for machines
 
-`render-node.patch` (against 5ae65ee) gives machines on Turnip a render node,
-so that Mesa reports a hardware EGL device and Firefox shares WebGL and
-video frames as dma-bufs instead of reading them back.
+Adopted on 2026-12-23 for hardware video decoding (see the end). The
+experiment's patch was against 5ae65ee; the code is now in GpuBridge.kt,
+MachineRunner.kt, XServer.kt and vfbDri3Open() in native/xserver.
+
+The render node gives machines on Turnip a DRM device, so that Mesa reports
+a hardware EGL device and Firefox shares WebGL and video frames as dma-bufs
+instead of reading them back.
 
 ## How it works
 
@@ -59,3 +63,18 @@ by as much as the window's position) is the same on both paths.
 No net gain in either case, slightly more CPU in total. Worth another look
 if hardware video decoding (VA-API on top of Turnip) or a zero-copy path for
 the compositor ever exists; then the dma-buf path would avoid real copies.
+
+## Adopted for hardware video decoding (2026-12-23)
+
+Virtola's VA-API driver (native/va) decodes on the phone's hardware decoder
+through the app (VideoBridge.kt). Firefox only uses VA-API with a DRM render
+node and a hardware EGL device, which this gives it; with both, it takes
+the driver without any preference set and shows the decoded frames as
+dma-bufs without a copy.
+
+Big Buck Bunny 720p VP9 on the S23, CPU ms per second over 8 s, 15 s
+after starting Firefox with a fresh profile (not the procedure above, so
+only the two runs here compare): Firefox's decoder process 610 with its
+own decoding, 106 with the hardware decoder. The main process (about 1700,
+a fresh profile is busy in its first minute) and the X server stay the
+same. The costs measured above for WebGL stay as well.

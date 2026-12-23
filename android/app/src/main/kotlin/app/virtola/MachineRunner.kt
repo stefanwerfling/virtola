@@ -33,6 +33,8 @@ class MachineRunner(
         val session: Session,
         val outbox: android.os.FileObserver,
         val camera: java.io.Closeable,
+        /** Hardware video decoding for the machine's VA-API driver. */
+        val video: java.io.Closeable,
         val usb: java.io.Closeable,
         /** The way to the GPU; null when the machine draws on the CPU. */
         val gpu: GpuBridge.Gpu?,
@@ -174,7 +176,7 @@ class MachineRunner(
                 ContainerRuntime.Bind(NetworkBridge.directory(context).path, NetworkBridge.GUEST_PATH)
             val gpu = if (useGpu) GpuBridge.start(context, id, runtime.rootfsDir(id))?.also { opened += it } else null
             val xServer = if (canRunNativeX(runtime.rootfsDir(id))) {
-                XServer.start(context, runtime, id, session, log) {
+                XServer.start(context, runtime, id, session, log, gpu?.xServerEnv.orEmpty()) {
                     running[id]?.let { r ->
                         r.failure = r.failure ?: "The X server stopped unexpectedly. ${lastLines(log)}".trim()
                         stop(id)
@@ -190,7 +192,7 @@ class MachineRunner(
                 // seconds the first time a language is used).
                 "/bin/sh $SETTINGS_SCRIPT; exec /bin/sh $BOOT_SCRIPT",
                 log,
-                binds = binds + serial.binds,
+                binds = binds + serial.binds + gpu?.binds.orEmpty(),
                 env = mapOf(
                     "VIRTOLA_DISPLAY" to session.display.toString(),
                     "VIRTOLA_WIDTH" to session.width.toString(),
@@ -204,8 +206,9 @@ class MachineRunner(
             val outbox = FileTransfer.watchOutbox(context, runtime.rootfsDir(id))
             opened += java.io.Closeable { outbox.stopWatching() }
             val camera = CameraBridge.start(context, id, runtime.rootfsDir(id)).also { opened += it }
+            val video = VideoBridge.start(id, runtime.rootfsDir(id)).also { opened += it }
             val usb = UsbBridge.start(context, id, runtime.rootfsDir(id)).also { opened += it }
-            Running(process, session, outbox, camera, usb, gpu, xServer, serial, locked || encrypted, machineName) to log
+            Running(process, session, outbox, camera, video, usb, gpu, xServer, serial, locked || encrypted, machineName) to log
         } catch (e: Exception) {
             started?.let { p ->
                 processId(p)?.let { root -> (guestProcesses(root) + root).forEach { signal(it, OsConstants.SIGKILL) } }
@@ -238,6 +241,7 @@ class MachineRunner(
             running.remove(id, entry)
             entry.outbox.stopWatching()
             entry.camera.close()
+            entry.video.close()
             entry.usb.close()
             entry.gpu?.close()
             entry.xServer?.close()
