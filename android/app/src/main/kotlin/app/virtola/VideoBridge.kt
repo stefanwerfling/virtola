@@ -40,7 +40,7 @@ object VideoBridge {
     private const val MAX_SIZE = 4096
     private const val DEQUEUE_US = 20_000L
 
-    private val MIME = mapOf("vp9" to MediaFormat.MIMETYPE_VIDEO_VP9)
+    private val MIME = mapOf("vp9" to MediaFormat.MIMETYPE_VIDEO_VP9, "av1" to MediaFormat.MIMETYPE_VIDEO_AV1)
 
     /** Serves decoding requests from the machine until the result is closed. */
     fun start(machineId: String, rootfs: File): Closeable {
@@ -151,8 +151,8 @@ object VideoBridge {
                 buffer.put(chunk, 0, n)
                 left -= n
             }
-            // The sequence number travels as the time stamp; hidden frames
-            // (flags bit 0 clear) give no picture.
+            // The sequence number travels as the time stamp; frames with
+            // flags bit 0 clear give no picture.
             codec.queueInputBuffer(index, 0, size, seq, 0)
         }
     }

@@ -45,18 +45,20 @@ echo "$PACKAGES" | while read -r p sha; do
     mv "$f.part" "$f"
 done
 
-build() { # <path under $OUT> <source>
-    mkdir -p "$(dirname "$OUT/$1")"
+build() { # <path under $OUT> <source>...
+    lib=$1
+    shift
+    mkdir -p "$(dirname "$OUT/$lib")"
     "$BIN/clang" --target=aarch64-linux-gnu --sysroot="$SYSROOT" -fuse-ld=lld \
         -isystem "$SYSROOT/usr/include/aarch64-linux-gnu" \
         -O2 -fPIC -shared -nostdlib -fvisibility=hidden -U_FORTIFY_SOURCE \
         -Wall -Wextra -Werror \
-        -Wl,-soname,"$(basename "$1")" -Wl,--as-needed -Wl,-z,defs \
-        -o "$OUT/$1" "$2" \
+        -Wl,-soname,"$(basename "$lib")" -Wl,--as-needed -Wl,-z,defs \
+        -o "$OUT/$lib" "$@" \
         "$SYSROOT/usr/lib/aarch64-linux-gnu/libc.so.6" \
         "$SYSROOT/usr/lib/aarch64-linux-gnu/libc_nonshared.a"
-    "$BIN/llvm-strip" "$OUT/$1"
-    echo "Built $OUT/$1"
+    "$BIN/llvm-strip" "$OUT/$lib"
+    echo "Built $OUT/$lib"
 }
 
 build libvirtola-camera.so camera/virtola-camera.c
@@ -64,7 +66,7 @@ build libvirtola-usb.so usb/virtola-usb.c
 build libvirtola-gl.so gl/virtola-gl.c
 # libva looks for <name>_drv_video.so (LIBVA_DRIVER_NAME, LIBVA_DRIVERS_PATH
 # in GpuBridge.kt).
-build va/virtola_drv_video.so va/virtola-va.c
+build va/virtola_drv_video.so va/virtola-va.c va/av1.c
 
 # For Android, not the machine.
 JNI=../android/app/src/main/jniLibs/arm64-v8a

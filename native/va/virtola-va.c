@@ -8,19 +8,25 @@
  * (DRM PRIME) and show without a copy.
  *
  * Protocol, one connection per decoding context, little-endian:
- *   driver: "START vp9 <width> <height>\n"     app: "OK\n" or "ERR <reason>\n"
- *   driver: "VFRM" seq flags size, then size bytes of one frame
- *           (flags bit 0: the frame is shown; hidden ones give no picture)
+ *   driver: "START <codec> <width> <height>\n" app: "OK\n" or "ERR <reason>\n"
+ *           (codec: vp9 or av1)
+ *   driver: "VFRM" seq flags size, then size bytes of one frame (AV1: one
+ *           temporal unit), flags bit 0: it gives a picture
  *   app:    "VOUT" seq width height size, then NV12 rows of width bytes
  *           (height rows of Y, then (height + 1) / 2 rows of UV)
  *   app:    "VERR" size, then a message; the decoder failed
  * A picture carries the seq of its frame, which tells the surface it is for.
  *
- * Only VP9 so far. A hidden frame that a later frame shows with
+ * VP9 arrives as whole frames. AV1 arrives as tiles with parsed headers,
+ * which av1.c turns back into a bitstream.
+ *
+ * A VP9 frame that is not shown and that a later frame shows with
  * show_existing_frame never reaches the driver (FFmpeg handles that frame
  * itself), so its surface keeps no picture; the debug log counts hidden
- * frames to tell whether videos have them. VIRTOLA_VA_DEBUG=1 logs to
- * stderr.
+ * frames to tell whether videos have them. For AV1, where such frames are
+ * common, av1.c has the decoder show them as soon as they are decoded, or
+ * when the program syncs that surface (av1_show). VIRTOLA_VA_DEBUG=1 logs
+ * to stderr.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -45,6 +51,8 @@
 #include <va/va_backend.h>
 #include <va/va_drmcommon.h>
 #include <va/va_dec_vp9.h>
+
+#include "av1.h"
 
 #define EXPORT __attribute__((visibility("default")))
 
@@ -93,6 +101,14 @@ typedef struct Context {
     struct { uint32_t seq; VASurfaceID surface; } in_flight[IN_FLIGHT];
     uint8_t *picture;
     size_t picture_capacity;
+    /* AV1: the bitstream writer (guarded by io), and the frame being put
+     * together: its parameters and its tiles in frame. */
+    Av1 *av1;
+    VADecPictureParameterBufferAV1 av1_picture;
+    int have_av1_picture;
+    VABufferID slice_parameters;
+    Av1Tile *tiles;
+    int tile_count, tile_capacity;
     pthread_mutex_t io;
 } Context;
 
@@ -161,7 +177,7 @@ static void *lookup(VADriverContextP ctx, int kind, VAGenericID id, int remove) 
 static void *find(VADriverContextP ctx, int kind, VAGenericID id) { return lookup(ctx, kind, id, 0); }
 static void *take(VADriverContextP ctx, int kind, VAGenericID id) { return lookup(ctx, kind, id, 1); }
 
-static const VAProfile profiles[] = { VAProfileVP9Profile0 };
+static const VAProfile profiles[] = { VAProfileVP9Profile0, VAProfileAV1Profile0 };
 #define PROFILE_COUNT ((int)(sizeof(profiles) / sizeof(profiles[0])))
 
 static int known_profile(VAProfile profile) {
@@ -297,6 +313,28 @@ static int send_all(VADriverContextP ctx, Context *c, const void *data, size_t s
     return c->failed ? -1 : 0;
 }
 
+/* Sends one frame, whose picture goes to surface picture (VA_INVALID_ID:
+ * it gives none); the caller holds c->io. */
+static int send_frame(VADriverContextP ctx, Context *c, VASurfaceID picture, const void *data, size_t size) {
+    uint32_t seq = c->next_seq++;
+    int slot = seq % IN_FLIGHT;
+    /* A frame still on its way in this slot is given up on. */
+    Surface *old = find(ctx, SURFACE, c->in_flight[slot].surface);
+    if (old && old->owner == c && old->seq == c->in_flight[slot].seq) old->pending = 0;
+    Surface *s = picture == VA_INVALID_ID ? NULL : find(ctx, SURFACE, picture);
+    if (s) {
+        s->owner = c;
+        s->seq = seq;
+        s->pending = 1;
+    }
+    c->in_flight[slot].seq = seq;
+    c->in_flight[slot].surface = s ? picture : VA_INVALID_ID;
+    uint32_t head[4] = { 0, seq, s ? 1u : 0u, (uint32_t)size };
+    memcpy(head, "VFRM", 4);
+    if (seq % 300 == 0) debug("frame %u (%zu bytes)", seq, size);
+    return send_all(ctx, c, head, sizeof(head)) == 0 && send_all(ctx, c, data, size) == 0 ? 0 : -1;
+}
+
 static int connect_app(const char *codec, int width, int height) {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     struct sockaddr_un address = { .sun_family = AF_UNIX };
@@ -325,11 +363,26 @@ fail:
     return -1;
 }
 
-/* Waits until surface s has its picture (or never will). */
-static void await_picture(VADriverContextP ctx, Surface *s) {
+typedef struct {
+    VADriverContextP ctx;
+    Context *c;
+} Sender;
+
+/* av1.c's way out; the caller holds c->io. */
+static int send_unit(void *opaque, const Av1Unit *unit) {
+    Sender *to = opaque;
+    return send_frame(to->ctx, to->c, unit->picture, unit->data, unit->size);
+}
+
+/* Waits until surface s has its picture (or never will). An AV1 frame not
+ * shown yet is shown now: the program syncs it to show it. */
+static void await_picture(VADriverContextP ctx, VASurfaceID id, Surface *s) {
     Context *c = s->owner;
-    if (!c || !s->pending) return;
+    if (!c || (!s->pending && !c->av1)) return;
     pthread_mutex_lock(&c->io);
+    Sender to = { ctx, c };
+    if (!s->pending && c->av1 && !c->failed && av1_show(c->av1, id, send_unit, &to) == 1)
+        debug("showing frame %#x decoded earlier", id);
     while (s->pending && !c->failed) {
         if (receive(ctx, c, PICTURE_TIMEOUT_MS) != 0) break;
     }
@@ -430,12 +483,18 @@ static Surface *new_surface(VADriverContextP ctx, int width, int height) {
     surface->size = ((size_t)surface->uv_offset + (size_t)surface->stride * ((height + 1) / 2) + 4095) &
                     ~(size_t)4095;
     alloc.len = surface->size;
-    if (driver(ctx)->heap < 0 || ioctl(driver(ctx)->heap, DMA_HEAP_IOCTL_ALLOC, &alloc) != 0) {
-        debug("dma-buf of %zu bytes failed: %s", surface->size, strerror(errno));
-        free(surface);
-        return NULL;
+    if (driver(ctx)->heap >= 0 && ioctl(driver(ctx)->heap, DMA_HEAP_IOCTL_ALLOC, &alloc) == 0) {
+        surface->fd = alloc.fd;
+    } else {
+        /* Without a dma heap, programs that read pictures back (vaGetImage)
+         * still work; exported surfaces are then no dma-bufs. */
+        debug("dma-buf of %zu bytes failed (%s), using memory", surface->size, strerror(errno));
+        surface->fd = memfd_create("virtola-va", MFD_CLOEXEC);
+        if (surface->fd < 0 || ftruncate(surface->fd, surface->size) != 0) {
+            free_surface(surface);
+            return NULL;
+        }
     }
-    surface->fd = alloc.fd;
     surface->map = mmap(NULL, surface->size, PROT_READ | PROT_WRITE, MAP_SHARED, surface->fd, 0);
     if (surface->map == MAP_FAILED) {
         free_surface(surface);
@@ -511,7 +570,7 @@ static VAStatus query_surface_attributes(VADriverContextP ctx, VAConfigID id,
 static VAStatus sync_surface(VADriverContextP ctx, VASurfaceID id) {
     Surface *s = find(ctx, SURFACE, id);
     if (!s) return VA_STATUS_ERROR_INVALID_SURFACE;
-    await_picture(ctx, s);
+    await_picture(ctx, id, s);
     return VA_STATUS_SUCCESS;
 }
 
@@ -577,6 +636,8 @@ static void free_context(VADriverContextP ctx, Context *c) {
     }
     pthread_mutex_unlock(&d->lock);
     pthread_mutex_destroy(&c->io);
+    av1_free(c->av1);
+    free(c->tiles);
     free(c->frame);
     free(c->picture);
     free(c);
@@ -595,7 +656,13 @@ static VAStatus create_context(VADriverContextP ctx, VAConfigID config_id, int w
     c->height = height;
     c->target = VA_INVALID_ID;
     for (int i = 0; i < IN_FLIGHT; i++) c->in_flight[i].surface = VA_INVALID_ID;
-    c->fd = connect_app("vp9", width, height);
+    c->slice_parameters = VA_INVALID_ID;
+    int av1 = config->profile == VAProfileAV1Profile0;
+    if (av1 && !(c->av1 = av1_new(width, height))) {
+        free_context(ctx, c);
+        return VA_STATUS_ERROR_ALLOCATION_FAILED;
+    }
+    c->fd = connect_app(av1 ? "av1" : "vp9", width, height);
     if (c->fd < 0) {
         /* The program then decodes some other way. */
         free_context(ctx, c);
@@ -624,6 +691,9 @@ static VAStatus begin_picture(VADriverContextP ctx, VAContextID id, VASurfaceID 
     context->target = target;
     context->frame_size = 0;
     context->shown = 1;
+    context->have_av1_picture = 0;
+    context->tile_count = 0;
+    context->slice_parameters = VA_INVALID_ID;
     return VA_STATUS_SUCCESS;
 }
 
@@ -640,8 +710,34 @@ static int append_frame(Context *c, const void *data, size_t size) {
     return 0;
 }
 
+/* AV1 slice data holds tiles, which the slice parameters before it place. */
+static VAStatus add_av1_tiles(VADriverContextP ctx, Context *c, const Buffer *data, size_t size) {
+    Buffer *b = find(ctx, BUFFER, c->slice_parameters);
+    if (!b || b->type != VASliceParameterBufferType || b->size < sizeof(VASliceParameterBufferAV1) ||
+        !c->have_av1_picture)
+        return VA_STATUS_ERROR_INVALID_BUFFER;
+    size_t base = c->frame_size;
+    if (append_frame(c, data->data, size) != 0) return VA_STATUS_ERROR_ALLOCATION_FAILED;
+    unsigned int n = b->num_elements ? b->num_elements : 1;
+    for (unsigned int i = 0; i < n; i++) {
+        const VASliceParameterBufferAV1 *t = (const void *)(b->data + (size_t)i * b->size);
+        if ((size_t)t->slice_data_offset + t->slice_data_size > size || t->tile_column >= c->av1_picture.tile_cols)
+            return VA_STATUS_ERROR_INVALID_PARAMETER;
+        if (c->tile_count == c->tile_capacity) {
+            int capacity = c->tile_capacity * 2 + 16;
+            Av1Tile *p = realloc(c->tiles, capacity * sizeof(*p));
+            if (!p) return VA_STATUS_ERROR_ALLOCATION_FAILED;
+            c->tiles = p;
+            c->tile_capacity = capacity;
+        }
+        c->tiles[c->tile_count++] = (Av1Tile){ (uint32_t)t->tile_row * c->av1_picture.tile_cols + t->tile_column,
+                                               (uint32_t)(base + t->slice_data_offset), t->slice_data_size };
+    }
+    return VA_STATUS_SUCCESS;
+}
+
 /* VP9 hands over the whole frame as slice data; the picture parameters
- * tell whether it is shown. */
+ * tell whether it is shown. AV1 hands over tiles. */
 static VAStatus render_picture(VADriverContextP ctx, VAContextID id, VABufferID *buffers, int count) {
     Context *c = find(ctx, CONTEXT, id);
     if (!c) return VA_STATUS_ERROR_INVALID_CONTEXT;
@@ -649,7 +745,17 @@ static VAStatus render_picture(VADriverContextP ctx, VAContextID id, VABufferID 
         Buffer *b = find(ctx, BUFFER, buffers[i]);
         if (!b) return VA_STATUS_ERROR_INVALID_BUFFER;
         size_t size = (size_t)b->size * (b->num_elements ? b->num_elements : 1);
-        if (b->type == VAPictureParameterBufferType && size >= sizeof(VADecPictureParameterBufferVP9)) {
+        if (c->av1) {
+            if (b->type == VAPictureParameterBufferType && size >= sizeof(VADecPictureParameterBufferAV1)) {
+                memcpy(&c->av1_picture, b->data, sizeof(c->av1_picture));
+                c->have_av1_picture = 1;
+            } else if (b->type == VASliceParameterBufferType) {
+                c->slice_parameters = buffers[i];
+            } else if (b->type == VASliceDataBufferType) {
+                VAStatus status = add_av1_tiles(ctx, c, b, size);
+                if (status != VA_STATUS_SUCCESS) return status;
+            }
+        } else if (b->type == VAPictureParameterBufferType && size >= sizeof(VADecPictureParameterBufferVP9)) {
             const VADecPictureParameterBufferVP9 *p = (const void *)b->data;
             c->shown = p->pic_fields.bits.show_frame;
         } else if (b->type == VASliceDataBufferType) {
@@ -666,29 +772,40 @@ static VAStatus end_picture(VADriverContextP ctx, VAContextID id) {
     Surface *s = find(ctx, SURFACE, target);
     c->target = VA_INVALID_ID;
     if (!s) return VA_STATUS_ERROR_INVALID_SURFACE;
-    if (c->frame_size == 0) return VA_STATUS_SUCCESS;
+    if (c->av1 ? !c->have_av1_picture : c->frame_size == 0) return VA_STATUS_SUCCESS;
 
     pthread_mutex_lock(&c->io);
     if (c->failed) {
         pthread_mutex_unlock(&c->io);
         return VA_STATUS_ERROR_DECODING_ERROR;
     }
-    uint32_t seq = c->next_seq++;
-    int slot = seq % IN_FLIGHT;
-    /* A frame still on its way in this slot is given up on. */
-    Surface *old = find(ctx, SURFACE, c->in_flight[slot].surface);
-    if (old && old->owner == c && old->seq == c->in_flight[slot].seq) old->pending = 0;
-    s->owner = c;
-    s->seq = seq;
-    s->pending = c->shown;
-    if (!c->shown) c->hidden++;
-    c->in_flight[slot].seq = seq;
-    c->in_flight[slot].surface = c->shown ? target : VA_INVALID_ID;
-    uint32_t head[4] = { 0, seq, c->shown ? 1u : 0u, (uint32_t)c->frame_size };
-    memcpy(head, "VFRM", 4);
-    int ok = send_all(ctx, c, head, sizeof(head)) == 0 && send_all(ctx, c, c->frame, c->frame_size) == 0;
+    int ok = 1;
+    if (c->av1) {
+        const VADecPictureParameterBufferAV1 *p = &c->av1_picture;
+        VASurfaceID display = p->current_display_picture != VA_INVALID_ID ? p->current_display_picture : target;
+        Surface *d = find(ctx, SURFACE, display);
+        /* Its picture comes when it is shown, which may be later
+         * (av1_show from await_picture). */
+        if (d) {
+            d->owner = c;
+            d->pending = 0;
+        }
+        if (!p->pic_info_fields.bits.show_frame) c->hidden++;
+        Sender to = { ctx, c };
+        const char *error = NULL;
+        if (av1_frame(c->av1, p, c->tiles, c->tile_count, c->frame, send_unit, &to, &error) != 0) {
+            debug("frame %u not decoded: %s", c->next_seq, error);
+            ok = !c->failed;
+        }
+    } else {
+        if (!c->shown) {
+            s->owner = c;
+            s->pending = 0;
+            c->hidden++;
+        }
+        ok = send_frame(ctx, c, c->shown ? target : VA_INVALID_ID, c->frame, c->frame_size) == 0;
+    }
     pthread_mutex_unlock(&c->io);
-    if (seq % 300 == 0) debug("frame %u (%zu bytes)%s", seq, c->frame_size, c->shown ? "" : " hidden");
     return ok ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_DECODING_ERROR;
 }
 
@@ -815,7 +932,7 @@ static VAStatus create_image(VADriverContextP ctx, VAImageFormat *format, int wi
 static VAStatus derive_image(VADriverContextP ctx, VASurfaceID id, VAImage *out) {
     Surface *s = find(ctx, SURFACE, id);
     if (!s) return VA_STATUS_ERROR_INVALID_SURFACE;
-    await_picture(ctx, s);
+    await_picture(ctx, id, s);
     return new_image(ctx, s->width, s->height, s->map, s->size, s->stride, s->uv_offset, out);
 }
 
@@ -843,7 +960,7 @@ static VAStatus get_image(VADriverContextP ctx, VASurfaceID surface_id, int x, i
     if (!s) return VA_STATUS_ERROR_INVALID_SURFACE;
     if (!image) return VA_STATUS_ERROR_INVALID_IMAGE;
     Buffer *buffer = find(ctx, BUFFER, image->image.buf);
-    await_picture(ctx, s);
+    await_picture(ctx, surface_id, s);
     if (x || y || width > (unsigned)s->width || height > (unsigned)s->height ||
         width > image->image.width || height > image->image.height)
         return VA_STATUS_ERROR_INVALID_PARAMETER;
