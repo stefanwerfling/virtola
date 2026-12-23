@@ -53,7 +53,10 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     @Volatile private var x: X11Client? = null
     @Volatile private var holder: SurfaceHolder? = null
     @Volatile private var running = false
-    /** The one thread drawing the desktop; an older one ends when replaced. */
+    /**
+     * The one thread drawing the desktop. A newer one waits for the one it
+     * replaces to end, so only one ever holds the surface and [surfaceInUse].
+     */
     @Volatile private var renderThread: Thread? = null
     private val lock = Object()
     @Volatile private var dirty = true
@@ -246,10 +249,22 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         }
         running = true
         shownAt = android.os.SystemClock.uptimeMillis()
-        Thread(::renderLoop).apply { name = "desktop-render" }.also {
+        val previous = renderThread
+        Thread { awaitEnd(previous); renderLoop() }.apply { name = "desktop-render" }.also {
             renderThread = it
             it.start()
             Thread { watchRendering(it) }.apply { name = "desktop-watchdog"; isDaemon = true }.start()
+        }
+    }
+
+    /** Waits for [render], an older render thread, to let go of everything. */
+    private fun awaitEnd(render: Thread?) {
+        if (render == null) return
+        render.join(STALL_MS)
+        if (render.isAlive) {
+            Log.w(TAG, "Previous render thread still busy:\n" +
+                render.stackTrace.take(25).joinToString("\n") { "    at $it" })
+            render.join()
         }
     }
 
@@ -289,9 +304,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         CameraBridge.askForCamera = null
         running = false
         synchronized(lock) { lock.notifyAll() }
-        // It lets go of the surface before another may take it.
-        renderThread?.join(500)
-        renderThread = null
+        // The render thread ends by itself; the next one waits for that.
         handler.removeCallbacks(longPress)
         touchPending = false
         releaseAllInput()
@@ -317,12 +330,17 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun surfaceDestroyed(h: SurfaceHolder) {
-        // OpenGL must let go of the surface before this returns.
+        // OpenGL should let go of the surface before this returns. The wait is
+        // bounded, as the main thread must not hang on a stuck renderer (in an X
+        // request, say). Past it the EGL surface keeps the window alive but
+        // abandoned: drawing fails, the swap reports it and the renderer
+        // detaches, and the next round, seeing no holder, releases it.
         synchronized(lock) {
             holder = null
             lock.notifyAll()
-            val until = System.currentTimeMillis() + 1000
+            val until = System.currentTimeMillis() + SURFACE_RELEASE_MS
             while (surfaceInUse && System.currentTimeMillis() < until) lock.wait(50)
+            if (surfaceInUse) Log.w(TAG, "Surface destroyed while the renderer still holds it")
         }
     }
 
@@ -1002,6 +1020,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         const val EXTRA_MACHINE = "machine"
         /** Time without a new frame that [watchRendering] reports. */
         private const val STALL_MS = 3000L
+        /** How long the main thread waits for the renderer to let go of a surface. */
+        private const val SURFACE_RELEASE_MS = 1000L
         private val WATCHED_THREADS = setOf("desktop-render", "x11-events")
 
         const val EXTRA_LOCKED = "locked"

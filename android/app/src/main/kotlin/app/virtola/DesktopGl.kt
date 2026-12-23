@@ -117,12 +117,22 @@ class DesktopGl(
     fun swap(): Boolean = EGL14.eglSwapBuffers(display, surface)
 
     override fun close() {
-        if (hasSurface) {
-            // Objects go with the context; it only has to be current once more.
+        // The EGLImage belongs to the display, not the context, and the native
+        // side finds the display through the current context: it has to be
+        // current to free it, with the surface or, once that is gone, without.
+        val current = hasSurface ||
+            EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, context)
+        if (current) {
             if (image != 0L) HardwareScreen.destroyImage(image)
-            GLES30.glDeleteTextures(1, intArrayOf(texture), 0)
-            GLES30.glDeleteProgram(program)
+            if (texture != 0) GLES30.glDeleteTextures(1, intArrayOf(texture), 0)
+            if (program != 0) GLES30.glDeleteProgram(program)
+        } else if (image != 0L) {
+            android.util.Log.w("VirtolaDesktop", "Cannot free the screen's EGLImage: no surfaceless context")
         }
+        image = 0L
+        texture = 0
+        program = 0
+        EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
         detach()
         EGL14.eglDestroyContext(display, context)
     }
