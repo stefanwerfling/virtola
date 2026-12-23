@@ -68,7 +68,7 @@ build libvirtola-usb.so usb/virtola-usb.c
 build libvirtola-gl.so gl/virtola-gl.c
 # libva looks for <name>_drv_video.so (LIBVA_DRIVER_NAME, LIBVA_DRIVERS_PATH
 # in GpuBridge.kt).
-build va/virtola_drv_video.so va/virtola-va.c va/av1.c
+build va/virtola_drv_video.so va/virtola-va.c va/av1.c va/h264.c
 
 # For Android, not the machine.
 JNI=../android/app/src/main/jniLibs/arm64-v8a
