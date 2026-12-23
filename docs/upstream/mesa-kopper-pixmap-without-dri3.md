@@ -47,12 +47,13 @@ Skip the fill only when the pixmap's buffer was actually imported, i.e.
 The fill needs the swrast loader, which the DRI3 and EGL kopper loaders
 lack, so that check (on main already) has to stay; without it a failed
 import there would now dereference NULL in `get_drawable_info()`
-instead of leaving the texture empty. Against main:
+instead of leaving the texture empty. Against main (as of 2026-12-23):
 
 ```diff
 --- a/src/gallium/frontends/dri/kopper.c
 +++ b/src/gallium/frontends/dri/kopper.c
-@@ kopper_update_tex_buffer
+@@ -421,7 +421,7 @@
+                          struct pipe_resource *res)
  {
     struct dri_screen *screen = drawable->screen;
 -   if (!screen->loader.swrast || screen->has_dmabuf || drawable->is_window ||
@@ -66,9 +67,11 @@ instead of leaving the texture empty. Against main:
 `!screen->swrast_loader || drawable->image || ...` in place of
 `screen->has_dmabuf || ...`.
 
-One cost: an X server with DRI3 that refuses a pixmap's import now gets
-a full GetImage per bind instead of an empty texture; correct, but slow
-for large windows.
+Cost: where no buffer comes through DRI3, each bind now copies the
+whole pixmap with GetImage (as llvmpipe does): on an X server without
+DRI3 for every pixmap, and on one with DRI3 for a pixmap whose import
+failed, since the fallback texture is kept and the import not retried.
+Correct, but slow for large windows; before, such textures stayed empty.
 
 Tested both ways: on Xvfb without DRI3 the desktop is complete; on an X
 server with DRI3 nothing changes, since the import succeeds and

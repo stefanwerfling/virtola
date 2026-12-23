@@ -1441,7 +1441,7 @@ diff -ruN a/hw/vfb/vfbdri3.h b/hw/vfb/vfbdri3.h
 diff -ruN a/hw/vfb/vfbgpu.c b/hw/vfb/vfbgpu.c
 --- a/hw/vfb/vfbgpu.c	1970-01-01 01:00:00.000000000 +0100
 +++ b/hw/vfb/vfbgpu.c	2026-12-21 23:52:29.660733627 +0100
-@@ -0,0 +1,408 @@
+@@ -0,0 +1,409 @@
 +/*
 + * Android: copies between dma-bufs on the GPU, with Turnip (Mesa's Vulkan
 + * driver for Adreno, built for Android: native/turnip) talking to the GPU
@@ -1633,11 +1633,12 @@ diff -ruN a/hw/vfb/vfbgpu.c b/hw/vfb/vfbgpu.c
 +    if (vfbGpuState == GPU_UNTRIED) {
 +        const char *copy = getenv("VFB_GPU_COPY");
 +
-+        /* VFB_GPU_COPY=0: no GPU at all (no imports, all copies with
-+           the CPU), to tell problems of the GPU code from others. */
++        /* VFB_GPU_COPY=0: the server does not use the GPU itself (no
++           Vulkan imports, all copies with the CPU), to tell problems of
++           this code from others. Clients still share buffers via DRI3. */
 +        if (copy && strcmp(copy, "0") == 0) {
 +            vfbGpuState = GPU_NONE;
-+            ErrorF("vfb: copying with the CPU (VFB_GPU_COPY=0)\n");
++            ErrorF("vfb: not using the GPU, copying with the CPU (VFB_GPU_COPY=0)\n");
 +            return FALSE;
 +        }
 +        vfbGpuState = vfbGpuStart() ? GPU_READY : GPU_NONE;

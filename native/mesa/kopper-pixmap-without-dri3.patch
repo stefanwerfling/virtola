@@ -1,10 +1,9 @@
 --- a/src/gallium/frontends/dri/kopper.c
 +++ b/src/gallium/frontends/dri/kopper.c
-@@ -450,8 +450,16 @@
-                          struct dri_context *ctx,
+@@ -451,7 +451,16 @@
                           struct pipe_resource *res)
  {
--   struct dri_screen *screen = drawable->screen;
+    struct dri_screen *screen = drawable->screen;
 -   if (screen->has_dmabuf || drawable->is_window || drawable->info.bos.sType != VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR)
 +   /* Virtola: a pixmap whose buffer came through DRI3 is the texture
 +    * already. Whether the driver could share buffers (has_dmabuf) does not
@@ -14,7 +13,7 @@
 +    * the swrast loader, which the DRI3 and EGL kopper loaders lack (main
 +    * checks it as well).
 +    */
-+   if (!drawable->screen->swrast_loader || drawable->image || drawable->is_window ||
++   if (!screen->swrast_loader || drawable->image || drawable->is_window ||
 +       drawable->info.bos.sType != VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR)
        return;
     drisw_update_tex_buffer(drawable, ctx, res);

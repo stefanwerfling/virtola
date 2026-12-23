@@ -131,8 +131,9 @@ class XServer private constructor(
                         put("TMPDIR", tmp.path)
                         // Apps may not execute their own files: the shell reads it.
                         put("XKBCOMP", "/system/bin/sh ${xkbcomp.path}")
-                        // Diagnostics: no GPU at all in the server (no copies, no
-                        // buffer imports), to tell its GPU code's problems from others
+                        // Diagnostics: the server itself does not use the GPU (no
+                        // Vulkan imports or copies; clients still share buffers via
+                        // DRI3), to tell its GPU code's problems from others
                         // (adb shell setprop log.tag.VirtolaXCpuCopy DEBUG).
                         if (Log.isLoggable("VirtolaXCpuCopy", Log.DEBUG)) {
                             put("VFB_GPU_COPY", "0")
