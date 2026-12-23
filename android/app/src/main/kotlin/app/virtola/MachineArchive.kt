@@ -11,6 +11,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
@@ -38,6 +39,8 @@ object MachineArchive {
     const val CONFIG = "virtola-machine.json"
     const val FORMAT = 1
     private val TOP_LEVEL = setOf(CONFIG, "image.txt", "rootfs", "vault")
+    /** The top-level names that are folders; the others are plain files. */
+    private val TOP_FOLDERS = setOf("rootfs", "vault")
     private const val BLOCK = 512
     /** Free space left on the phone after an import. */
     private const val SPACE_RESERVE = 512L * 1024 * 1024
@@ -157,8 +160,18 @@ object MachineArchive {
         failure?.let { throw IOException(it.message ?: "Cannot read the file", it) }
         if (result.exitCode != 0) throw IOException("Unpacking failed (${result.exitCode}): ${result.output.takeLast(300)}")
         val configFile = File(machineDir, CONFIG)
-        if (!configFile.exists() || !File(machineDir, "rootfs/usr").isDirectory) {
+        // Checked without following links, though the stream check already
+        // allows nothing else here: a link could lend another machine's files.
+        fun folder(name: String) = Files.isDirectory(File(machineDir, name).toPath(), LinkOption.NOFOLLOW_LINKS)
+        fun plain(name: String) = Files.isRegularFile(File(machineDir, name).toPath(), LinkOption.NOFOLLOW_LINKS)
+        if (!plain(CONFIG) || !folder("rootfs") || !folder("rootfs/usr")) {
             throw IOException("The file holds no complete machine")
+        }
+        for (name in TOP_LEVEL - CONFIG) {
+            val exists = Files.exists(File(machineDir, name).toPath(), LinkOption.NOFOLLOW_LINKS)
+            if (exists && !(if (name in TOP_FOLDERS) folder(name) else plain(name))) {
+                throw IOException("The file holds unexpected content: $name")
+            }
         }
         relinkHostPaths(File(machineDir, "rootfs"))
         return JSONObject(configFile.readText()).also { configFile.delete() }
@@ -243,6 +256,14 @@ object MachineArchive {
                 }
                 in ENTRY_TYPES -> {
                     val name = checkName(nextName ?: entryName(header))
+                    // The top-level entries themselves only as what they are: a
+                    // link there (rootfs -> another machine's) would be followed.
+                    if (name.size == 1) {
+                        val folder = name[0] in TOP_FOLDERS
+                        if (folder && type != '5' || !folder && type != '0' && type != '\u0000') {
+                            throw IOException("The file holds unexpected content: ${name[0]} (entry type $type)")
+                        }
+                    }
                     // tar takes a link target from a GNU long link or the header,
                     // never from pax; a pax one is checked as well all the same.
                     val links = listOfNotNull(nextLink ?: field(header, 157, 100), paxLink)

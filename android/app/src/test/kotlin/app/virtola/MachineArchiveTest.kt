@@ -119,6 +119,21 @@ class MachineArchiveTest {
     }
 
     @Test
+    fun `top-level entries only as what they are`() {
+        // rootfs as a link would lend another machine's root filesystem.
+        assertRefused(tar(Entry("virtola-machine.json", data = "{}".toByteArray()), Entry("rootfs", '2', "../other/rootfs")))
+        assertRefused(tar(Entry("rootfs", '2', "/data/data/app.virtola/files/machines/other/rootfs")))
+        assertRefused(tar(Entry("./rootfs/", '2', "../other/rootfs")))
+        assertRefused(tar(Entry("vault", '2', "../other/vault")))
+        assertRefused(tar(Entry("rootfs", '1', "vault")))
+        assertRefused(tar(Entry("rootfs")))
+        assertRefused(tar(Entry("virtola-machine.json", '2', "../other/virtola-machine.json")))
+        assertRefused(tar(Entry("image.txt", '5')))
+        assertRefused(tar(pax("path" to "rootfs"), Entry("harmless", '2', "../other/rootfs")))
+        check(tar(Entry("./rootfs/", '5'), Entry("vault/", '5'), Entry("image.txt", data = "x".toByteArray())))
+    }
+
+    @Test
     fun `a newline in a pax value cannot fake a name`() {
         // A line-by-line reader would take "rootfs/fake"; tar takes the header name.
         assertRefused(tar(pax("comment" to "x\n99 path=rootfs/fake"), Entry("evil")))
