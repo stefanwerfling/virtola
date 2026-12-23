@@ -78,6 +78,18 @@ import javax.crypto.spec.SecretKeySpec
  *    face or the phone's screen lock. Fingerprints or a screen lock change
  *    can make the Keystore copy unusable; the password always works.
  *
+ * What it protects: confidentiality. Without the password (or the unlocked
+ * phone) nobody reads the home folders, also from an exported file. It does
+ * not prove where a vault came from: anyone with the public key in
+ * vault.json can write a valid index, and that is on purpose (sealing works
+ * without unlocking, also after a crash). A signed index would not help:
+ * whoever can change an exported file can change its root filesystem, which
+ * is neither encrypted nor checked, and so whatever the machine does with
+ * its home once unlocked; a file made from scratch brings its own keys
+ * anyway. Proving an export unchanged would take a signature over the whole
+ * file. What the index can never do is make unsealing write outside /home
+ * and /root (see above).
+ *
  * States (vault/state): sealed (vault holds the files, no plain files),
  * unsealing (vault holds them, plain files incomplete), open (plain files
  * hold them). After a crash, [recover] brings every vault back to sealed
