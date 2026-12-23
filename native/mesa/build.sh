@@ -35,14 +35,18 @@ OUT=../../android/app/src/main/assets/guest/$GUEST_DIR
 MESA=26.1.6
 MESA_SHA=5296b88a0f1e012e2cb9ada150a2bbadf728ca81e5a4fb2ab43c83a4d2158606
 MESON=1.7.2
+# Of meson-$MESON.tar.gz; its release signature (Eli Schwartz, subkey
+# 60411304C09D36628340EEFFCEB167EFB5722BD6) checked when pinned.
+MESON_SHA=4d40d63aa748a9c139cc41ab9bffe43edd113c5639d78bde81544ca955aea890
 
 # Headers and libraries to build against, from the Debian release machines
-# run (trixie, arm64): <pool path> <sha256>.
+# run (trixie, arm64): <pool path> <sha256>, the sums as in Debian's
+# package indices.
 POOL=https://deb.debian.org/debian/pool/main
 PACKAGES="
-g/glibc/libc6_2.41-12+deb13u6_arm64.deb -
-g/glibc/libc6-dev_2.41-12+deb13u6_arm64.deb -
-l/linux/linux-libc-dev_6.12.95-1~bpo12+1_all.deb -
+g/glibc/libc6_2.41-12+deb13u6_arm64.deb ebcfd639bfc151e63d4826ea573aebc2a1cda2e0558b544fe712ea0fbd58ac30
+g/glibc/libc6-dev_2.41-12+deb13u6_arm64.deb 8d673c98e7eace49037a0133dbb17dd0387ce7d23bee6d9b717df0c4f0e04a77
+l/linux/linux-libc-dev_6.12.95-1~bpo12+1_all.deb 92b5dbdfb468b91d129e56cc0f361f3efbf16bf7aabf8db997b69e0d80482280
 g/gcc-14/libstdc++-14-dev_14.2.0-19_arm64.deb 8760122d044cd8eb8c69426311d6b5ce7bb8f0f76e9cda1944d153ae878138f8
 g/gcc-14/libgcc-14-dev_14.2.0-19_arm64.deb 64b8ebc7182a69aa9525df6eab5e7eb849b947e350d821549f8a8a3e9b19e5ba
 g/gcc-14/libstdc++6_14.2.0-19_arm64.deb 6669b0c52a2e7c6af9adfdabce3ff6e286065cdfbc7b85280862b5f799daebee
@@ -103,9 +107,12 @@ z/zlib/zlib1g-dev_1.3.dfsg+really1.3.1-1+deb13u1_arm64.deb b8f6740af90accda9a571
 z/zlib/zlib1g_1.3.dfsg+really1.3.1-1+deb13u1_arm64.deb 0e41b3d7ad8ad7fcd36dd4d61ca91a70018478fc4af652e044f4be770784ddff
 "
 
-fetch() { # <url> <sha256 or -> <file>
-    [ -e "$3" ] || curl -sSfL -o "$3" "$1"
-    [ "$2" = - ] || echo "$2  $3" | sha256sum -c --quiet
+fetch() { # <url> <sha256> <file>; also checks a file fetched before
+    if [ ! -e "$3" ]; then
+        curl -sSfL -o "$3.part" "$1"
+        mv "$3.part" "$3"
+    fi
+    echo "$2  $3" | sha256sum -c --quiet || { rm -f "$3"; exit 1; }
 }
 
 mkdir -p "$WORK/debs"
@@ -132,8 +139,11 @@ fetch "https://archive.mesa3d.org/mesa-$MESA.tar.xz" "$MESA_SHA" mesa.tar.xz
 
 MESON_CMD=meson
 if ! command -v meson >/dev/null || [ "$(printf '%s\n' "$(meson --version)" 1.7.0 | sort -V | head -1)" != 1.7.0 ]; then
-    [ -d "meson-$MESON" ] ||
-        curl -sSfL "https://github.com/mesonbuild/meson/releases/download/$MESON/meson-$MESON.tar.gz" | tar xz
+    if [ ! -d "meson-$MESON" ]; then
+        fetch "https://github.com/mesonbuild/meson/releases/download/$MESON/meson-$MESON.tar.gz" \
+            "$MESON_SHA" "meson-$MESON.tar.gz"
+        tar xzf "meson-$MESON.tar.gz"
+    fi
     MESON_CMD="python3 $WORK/meson-$MESON/meson.py"
 fi
 

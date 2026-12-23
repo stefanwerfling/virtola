@@ -23,17 +23,21 @@ SYSROOT=${SYSROOT:-$PWD/.sysroot}
 OUT=../android/app/src/main/assets/guest/usr/local/lib/virtola
 
 POOL=https://deb.debian.org/debian/pool/main
+# <pool path> <sha256>, the sums as in Debian's package indices.
 PACKAGES="
-g/glibc/libc6_2.41-12+deb13u6_arm64.deb
-g/glibc/libc6-dev_2.41-12+deb13u6_arm64.deb
-l/linux/linux-libc-dev_6.12.95-1~bpo12+1_all.deb
+g/glibc/libc6_2.41-12+deb13u6_arm64.deb ebcfd639bfc151e63d4826ea573aebc2a1cda2e0558b544fe712ea0fbd58ac30
+g/glibc/libc6-dev_2.41-12+deb13u6_arm64.deb 8d673c98e7eace49037a0133dbb17dd0387ce7d23bee6d9b717df0c4f0e04a77
+l/linux/linux-libc-dev_6.12.95-1~bpo12+1_all.deb 92b5dbdfb468b91d129e56cc0f361f3efbf16bf7aabf8db997b69e0d80482280
 "
 
 if [ ! -e "$SYSROOT/usr/include/linux/videodev2.h" ]; then
     mkdir -p "$SYSROOT/debs"
-    for p in $PACKAGES; do
-        curl -sSfL -o "$SYSROOT/debs/${p##*/}" "$POOL/$p"
-        dpkg-deb -x "$SYSROOT/debs/${p##*/}" "$SYSROOT"
+    echo "$PACKAGES" | while read -r p sha; do
+        [ -n "$p" ] || continue
+        f=$SYSROOT/debs/${p##*/}
+        curl -sSfL -o "$f" "$POOL/$p"
+        echo "$sha  $f" | sha256sum -c --quiet || { rm -f "$f"; exit 1; }
+        dpkg-deb -x "$f" "$SYSROOT"
     done
 fi
 

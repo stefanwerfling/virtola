@@ -27,10 +27,16 @@ VIRGL_SHA=56170f8caa1bb642a2624b649e3bcca095ec2834814e5c308efc8a85a709e4ce
 EPOXY=1.5.10
 EPOXY_SHA=a7ced37f4102b745ac86d6a70a9da399cc139ff168ba6b8002b4d8d43c900c15
 MESON=1.6.1
+# Of meson-$MESON.tar.gz; its release signature (Jussi Pakkanen,
+# 19E2D6D9B46D8DAA6288F877C24E631BABB1FE70) checked when pinned.
+MESON_SHA=1eca49eb6c26d58bbee67fd3337d8ef557c0804e30a6d16bfdf269db997464de
 
-fetch() { # <url> <sha256> <file>
-    [ -e "$3" ] || curl -sSfL -o "$3" "$1"
-    echo "$2  $3" | sha256sum -c --quiet
+fetch() { # <url> <sha256> <file>; also checks a file fetched before
+    if [ ! -e "$3" ]; then
+        curl -sSfL -o "$3.part" "$1"
+        mv "$3.part" "$3"
+    fi
+    echo "$2  $3" | sha256sum -c --quiet || { rm -f "$3"; exit 1; }
 }
 
 mkdir -p "$WORK"
@@ -41,8 +47,11 @@ fetch "https://github.com/anholt/libepoxy/archive/refs/tags/$EPOXY.tar.gz" "$EPO
 
 MESON_CMD=meson
 if ! command -v meson >/dev/null; then
-    [ -d "meson-$MESON" ] ||
-        curl -sSfL "https://github.com/mesonbuild/meson/releases/download/$MESON/meson-$MESON.tar.gz" | tar xz
+    if [ ! -d "meson-$MESON" ]; then
+        fetch "https://github.com/mesonbuild/meson/releases/download/$MESON/meson-$MESON.tar.gz" \
+            "$MESON_SHA" "meson-$MESON.tar.gz"
+        tar xzf "meson-$MESON.tar.gz"
+    fi
     MESON_CMD="python3 $WORK/meson-$MESON/meson.py"
 fi
 
