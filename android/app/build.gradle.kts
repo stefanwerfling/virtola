@@ -6,6 +6,9 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+val keyProperties: File = rootProject.file("key.properties")
+val debugSignedRelease = providers.gradleProperty("virtola.debugSignedRelease").isPresent
+
 android {
     namespace = "app.virtola"
     compileSdk = flutter.compileSdkVersion
@@ -40,10 +43,9 @@ android {
     }
 
     // Release key: android/key.properties (never committed) with storeFile,
-    // storePassword, keyAlias and keyPassword. Without it, release builds are
-    // signed with the debug key so `flutter run --release` works locally;
-    // such builds must not be published, and the build says so.
-    val keyProperties = rootProject.file("key.properties")
+    // storePassword, keyAlias and keyPassword. Without it a release build
+    // stops, unless asked for a debug-signed one for this machine only with
+    // -Pvirtola.debugSignedRelease (never to be published).
     signingConfigs {
         if (keyProperties.exists()) {
             val keys = Properties().apply { keyProperties.inputStream().use(::load) }
@@ -58,12 +60,26 @@ android {
 
     buildTypes {
         release {
-            signingConfig = if (keyProperties.exists()) {
-                signingConfigs.getByName("release")
-            } else {
-                logger.warn("android/key.properties missing: release build signed with the DEBUG key, not for publishing.")
-                signingConfigs.getByName("debug")
+            signingConfig = when {
+                keyProperties.exists() -> signingConfigs.getByName("release")
+                debugSignedRelease -> signingConfigs.getByName("debug")
+                else -> null
             }
+        }
+    }
+}
+
+// Checked when a release is built, not when the project is configured, so
+// debug builds and IDE syncs work without a release key.
+tasks.matching { it.name == "preReleaseBuild" }.configureEach {
+    doFirst {
+        when {
+            keyProperties.exists() -> {}
+            debugSignedRelease -> logger.warn("Release signed with the DEBUG key (-Pvirtola.debugSignedRelease): not for publishing.")
+            else -> throw GradleException(
+                "No release key: create android/key.properties (see app/build.gradle.kts), " +
+                    "build with --debug or --profile, or pass -Pvirtola.debugSignedRelease for a local-only release build.",
+            )
         }
     }
 }

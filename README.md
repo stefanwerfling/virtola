@@ -39,8 +39,15 @@ run at close to native speed.
 
 ```sh
 native/build.sh          # libraries preloaded into machines (needs the Android NDK)
-flutter build apk        # or: flutter run
+flutter build apk --debug   # or: flutter run
 ```
+
+Release builds need a signing key in `android/key.properties` (`storeFile`,
+`storePassword`, `keyAlias`, `keyPassword`; never committed) and stop
+without one. A release build for your own phones only:
+`flutter build apk -P virtola.debugSignedRelease=true` (also for
+`flutter run --release`); it carries the debug key and must not be
+published.
 
 Kotlin unit tests: `cd android && ./gradlew :app:testDebugUnitTest`.
 Flutter tests: `flutter test`.
