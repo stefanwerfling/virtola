@@ -9,7 +9,7 @@
  *
  * Protocol, one connection per decoding context, little-endian:
  *   driver: "START <codec> <width> <height>\n" app: "OK\n" or "ERR <reason>\n"
- *           (codec: vp9, av1 or h264)
+ *           (codec: vp9, av1, h264 or hevc)
  *   driver: "VSRF" surface width height stride uv_offset size, with the
  *           surface's dma-buf (SCM_RIGHTS); before the first frame for it
  *   driver: "VFRM" seq flags size surface, then size bytes of one frame
@@ -25,8 +25,8 @@
  * decoder's buffer.
  *
  * VP9 arrives as whole frames. AV1 arrives as tiles with parsed headers,
- * which av1.c turns back into a bitstream; H.264 as slices with parsed
- * parameter sets, which h264.c writes again.
+ * which av1.c turns back into a bitstream; H.264 and HEVC as slices with
+ * parsed parameter sets, which h264.c and hevc.c write again.
  *
  * A VP9 frame that is not shown and that a later frame shows with
  * show_existing_frame never reaches the driver (FFmpeg handles that frame
@@ -62,6 +62,7 @@
 
 #include "av1.h"
 #include "h264.h"
+#include "hevc.h"
 
 #define EXPORT __attribute__((visibility("default")))
 
@@ -127,6 +128,13 @@ typedef struct Context {
     int have_h264_picture, have_h264_lists;
     H264Slice *slices;
     int slice_count, slice_capacity;
+    /* HEVC: the same for its pictures. */
+    Hevc *hevc;
+    VAPictureParameterBufferHEVC hevc_picture;
+    VAIQMatrixBufferHEVC hevc_lists;
+    int have_hevc_picture, have_hevc_lists;
+    HevcSlice *hevc_slices;
+    int hevc_slice_count, hevc_slice_capacity;
     pthread_mutex_t io;
 } Context;
 
@@ -197,7 +205,7 @@ static void *take(VADriverContextP ctx, int kind, VAGenericID id) { return looku
 
 static const VAProfile profiles[] = {
     VAProfileVP9Profile0, VAProfileAV1Profile0,
-    VAProfileH264ConstrainedBaseline, VAProfileH264Main, VAProfileH264High,
+    VAProfileH264ConstrainedBaseline, VAProfileH264Main, VAProfileH264High, VAProfileHEVCMain,
 };
 #define PROFILE_COUNT ((int)(sizeof(profiles) / sizeof(profiles[0])))
 
@@ -713,6 +721,8 @@ static void free_context(VADriverContextP ctx, Context *c) {
     free(c->tiles);
     h264_free(c->h264);
     free(c->slices);
+    hevc_free(c->hevc);
+    free(c->hevc_slices);
     free(c->frame);
     free(c->picture);
     free(c);
@@ -736,11 +746,14 @@ static VAStatus create_context(VADriverContextP ctx, VAConfigID config_id, int w
     if (config->profile == VAProfileAV1Profile0) {
         codec = "av1";
         c->av1 = av1_new(width, height);
+    } else if (config->profile == VAProfileHEVCMain) {
+        codec = "hevc";
+        c->hevc = hevc_new();
     } else if (config->profile != VAProfileVP9Profile0) {
         codec = "h264";
         c->h264 = h264_new();
     }
-    if (strcmp(codec, "vp9") != 0 && !c->av1 && !c->h264) {
+    if (strcmp(codec, "vp9") != 0 && !c->av1 && !c->h264 && !c->hevc) {
         free_context(ctx, c);
         return VA_STATUS_ERROR_ALLOCATION_FAILED;
     }
@@ -780,6 +793,9 @@ static VAStatus begin_picture(VADriverContextP ctx, VAContextID id, VASurfaceID 
     context->have_h264_picture = 0;
     context->have_h264_lists = 0;
     context->slice_count = 0;
+    context->have_hevc_picture = 0;
+    context->have_hevc_lists = 0;
+    context->hevc_slice_count = 0;
     context->slice_parameters = VA_INVALID_ID;
     return VA_STATUS_SUCCESS;
 }
@@ -847,6 +863,31 @@ static VAStatus add_h264_slices(VADriverContextP ctx, Context *c, const Buffer *
     return VA_STATUS_SUCCESS;
 }
 
+/* HEVC slice data holds whole slice segment NAL units, which the slice
+ * parameters before it place. */
+static VAStatus add_hevc_slices(VADriverContextP ctx, Context *c, const Buffer *data, size_t size) {
+    Buffer *b = find(ctx, BUFFER, c->slice_parameters);
+    if (!b || b->type != VASliceParameterBufferType || b->size < sizeof(VASliceParameterBufferHEVC))
+        return VA_STATUS_ERROR_INVALID_BUFFER;
+    size_t base = c->frame_size;
+    if (append_frame(c, data->data, size) != 0) return VA_STATUS_ERROR_ALLOCATION_FAILED;
+    unsigned int n = b->num_elements ? b->num_elements : 1;
+    for (unsigned int i = 0; i < n; i++) {
+        const VASliceParameterBufferHEVC *t = (const void *)(b->data + (size_t)i * b->size);
+        if ((size_t)t->slice_data_offset + t->slice_data_size > size) return VA_STATUS_ERROR_INVALID_PARAMETER;
+        if (c->hevc_slice_count == c->hevc_slice_capacity) {
+            int capacity = c->hevc_slice_capacity * 2 + 16;
+            HevcSlice *p = realloc(c->hevc_slices, capacity * sizeof(*p));
+            if (!p) return VA_STATUS_ERROR_ALLOCATION_FAILED;
+            c->hevc_slices = p;
+            c->hevc_slice_capacity = capacity;
+        }
+        c->hevc_slices[c->hevc_slice_count++] =
+            (HevcSlice){ (uint32_t)(base + t->slice_data_offset), t->slice_data_size, *t };
+    }
+    return VA_STATUS_SUCCESS;
+}
+
 /* VP9 hands over the whole frame as slice data; the picture parameters
  * tell whether it is shown. AV1 hands over tiles. */
 static VAStatus render_picture(VADriverContextP ctx, VAContextID id, VABufferID *buffers, int count) {
@@ -856,7 +897,20 @@ static VAStatus render_picture(VADriverContextP ctx, VAContextID id, VABufferID 
         Buffer *b = find(ctx, BUFFER, buffers[i]);
         if (!b) return VA_STATUS_ERROR_INVALID_BUFFER;
         size_t size = (size_t)b->size * (b->num_elements ? b->num_elements : 1);
-        if (c->h264) {
+        if (c->hevc) {
+            if (b->type == VAPictureParameterBufferType && size >= sizeof(VAPictureParameterBufferHEVC)) {
+                memcpy(&c->hevc_picture, b->data, sizeof(c->hevc_picture));
+                c->have_hevc_picture = 1;
+            } else if (b->type == VAIQMatrixBufferType && size >= sizeof(VAIQMatrixBufferHEVC)) {
+                memcpy(&c->hevc_lists, b->data, sizeof(c->hevc_lists));
+                c->have_hevc_lists = 1;
+            } else if (b->type == VASliceParameterBufferType) {
+                c->slice_parameters = buffers[i];
+            } else if (b->type == VASliceDataBufferType) {
+                VAStatus status = add_hevc_slices(ctx, c, b, size);
+                if (status != VA_STATUS_SUCCESS) return status;
+            }
+        } else if (c->h264) {
             if (b->type == VAPictureParameterBufferType && size >= sizeof(VAPictureParameterBufferH264)) {
                 memcpy(&c->h264_picture, b->data, sizeof(c->h264_picture));
                 c->have_h264_picture = 1;
@@ -896,7 +950,10 @@ static VAStatus end_picture(VADriverContextP ctx, VAContextID id) {
     Surface *s = find(ctx, SURFACE, target);
     c->target = VA_INVALID_ID;
     if (!s) return VA_STATUS_ERROR_INVALID_SURFACE;
-    if (c->av1 ? !c->have_av1_picture : c->h264 ? !c->have_h264_picture || !c->slice_count : c->frame_size == 0)
+    if (c->av1   ? !c->have_av1_picture
+        : c->h264 ? !c->have_h264_picture || !c->slice_count
+        : c->hevc ? !c->have_hevc_picture || !c->hevc_slice_count
+                  : c->frame_size == 0)
         return VA_STATUS_SUCCESS;
 
     pthread_mutex_lock(&c->io);
@@ -905,7 +962,19 @@ static VAStatus end_picture(VADriverContextP ctx, VAContextID id) {
         return VA_STATUS_ERROR_DECODING_ERROR;
     }
     int ok = 1;
-    if (c->h264) {
+    if (c->hevc) {
+        const uint8_t *unit;
+        size_t size;
+        const char *error = NULL;
+        if (hevc_picture(c->hevc, &c->hevc_picture, c->have_hevc_lists ? &c->hevc_lists : NULL, c->hevc_slices,
+                         c->hevc_slice_count, c->frame, &unit, &size, &error) == 0) {
+            ok = send_frame(ctx, c, target, unit, size) == 0;
+        } else {
+            s->owner = c;
+            s->pending = 0;
+            debug("frame %u not decoded: %s", c->next_seq, error);
+        }
+    } else if (c->h264) {
         const uint8_t *unit;
         size_t size;
         const char *error = NULL;

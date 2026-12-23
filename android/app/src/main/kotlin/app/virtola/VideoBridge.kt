@@ -85,6 +85,7 @@ object VideoBridge {
         "vp9" to MediaFormat.MIMETYPE_VIDEO_VP9,
         "av1" to MediaFormat.MIMETYPE_VIDEO_AV1,
         "h264" to MediaFormat.MIMETYPE_VIDEO_AVC,
+        "hevc" to MediaFormat.MIMETYPE_VIDEO_HEVC,
     )
 
     /** Serves decoding requests from the machine until the result is closed. */

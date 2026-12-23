@@ -26,21 +26,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "bits.h"
+
 enum { SLICE_P, SLICE_B, SLICE_I, SLICE_SP, SLICE_SI };
 enum { NAL_SLICE = 1, NAL_IDR = 5, NAL_SPS = 7, NAL_PPS = 8 };
 #define PPS_COUNT 256
-
-typedef struct {
-    uint8_t *data;
-    size_t size, capacity;
-    int failed;
-} Buf;
-
-typedef struct {
-    Buf buf;
-    uint32_t acc;
-    int bits;
-} Bits;
 
 typedef struct {
     /* The defaults slices showed, once one has. */
@@ -59,112 +49,6 @@ struct H264 {
     unsigned int field_parity;
 };
 
-static void buf_add(Buf *b, const void *data, size_t size) {
-    if (b->failed) return;
-    if (b->size + size > b->capacity) {
-        size_t capacity = (b->size + size) * 2 + 256;
-        uint8_t *p = realloc(b->data, capacity);
-        if (!p) {
-            b->failed = 1;
-            return;
-        }
-        b->data = p;
-        b->capacity = capacity;
-    }
-    memcpy(b->data + b->size, data, size);
-    b->size += size;
-}
-
-static void put(Bits *w, int n, uint32_t value) {
-    for (int i = n - 1; i >= 0; i--) {
-        w->acc = (w->acc << 1) | ((value >> i) & 1);
-        if (++w->bits == 8) {
-            uint8_t byte = w->acc;
-            buf_add(&w->buf, &byte, 1);
-            w->acc = 0;
-            w->bits = 0;
-        }
-    }
-}
-
-static void put_bit(Bits *w, int bit) { put(w, 1, bit != 0); }
-
-static void put_ue(Bits *w, uint32_t value) {
-    uint64_t v = (uint64_t)value + 1;
-    int n = 0;
-    while (v >> (n + 1)) n++;
-    put(w, n, 0);
-    put(w, n + 1, (uint32_t)v);
-}
-
-static void put_se(Bits *w, int32_t value) { put_ue(w, value > 0 ? 2 * (uint32_t)value - 1 : -2 * (int64_t)value); }
-
-static void trailing_bits(Bits *w) {
-    put_bit(w, 1);
-    while (w->bits) put_bit(w, 0);
-}
-
-/* A NAL unit with a start code, emulation prevention bytes put in. */
-static void add_nal(Buf *out, int type, const Buf *rbsp) {
-    static const uint8_t start[4] = { 0, 0, 0, 1 };
-    buf_add(out, start, 4);
-    uint8_t header = 0x60 | type; /* nal_ref_idc 3 */
-    buf_add(out, &header, 1);
-    int zeros = 0;
-    for (size_t i = 0; i < rbsp->size; i++) {
-        if (zeros >= 2 && rbsp->data[i] <= 3) {
-            static const uint8_t three = 3;
-            buf_add(out, &three, 1);
-            zeros = 0;
-        }
-        buf_add(out, &rbsp->data[i], 1);
-        zeros = rbsp->data[i] ? 0 : zeros + 1;
-    }
-    if (rbsp->failed) out->failed = 1;
-}
-
-/* Reading a slice header: Exp-Golomb codes over the NAL unit without its
- * emulation prevention bytes. */
-typedef struct {
-    const uint8_t *data;
-    size_t size, bit;
-    int zeros;
-    uint8_t current;
-    int failed;
-} Reader;
-
-static int get_bit(Reader *r) {
-    if ((r->bit & 7) == 0) {
-        size_t byte = r->bit >> 3;
-        if (byte >= r->size) {
-            r->failed = 1;
-            return 0;
-        }
-        uint8_t c = r->data[byte];
-        if (r->zeros >= 2 && c == 3) { /* emulation prevention */
-            r->zeros = 0;
-            r->data++;
-            r->size--;
-            return get_bit(r);
-        }
-        r->zeros = c ? 0 : r->zeros + 1;
-        r->current = c;
-    }
-    return (r->current >> (7 - (r->bit++ & 7))) & 1;
-}
-
-static uint32_t get(Reader *r, int n) {
-    uint32_t v = 0;
-    while (n--) v = (v << 1) | get_bit(r);
-    return v;
-}
-
-static uint32_t get_ue(Reader *r) {
-    int n = 0;
-    while (!get_bit(r) && !r->failed && n < 32) n++;
-    return n >= 32 ? (r->failed = 1, 0) : (1u << n) - 1 + get(r, n);
-}
-
 /* What the slice header tells about the PPS: its number, and whether the
  * slice uses its default numbers of reference indices. */
 typedef struct {
@@ -174,7 +58,7 @@ typedef struct {
 static int parse_header(const VAPictureParameterBufferH264 *p, const uint8_t *nal, size_t size, Header *h) {
     if (size < 2) return -1;
     h->nal_type = nal[0] & 0x1f;
-    Reader r = { nal + 1, size - 1, 0, 0, 0, 0 };
+    Reader r = { .data = nal + 1, .size = size - 1 };
     get_ue(&r); /* first_mb_in_slice */
     h->slice_type = get_ue(&r) % 5;
     h->pps = get_ue(&r);
@@ -320,7 +204,8 @@ static void picture_parameter_set(const VAPictureParameterBufferH264 *p, const V
 /* Puts the parameter set in out if it is not what was sent last. */
 static void send_if_changed(Buf *out, Buf *sent, int type, Buf *rbsp) {
     if (!rbsp->failed && (rbsp->size != sent->size || memcmp(rbsp->data, sent->data, rbsp->size) != 0)) {
-        add_nal(out, type, rbsp);
+        const uint8_t header = 0x60 | type; /* nal_ref_idc 3 */
+        add_nal(out, &header, 1, rbsp);
         free(sent->data);
         *sent = *rbsp;
     } else {
