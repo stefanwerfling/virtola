@@ -496,6 +496,10 @@ object HomeVault {
                 PROTECTED.any { path.startsWith("$it/") } &&
                     path.split('/').all { it.isNotEmpty() && it != "." && it != ".." },
             ) { "Bad path $path" }
+            // Blobs are named by newBlobName; anything else could name a file
+            // outside the vault (a crafted archive brings its own index).
+            val blob = o.optString("b")
+            require(blob.isEmpty() || BLOB_NAME.matches(blob)) { "Bad blob $blob" }
             Entry(
                 path, o.getString("k")[0], o.optInt("m", 0x1ed), o.optLong("t"), o.optLong("s"),
                 o.optString("b").takeIf { it.isNotEmpty() }, o.optInt("n"), o.optString("l").takeIf { it.isNotEmpty() },
@@ -630,6 +634,8 @@ object HomeVault {
     // --- Helpers -------------------------------------------------------------
 
     private fun newAesKey(): SecretKey = SecretKeySpec(ByteArray(32).also(random::nextBytes), "AES")
+
+    private val BLOB_NAME = Regex("[0-9a-f]{32}")
 
     private fun newBlobName() = ByteArray(16).also(random::nextBytes).joinToString("") { "%02x".format(it) }
 

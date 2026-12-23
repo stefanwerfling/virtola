@@ -25,7 +25,14 @@ class MachineArchiveTest {
         h[156] = type.code.toByte()
         put(link, 157, 100)
         put("ustar", 257, 6)
-        return h
+        return h.also(::sign)
+    }
+
+    /** Writes the header checksum (bytes summed, the field counted as spaces). */
+    private fun sign(h: ByteArray) {
+        " ".repeat(8).toByteArray().copyInto(h, 148)
+        val sum = h.sumOf { it.toInt() and 0xff }
+        "%06o\u0000 ".format(sum).toByteArray().copyInto(h, 148)
     }
 
     private fun tar(vararg entries: Entry): ByteArray {
@@ -39,7 +46,7 @@ class MachineArchiveTest {
         return out.toByteArray()
     }
 
-    private fun pax(vararg pairs: Pair<String, String>): Entry {
+    private fun pax(vararg pairs: Pair<String, String>, type: Char = 'x'): Entry {
         val text = pairs.joinToString("") { (k, v) ->
             val body = " $k=$v\n"
             // The length counts itself.
@@ -47,7 +54,7 @@ class MachineArchiveTest {
             while ("$len$body".length != len) len++
             "$len$body"
         }
-        return Entry("PaxHeader", 'x', data = text.toByteArray())
+        return Entry("PaxHeader", type, data = text.toByteArray())
     }
 
     private fun check(bytes: ByteArray, limit: Long = Long.MAX_VALUE): ByteArray {
@@ -109,6 +116,67 @@ class MachineArchiveTest {
     fun `pax names and link targets are checked too`() {
         assertRefused(tar(pax("path" to "../outside"), Entry("rootfs/fine")))
         assertRefused(tar(pax("linkpath" to "/data/data/app.virtola/a"), Entry("rootfs/x", '1', "rootfs/y")))
+    }
+
+    @Test
+    fun `a newline in a pax value cannot fake a name`() {
+        // A line-by-line reader would take "rootfs/fake"; tar takes the header name.
+        assertRefused(tar(pax("comment" to "x\n99 path=rootfs/fake"), Entry("evil")))
+        // Well-formed records with newlines in values are fine.
+        check(tar(pax("comment" to "two\nlines", "path" to "rootfs/long"), Entry("PaxName")))
+    }
+
+    @Test
+    fun `malformed pax records are refused`() {
+        assertRefused(tar(Entry("PaxHeader", 'x', data = "99 path=rootfs/a\n".toByteArray()), Entry("rootfs/a")))
+        assertRefused(tar(Entry("PaxHeader", 'x', data = "path=rootfs/a\n".toByteArray()), Entry("rootfs/a")))
+        assertRefused(tar(Entry("PaxHeader", 'x', data = "8 novalue\n".toByteArray()), Entry("rootfs/a")))
+    }
+
+    @Test
+    fun `pax link targets are checked even though tar uses the header`() {
+        // tar links to the header target; a harmless pax one must not hide it.
+        assertRefused(tar(pax("linkpath" to "rootfs/ok"), Entry("rootfs/x", '1', "/data/data/app.virtola/a")))
+        assertRefused(tar(pax("linkpath" to "/data/data/app.virtola/a"), Entry("rootfs/x", '1', "rootfs/ok")))
+    }
+
+    @Test
+    fun `pax sizes and global names are refused`() {
+        assertRefused(tar(pax("size" to "1024"), Entry("rootfs/a")))
+        assertRefused(tar(pax("path" to "elsewhere", type = 'g'), Entry("rootfs/a")))
+        check(tar(pax("comment" to "made elsewhere", type = 'g'), Entry("rootfs/a")))
+    }
+
+    @Test
+    fun `names are read up to a NUL, as tar does`() {
+        assertRefused(tar(pax("path" to "rootfs/a\u0000/../../x"), Entry("short")))
+        // tar ends the name at the NUL: "other", outside the machine.
+        assertRefused(tar(Entry("././@LongLink", 'L', data = "other\u0000rootfs/x".toByteArray()), Entry("short")))
+    }
+
+    private fun withSize(bytes: ByteArray, field: ByteArray) = bytes.copyOf().also {
+        field.copyInto(it, 124)
+        sign(it)
+    }
+
+    @Test
+    fun `bad size fields are refused`() {
+        val plain = tar(Entry("rootfs/a"))
+        // Negative base-256, overflowing base-256, signed octal, junk.
+        assertRefused(withSize(plain, ByteArray(12) { 0xff.toByte() }))
+        assertRefused(withSize(plain, byteArrayOf(0x80.toByte()) + ByteArray(11) { 0x7f }))
+        assertRefused(withSize(plain, "-0000000001\u0000".toByteArray()))
+        assertRefused(withSize(plain, "0000000009x\u0000".toByteArray()))
+        // Base-256 within range reads like octal.
+        check(withSize(plain, byteArrayOf(0x80.toByte()) + ByteArray(11)))
+    }
+
+    @Test
+    fun `bad checksums and unknown entry types are refused`() {
+        val bytes = tar(Entry("rootfs/a", data = "x".toByteArray()))
+        assertRefused(bytes.copyOf().also { it[0] = 'R'.code.toByte() })
+        // GNU sparse files carry extra blocks the size does not count.
+        assertRefused(tar(Entry("rootfs/sparse", 'S')))
     }
 
     @Test

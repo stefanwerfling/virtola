@@ -30,7 +30,9 @@ import java.util.zip.GZIPOutputStream
  *
  * Android's tar (toybox) packs and unpacks; on import it runs under proot,
  * like setting up a machine, and every entry is checked first: only the
- * expected top-level names, no absolute paths, no "..".
+ * expected top-level names, no absolute paths, no "..". The check reads the
+ * stream the way that tar does (toybox 0.8.13, tried on a phone) and refuses
+ * whatever the two could read differently.
  */
 object MachineArchive {
     const val CONFIG = "virtola-machine.json"
@@ -83,15 +85,17 @@ object MachineArchive {
                 process.destroy()
                 throw e
             }
-            process.waitFor()
+            val exitCode = process.waitFor()
             errorReader.join(5000)
-            // Sockets and pipes cannot be packed and are not missed.
-            val serious = synchronized(errors) { errors.lines() }.filter {
-                it.isNotBlank() && "unknown file type '140000'" !in it &&
-                    "unknown file type '010000'" !in it && "had errors" !in it
-            }
-            if (serious.isNotEmpty()) {
-                throw IOException("Packing failed: ${serious.take(3).joinToString("; ")}")
+            val messages = synchronized(errors) { errors.lines() }.filter { it.isNotBlank() }
+            // Sockets and pipes cannot be packed and are not missed, though tar
+            // fails for them ("had errors"). Any other message, or a failure
+            // that none of these explains, means the file is not whole.
+            val skipped = messages.filter { "unknown file type '140000'" in it || "unknown file type '010000'" in it }
+            val serious = messages.filter { it !in skipped && "had errors" !in it }
+            if (serious.isNotEmpty() || (exitCode != 0 && skipped.isEmpty())) {
+                val detail = serious.take(3).joinToString("; ").ifEmpty { "exit code $exitCode" }
+                throw IOException("Packing failed: $detail")
             }
         } finally {
             configFile.delete()
@@ -203,11 +207,13 @@ object MachineArchive {
         val buf = ByteArray(1 shl 16)
         var nextName: String? = null
         var nextLink: String? = null
+        var paxLink: String? = null
         val symlinks = HashSet<String>()
         var total = 0L
         while (readBlock(input, header)) {
             out.write(header)
             if (header.all { it == 0.toByte() }) continue // end of archive (and padding)
+            if (!checksumMatches(header)) throw IOException("Bad archive: header checksum")
             val type = header[156].toInt().toChar()
             val size = entrySize(header)
             val padded = (size + BLOCK - 1) / BLOCK * BLOCK
@@ -217,21 +223,32 @@ object MachineArchive {
                     if (padded > 1 shl 20) throw IOException("Bad archive")
                     val data = ByteArray(padded.toInt()).also { readFully(input, it) }
                     out.write(data)
-                    val text = String(data, 0, size.toInt(), Charsets.UTF_8)
                     when (type) {
-                        'L' -> nextName = text.trimEnd('\u0000')
-                        'K' -> nextLink = text.trimEnd('\u0000')
-                        'x' -> for (line in text.lineSequence()) {
-                            if (line.contains(" path=")) nextName = line.substringAfter(" path=")
-                            if (line.contains(" linkpath=")) nextLink = line.substringAfter(" linkpath=")
+                        // tar ends these names at the first NUL.
+                        'L' -> nextName = String(data, 0, size.toInt(), Charsets.UTF_8).substringBefore('\u0000')
+                        'K' -> nextLink = String(data, 0, size.toInt(), Charsets.UTF_8).substringBefore('\u0000')
+                        else -> {
+                            val records = paxRecords(data, size.toInt())
+                            // tar ignores a pax size (and global headers): honoured
+                            // by another reader, it would frame the stream otherwise.
+                            if ("size" in records || (type == 'g' && records.keys.any { it == "path" || it == "linkpath" })) {
+                                throw IOException("Bad archive: unsupported pax header")
+                            }
+                            if (type == 'x') {
+                                records["path"]?.let { nextName = it }
+                                records["linkpath"]?.let { paxLink = it }
+                            }
                         }
                     }
                 }
-                else -> {
+                in ENTRY_TYPES -> {
                     val name = checkName(nextName ?: entryName(header))
-                    val link = nextLink ?: field(header, 157, 100)
+                    // tar takes a link target from a GNU long link or the header,
+                    // never from pax; a pax one is checked as well all the same.
+                    val links = listOfNotNull(nextLink ?: field(header, 157, 100), paxLink)
                     nextName = null
                     nextLink = null
+                    paxLink = null
                     // A parent folder (or the entry itself) that is a symlink
                     // from this archive would lead the write elsewhere.
                     if ((1..name.size).any { name.subList(0, it).joinToString("/") in symlinks }) {
@@ -239,7 +256,7 @@ object MachineArchive {
                     }
                     when (type) {
                         '2' -> symlinks += name.joinToString("/")
-                        '1' -> {
+                        '1' -> for (link in links) {
                             val target = checkName(link)
                             if ((1..target.size).any { target.subList(0, it).joinToString("/") in symlinks }) {
                                 throw IOException("The file holds unexpected content: $link")
@@ -256,16 +273,65 @@ object MachineArchive {
                         left -= n
                     }
                 }
+                // Sparse files and the like: tar may read more blocks than
+                // the size says, so the rest of the stream would be misread.
+                else -> throw IOException("The file holds unexpected content: entry type $type")
             }
         }
         out.flush()
+    }
+
+    /** Files, links, devices, fifos and folders; the stream holds exactly [entrySize] bytes for them. */
+    private val ENTRY_TYPES = setOf('0', '\u0000', '1', '2', '3', '4', '5', '6', '7')
+
+    /**
+     * The records of a pax header: "<length> <key>=<value>\n", the length
+     * counting the whole record (so a value may hold newlines). A later
+     * record replaces an earlier one with the same key, as in tar.
+     */
+    private fun paxRecords(data: ByteArray, size: Int): Map<String, String> {
+        val records = HashMap<String, String>()
+        var at = 0
+        while (at < size) {
+            var space = at
+            while (space < size && data[space] in '0'.code.toByte()..'9'.code.toByte()) space++
+            if (space == at || space >= size || data[space] != ' '.code.toByte() || space - at > 7) {
+                throw IOException("Bad archive: pax header")
+            }
+            val length = String(data, at, space - at, Charsets.US_ASCII).toInt()
+            val end = at + length
+            if (end > size || end <= space + 1 || data[end - 1] != '\n'.code.toByte()) {
+                throw IOException("Bad archive: pax header")
+            }
+            val record = String(data, space + 1, end - 1 - (space + 1), Charsets.UTF_8)
+            val eq = record.indexOf('=')
+            if (eq <= 0) throw IOException("Bad archive: pax header")
+            records[record.substring(0, eq)] = record.substring(eq + 1)
+            at = end
+        }
+        return records
+    }
+
+    /** The header checksum: its bytes summed with the checksum field as spaces (unsigned, or signed by old tars). */
+    private fun checksumMatches(h: ByteArray): Boolean {
+        val text = String(h, 148, 8, Charsets.US_ASCII).trim('\u0000', ' ')
+        if (text.isEmpty() || text.any { it !in '0'..'7' }) return false
+        val stored = text.toLong(8)
+        var unsigned = 0L
+        var signed = 0L
+        for (i in h.indices) {
+            val b = if (i in 148 until 156) ' '.code else h[i].toInt()
+            unsigned += b and 0xff
+            signed += b
+        }
+        return stored == unsigned || stored == signed
     }
 
     /** The parts of an allowed entry name ("." parts dropped); throws for others. */
     private fun checkName(raw: String): List<String> {
         val name = raw.removePrefix("./")
         val parts = name.split('/').filter { it.isNotEmpty() && it != "." }
-        if (name.startsWith("/") || ".." in parts || parts.firstOrNull() !in TOP_LEVEL) {
+        if (name.startsWith("/") || ".." in parts || parts.firstOrNull() !in TOP_LEVEL || '\u0000' in name) {
             throw IOException("The file holds unexpected content: $raw")
         }
         return parts
@@ -281,16 +347,30 @@ object MachineArchive {
         return if (prefix.isEmpty()) name else "$prefix/$name"
     }
 
-    /** Size field: octal, or base-256 for files of 8 GB and more. */
+    /**
+     * Size field: octal, or base-256 for files of 8 GB and more. Anything
+     * else (signs, negative base-256, sizes past [MAX_ENTRY]) is refused, as
+     * by tar, so the sum of sizes cannot overflow either.
+     */
     private fun entrySize(h: ByteArray): Long {
-        if (h[124].toInt() and 0x80 != 0) {
+        val first = h[124].toInt() and 0xff
+        if (first and 0x80 != 0) {
+            if (first != 0x80) throw IOException("Bad archive: size")
             var v = 0L
-            for (i in 125 until 136) v = (v shl 8) or (h[i].toLong() and 0xff)
+            for (i in 125 until 136) {
+                if (v > MAX_ENTRY shr 8) throw IOException("Bad archive: size")
+                v = (v shl 8) or (h[i].toLong() and 0xff)
+            }
+            if (v > MAX_ENTRY) throw IOException("Bad archive: size")
             return v
         }
         val text = String(h, 124, 12, Charsets.US_ASCII).trim('\u0000', ' ')
-        return if (text.isEmpty()) 0 else text.toLong(8)
+        if (text.any { it !in '0'..'7' }) throw IOException("Bad archive: size")
+        return if (text.isEmpty()) 0 else text.toLong(8) // at most 12 digits: below 2^36
     }
+
+    /** Largest single file accepted: 1 TB, far beyond any phone. */
+    private const val MAX_ENTRY = 1L shl 40
 
     private fun readBlock(input: InputStream, block: ByteArray): Boolean {
         var n = 0
