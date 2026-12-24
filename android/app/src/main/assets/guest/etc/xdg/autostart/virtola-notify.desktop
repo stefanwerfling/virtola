@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Virtola notifications
+Comment=Shows the desktop's notifications on the phone
+Exec=/usr/bin/python3 /usr/local/lib/virtola/notify-bridge.py
+NoDisplay=true
+X-GNOME-Autostart-Phase=Applications

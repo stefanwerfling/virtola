@@ -243,6 +243,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         super.onResume()
         clipboard.addPrimaryClipChangedListener(clipListener)
         MachineServices.askFor = { askFor(it) }
+        NotificationBridge.visibleMachine = machineId
         if (MachineServices.foregroundTypes(this) != 0) ContainerService.allowDevices(this)
         running = true
         shownAt = android.os.SystemClock.uptimeMillis()
@@ -298,6 +299,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     override fun onPause() {
         clipboard.removePrimaryClipChangedListener(clipListener)
         MachineServices.askFor = null
+        if (NotificationBridge.visibleMachine == machineId) NotificationBridge.visibleMachine = null
         running = false
         synchronized(lock) { lock.notifyAll() }
         // The render thread ends by itself; the next one waits for that.
