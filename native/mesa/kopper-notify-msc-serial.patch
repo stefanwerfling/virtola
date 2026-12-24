@@ -1,0 +1,44 @@
+--- a/src/gallium/frontends/dri/kopper.c
++++ b/src/gallium/frontends/dri/kopper.c
+@@ -656,8 +656,17 @@
+    VkXcbSurfaceCreateInfoKHR *xcb = (VkXcbSurfaceCreateInfoKHR *)&info->bos;
+    xcb_connection_t *conn = xcb->connection;
+ 
+-   xcb_void_cookie_t cookie =
+-      xcb_present_notify_msc(conn, xcb->window, 0, target_msc, divisor, remainder);
++   /* Virtola: the request's own serial tells its event apart. The sequence
++    * number did not: the event carries the last request the server read
++    * from this connection, and the WSI threads, which share it, may send
++    * one (a present of the previous frame) before the event comes, a frame
++    * later when a divisor is given. The event then went unrecognised and
++    * this waited for good; Cinnamon's start hung on a black screen with
++    * an X server without DRI3 (Xvfb). The DRI3 loader matches serials too.
++    */
++   static uint32_t last_serial;
++   uint32_t serial = p_atomic_inc_return(&last_serial);
++   xcb_present_notify_msc(conn, xcb->window, serial, target_msc, divisor, remainder);
+ 
+    xcb_generic_event_t *event;
+    int ret = 0;
+@@ -671,15 +680,16 @@
+             (xcb_present_complete_notify_event_t *) event;
+ 
+          if (ce->kind == XCB_PRESENT_COMPLETE_KIND_NOTIFY_MSC) {
+-            *ust = ce->ust;
+-            *msc = ce->msc;
+-            *sbc = ce->serial;
+-
+-            if (event->full_sequence != cookie.sequence) {
++            if (ce->serial != serial) {
+                free(event);
+                continue;
+             }
+ 
++            *ust = ce->ust;
++            *msc = ce->msc;
++            /* As before, when the serial sent was 0: swaps are not counted. */
++            *sbc = 0;
++
+             ret = 1;
+             free(event);
+             break;

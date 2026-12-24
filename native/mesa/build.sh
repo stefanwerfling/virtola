@@ -2,8 +2,9 @@
 # Builds Mesa's OpenGL side for machines (Debian arm64): Zink with GLX, EGL
 # and GBM, the same Mesa version Debian ships to machines (trixie-backports),
 # so that Virtola can fix what Debian's build gets wrong on phones without
-# waiting for Debian or Mesa: zink-readback-deadlock.patch and
-# kopper-pixmap-without-dri3.patch, see below.
+# waiting for Debian or Mesa: zink-readback-deadlock.patch,
+# kopper-pixmap-without-dri3.patch and kopper-notify-msc-serial.patch, see
+# below.
 #
 # Machines on Turnip (VIRTOLA_GPU=turnip, see GpuBridge.kt) load it through
 # LD_LIBRARY_PATH; Debian's Mesa stays installed and is used everywhere else
@@ -156,6 +157,9 @@ tar xJf mesa.tar.xz
 patch -d "$SRC" -p1 < "$OLDPWD/zink-readback-deadlock.patch"
 # Without DRI3 in the X server, a compositor's window textures stayed empty.
 patch -d "$SRC" -p1 < "$OLDPWD/kopper-pixmap-without-dri3.patch"
+# Waiting for the next picture (glXWaitForMscOML) missed its event when
+# another thread used the X connection meanwhile, and waited for good.
+patch -d "$SRC" -p1 < "$OLDPWD/kopper-notify-msc-serial.patch"
 
 FLAGS="'--target=aarch64-linux-gnu', '--sysroot=$SYSROOT'"
 cat > debian-arm64.ini <<INI
