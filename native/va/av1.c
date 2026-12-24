@@ -235,8 +235,8 @@ static void sequence_header(Av1 *a, const VADecPictureParameterBufferAV1 *p, Buf
     put_bit(&w, 1); /* enable_superres: use_superres decides */
     put_bit(&w, p->seq_info_fields.fields.enable_cdef);
     put_bit(&w, 1); /* enable_restoration: lr_type decides */
-    /* color_config, 8 bits 4:2:0 (profile 0) */
-    put_bit(&w, 0); /* high_bitdepth */
+    /* color_config, 8 or 10 bits 4:2:0 (profile 0) */
+    put_bit(&w, p->bit_depth_idx == 1); /* high_bitdepth */
     put_bit(&w, mono);
     put_bit(&w, 0); /* color_description_present_flag */
     put_bit(&w, p->seq_info_fields.fields.color_range);
@@ -970,8 +970,8 @@ int av1_frame(Av1 *a, const VADecPictureParameterBufferAV1 *p, const Av1Tile *ti
               const uint8_t *data, Av1Send send, void *opaque, const char **error) {
     begin(a, send, opaque);
     *error = NULL;
-    if (p->profile != 0 || p->bit_depth_idx != 0) {
-        *error = "only 8-bit 4:2:0 video (profile 0)";
+    if (p->profile != 0 || p->bit_depth_idx > 1) {
+        *error = "only 8-bit and 10-bit 4:2:0 video (profile 0)";
         return -1;
     }
     if (p->pic_info_fields.bits.large_scale_tile) {

@@ -8,8 +8,9 @@
  * (DRM PRIME) and show without a copy.
  *
  * Protocol, one connection per decoding context, little-endian:
- *   driver: "START <codec> <width> <height>\n" app: "OK[ <flags>]\n" or "ERR <reason>\n"
- *           (codec: vp9, av1, h264 or hevc; flags: "progressive" when the
+ *   driver: "START <codec> <width> <height> <bits>\n" app: "OK[ <flags>]\n" or "ERR <reason>\n"
+ *           (codec: vp9, av1, h264 or hevc; bits: 8 or 10, the surfaces'
+ *           samples: 8 bits (NV12) or 16 (P010, the value in the top 10); flags: "progressive" when the
  *           decoder shows interlaced H.264 wrong, which is then refused)
  *   driver: "VSRF" surface width height stride uv_offset size, with the
  *           surface's dma-buf (SCM_RIGHTS); before the first frame for it
@@ -17,8 +18,8 @@
  *           (AV1: one temporal unit), flags bit 0: it gives a picture, for
  *           surface
  *   app:    "VPIC" seq width height: the picture is in the frame's surface
- *   app:    "VOUT" seq width height size, then NV12 rows of width bytes
- *           (height rows of Y, then (height + 1) / 2 rows of UV), for
+ *   app:    "VOUT" seq width height size, then NV12 (or P010) rows of width
+ *           samples (height rows of Y, then (height + 1) / 2 rows of UV), for
  *           surfaces the app could not map
  *   app:    "VERR" size, then a message; the decoder failed
  * A picture carries the seq of its frame, which tells the surface it is for.
@@ -90,6 +91,8 @@ struct Context;
 
 typedef struct {
     int width, height, stride, uv_offset;
+    /* Bytes per sample: 1 (NV12) or 2 (P010). */
+    int bytes;
     size_t size;
     int fd;
     uint8_t *map;
@@ -104,6 +107,10 @@ typedef struct {
 typedef struct Context {
     VAProfile profile;
     int width, height;
+    /* Bytes per sample of its pictures (Surface.bytes), and the codec the
+     * app decodes them with. */
+    int bytes;
+    const char *codec;
     VASurfaceID target;
     /* The frame being put together (slice data) and whether it is shown. */
     uint8_t *frame;
@@ -207,8 +214,9 @@ static void *find(VADriverContextP ctx, int kind, VAGenericID id) { return looku
 static void *take(VADriverContextP ctx, int kind, VAGenericID id) { return lookup(ctx, kind, id, 1); }
 
 static const VAProfile profiles[] = {
-    VAProfileVP9Profile0, VAProfileAV1Profile0,
+    VAProfileVP9Profile0, VAProfileVP9Profile2, VAProfileAV1Profile0,
     VAProfileH264ConstrainedBaseline, VAProfileH264Main, VAProfileH264High, VAProfileHEVCMain,
+    VAProfileHEVCMain10,
 };
 #define PROFILE_COUNT ((int)(sizeof(profiles) / sizeof(profiles[0])))
 
@@ -216,6 +224,17 @@ static int known_profile(VAProfile profile) {
     for (int i = 0; i < PROFILE_COUNT; i++)
         if (profiles[i] == profile) return 1;
     return 0;
+}
+
+/* The picture formats of a profile: 8-bit 4:2:0, and 10-bit where the
+ * profile has it (VP9 profile 2 also has 12 bits, which is refused). */
+static unsigned int rt_formats(VAProfile profile) {
+    switch (profile) {
+    case VAProfileVP9Profile2: return VA_RT_FORMAT_YUV420_10;
+    case VAProfileAV1Profile0:
+    case VAProfileHEVCMain10: return VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10;
+    default: return VA_RT_FORMAT_YUV420;
+    }
 }
 
 static VAStatus unimplemented(void) { return VA_STATUS_ERROR_UNIMPLEMENTED; }
@@ -261,14 +280,16 @@ static void fail_context(VADriverContextP ctx, Context *c, const char *why) {
     }
 }
 
-/* Copies a picture of width x height (NV12, rows of width bytes) into s. */
+/* Copies a picture of width x height (NV12 or P010 as the surface is, rows
+ * of width samples) into s. */
 static void store_picture(Surface *s, const uint8_t *data, int width, int height) {
     int w = width < s->width ? width : s->width;
     int h = height < s->height ? height : s->height;
-    for (int y = 0; y < h; y++) memcpy(s->map + (size_t)y * s->stride, data + (size_t)y * width, w);
-    const uint8_t *uv = data + (size_t)width * height;
+    size_t row = (size_t)width * s->bytes;
+    for (int y = 0; y < h; y++) memcpy(s->map + (size_t)y * s->stride, data + y * row, (size_t)w * s->bytes);
+    const uint8_t *uv = data + row * height;
     for (int y = 0; y < (h + 1) / 2; y++)
-        memcpy(s->map + s->uv_offset + (size_t)y * s->stride, uv + (size_t)y * width, (w + 1) & ~1);
+        memcpy(s->map + s->uv_offset + (size_t)y * s->stride, uv + y * row, (size_t)((w + 1) & ~1) * s->bytes);
 }
 
 /* The surface waiting for the picture of frame seq, if any. */
@@ -309,7 +330,7 @@ static int receive(VADriverContextP ctx, Context *c, int timeout_ms) {
     }
     uint32_t seq = head[1], width = head[2], height = head[3], size = head[4];
     if (width == 0 || height == 0 || width > MAX_SIZE || height > MAX_SIZE ||
-        size != width * height + width * ((height + 1) / 2)) {
+        size != (width * height + width * ((height + 1) / 2)) * (uint32_t)c->bytes) {
         fail_context(ctx, c, "bad picture size");
         return -1;
     }
@@ -327,7 +348,7 @@ static int receive(VADriverContextP ctx, Context *c, int timeout_ms) {
         return -1;
     }
     Surface *s = picture_for(ctx, c, seq);
-    if (s) {
+    if (s && s->bytes == c->bytes) {
         store_picture(s, c->picture, width, height);
         s->pending = 0;
     }
@@ -419,15 +440,15 @@ static int send_frame(VADriverContextP ctx, Context *c, VASurfaceID picture, con
     return send_all(ctx, c, head, sizeof(head)) == 0 && send_all(ctx, c, data, size) == 0 ? 0 : -1;
 }
 
-/* The reference slot a VP9 frame (profile 0) is stored in, from its
+/* The reference slot a VP9 frame (profile 0 or 2) is stored in, from its
  * uncompressed header (VP9 specification, section 6.2), or -1 if it is
- * stored in none. */
-static int vp9_stored_slot(const uint8_t *data, size_t size) {
+ * stored in none; *profile tells which. */
+static int vp9_stored_slot(const uint8_t *data, size_t size, int *profile) {
     Reader r = { .data = data, .size = size, .raw = 1 };
     if (get(&r, 2) != 2) return -1; /* frame_marker */
-    int profile = get_bit(&r);
-    profile |= get_bit(&r) << 1;
-    if (profile != 0 || get_bit(&r)) return -1; /* show_existing_frame */
+    *profile = get_bit(&r);
+    *profile |= get_bit(&r) << 1;
+    if ((*profile != 0 && *profile != 2) || get_bit(&r)) return -1; /* show_existing_frame */
     int key = get_bit(&r) == 0;                   /* frame_type */
     int show = get_bit(&r);
     int error_resilient = get_bit(&r);
@@ -435,13 +456,19 @@ static int vp9_stored_slot(const uint8_t *data, size_t size) {
     if (!key) {
         int intra_only = show ? 0 : get_bit(&r);
         if (!error_resilient) get(&r, 2); /* reset_frame_context */
-        if (intra_only && get(&r, 24) != 0x498342) return -1; /* frame_sync_code */
+        if (intra_only) {
+            if (get(&r, 24) != 0x498342) return -1; /* frame_sync_code */
+            if (*profile == 2) {
+                get_bit(&r);                    /* ten_or_twelve_bit */
+                if (get(&r, 3) != 7) get_bit(&r); /* color_space, color_range unless sRGB */
+            }
+        }
         refresh = get(&r, 8);
     }
     return r.failed || !refresh ? -1 : __builtin_ctz(refresh);
 }
 
-static int connect_app(const char *codec, int width, int height, int *progressive_only) {
+static int connect_app(const char *codec, int width, int height, int bits, int *progressive_only) {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     struct sockaddr_un address = { .sun_family = AF_UNIX };
     strncpy(address.sun_path, SOCKET_PATH, sizeof(address.sun_path) - 1);
@@ -451,7 +478,7 @@ static int connect_app(const char *codec, int width, int height, int *progressiv
         return -1;
     }
     char line[128];
-    int n = snprintf(line, sizeof(line), "START %s %d %d\n", codec, width, height);
+    int n = snprintf(line, sizeof(line), "START %s %d %d %d\n", codec, width, height, bits);
     if (send(fd, line, n, MSG_NOSIGNAL) != n) goto fail;
     /* The answer: one line, once the decoder is open. */
     for (n = 0; n < (int)sizeof(line) - 1; n++) {
@@ -515,9 +542,9 @@ static VAStatus query_config_entrypoints(VADriverContextP ctx, VAProfile profile
     return VA_STATUS_SUCCESS;
 }
 
-static void fill_attribute(VAConfigAttrib *attrib) {
+static void fill_attribute(VAProfile profile, VAConfigAttrib *attrib) {
     switch (attrib->type) {
-    case VAConfigAttribRTFormat: attrib->value = VA_RT_FORMAT_YUV420; break;
+    case VAConfigAttribRTFormat: attrib->value = rt_formats(profile); break;
     case VAConfigAttribDecSliceMode: attrib->value = VA_DEC_SLICE_MODE_NORMAL; break;
     case VAConfigAttribMaxPictureWidth:
     case VAConfigAttribMaxPictureHeight: attrib->value = MAX_SIZE; break;
@@ -530,7 +557,7 @@ static VAStatus get_config_attributes(VADriverContextP ctx, VAProfile profile,
     (void)ctx;
     if (!known_profile(profile)) return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
     if (entrypoint != VAEntrypointVLD) return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
-    for (int i = 0; i < count; i++) fill_attribute(&list[i]);
+    for (int i = 0; i < count; i++) fill_attribute(profile, &list[i]);
     return VA_STATUS_SUCCESS;
 }
 
@@ -539,7 +566,7 @@ static VAStatus create_config(VADriverContextP ctx, VAProfile profile, VAEntrypo
     if (!known_profile(profile)) return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
     if (entrypoint != VAEntrypointVLD) return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
     for (int i = 0; i < count; i++)
-        if (list[i].type == VAConfigAttribRTFormat && !(list[i].value & VA_RT_FORMAT_YUV420))
+        if (list[i].type == VAConfigAttribRTFormat && !(list[i].value & rt_formats(profile)))
             return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
     Config *config = calloc(1, sizeof(*config));
     if (!config) return VA_STATUS_ERROR_ALLOCATION_FAILED;
@@ -564,7 +591,7 @@ static VAStatus query_config_attributes(VADriverContextP ctx, VAConfigID id, VAP
     *profile = config->profile;
     *entrypoint = config->entrypoint;
     list[0].type = VAConfigAttribRTFormat;
-    list[0].value = VA_RT_FORMAT_YUV420;
+    list[0].value = rt_formats(config->profile);
     *count = 1;
     return VA_STATUS_SUCCESS;
 }
@@ -578,14 +605,15 @@ static void free_surface(Surface *surface) {
     free(surface);
 }
 
-static Surface *new_surface(VADriverContextP ctx, int width, int height) {
+static Surface *new_surface(VADriverContextP ctx, int width, int height, int bytes) {
     struct dma_heap_allocation_data alloc = { .fd_flags = O_RDWR | O_CLOEXEC };
     Surface *surface = calloc(1, sizeof(*surface));
     if (!surface) return NULL;
     surface->fd = -1;
     surface->width = width;
     surface->height = height;
-    surface->stride = (width + PITCH_ALIGN - 1) & ~(PITCH_ALIGN - 1);
+    surface->bytes = bytes;
+    surface->stride = (width * bytes + PITCH_ALIGN - 1) & ~(PITCH_ALIGN - 1);
     surface->uv_offset = surface->stride * ((height + 31) & ~31);
     surface->size = ((size_t)surface->uv_offset + (size_t)surface->stride * ((height + 1) / 2) + 4095) &
                     ~(size_t)4095;
@@ -607,9 +635,16 @@ static Surface *new_surface(VADriverContextP ctx, int width, int height) {
         free_surface(surface);
         return NULL;
     }
-    /* Black: Y 16, U and V 128. */
-    memset(surface->map, 16, surface->uv_offset);
-    memset(surface->map + surface->uv_offset, 128, surface->size - surface->uv_offset);
+    /* Black: Y 16, U and V 128 (in P010, the top bits of each sample). */
+    if (bytes == 1) {
+        memset(surface->map, 16, surface->uv_offset);
+        memset(surface->map + surface->uv_offset, 128, surface->size - surface->uv_offset);
+    } else {
+        uint16_t *p = (uint16_t *)surface->map;
+        size_t luma = surface->uv_offset / 2, all = surface->size / 2;
+        for (size_t i = 0; i < luma; i++) p[i] = 16 << 8;
+        for (size_t i = luma; i < all; i++) p[i] = 128 << 8;
+    }
     return surface;
 }
 
@@ -621,15 +656,17 @@ static VAStatus destroy_surfaces(VADriverContextP ctx, VASurfaceID *list, int co
 static VAStatus create_surfaces2(VADriverContextP ctx, unsigned int format, unsigned int width,
                                  unsigned int height, VASurfaceID *list, unsigned int count,
                                  VASurfaceAttrib *attribs, unsigned int attrib_count) {
-    if (!(format & VA_RT_FORMAT_YUV420)) return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+    int bytes = format & VA_RT_FORMAT_YUV420 ? 1 : format & VA_RT_FORMAT_YUV420_10 ? 2 : 0;
+    for (unsigned int i = 0; i < attrib_count; i++) {
+        if (attribs[i].type != VASurfaceAttribPixelFormat) continue;
+        int fourcc = attribs[i].value.value.i;
+        bytes = fourcc == VA_FOURCC_NV12 ? 1 : fourcc == VA_FOURCC_P010 ? 2 : 0;
+    }
+    if (!bytes) return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
     if (width == 0 || height == 0 || width > MAX_SIZE || height > MAX_SIZE)
         return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
-    for (unsigned int i = 0; i < attrib_count; i++)
-        if (attribs[i].type == VASurfaceAttribPixelFormat &&
-            attribs[i].value.value.i != VA_FOURCC_NV12)
-            return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
     for (unsigned int i = 0; i < count; i++) {
-        Surface *surface = new_surface(ctx, width, height);
+        Surface *surface = new_surface(ctx, width, height, bytes);
         list[i] = surface ? add(ctx, SURFACE, surface) : VA_INVALID_ID;
         if (list[i] == VA_INVALID_ID) {
             free_surface(surface);
@@ -637,7 +674,7 @@ static VAStatus create_surfaces2(VADriverContextP ctx, unsigned int format, unsi
             return VA_STATUS_ERROR_ALLOCATION_FAILED;
         }
     }
-    debug("CreateSurfaces %ux%u x%u", width, height, count);
+    debug("CreateSurfaces %ux%u x%u (%d bits)", width, height, count, bytes == 2 ? 10 : 8);
     return VA_STATUS_SUCCESS;
 }
 
@@ -648,10 +685,14 @@ static VAStatus create_surfaces(VADriverContextP ctx, int width, int height, int
 
 static VAStatus query_surface_attributes(VADriverContextP ctx, VAConfigID id,
                                          VASurfaceAttrib *list, unsigned int *count) {
-    if (!find(ctx, CONFIG, id)) return VA_STATUS_ERROR_INVALID_CONFIG;
+    Config *config = find(ctx, CONFIG, id);
+    if (!config) return VA_STATUS_ERROR_INVALID_CONFIG;
+    unsigned int formats = rt_formats(config->profile);
     VASurfaceAttrib attribs[] = {
         { VASurfaceAttribPixelFormat, VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE,
-          { VAGenericValueTypeInteger, { .i = VA_FOURCC_NV12 } } },
+          { VAGenericValueTypeInteger, { .i = formats & VA_RT_FORMAT_YUV420 ? VA_FOURCC_NV12 : VA_FOURCC_P010 } } },
+        { VASurfaceAttribPixelFormat, VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE,
+          { VAGenericValueTypeInteger, { .i = VA_FOURCC_P010 } } },
         { VASurfaceAttribMemoryType, VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE,
           { VAGenericValueTypeInteger,
             { .i = VA_SURFACE_ATTRIB_MEM_TYPE_VA | VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 } } },
@@ -661,6 +702,11 @@ static VAStatus query_surface_attributes(VADriverContextP ctx, VAConfigID id,
         { VASurfaceAttribMaxHeight, VA_SURFACE_ATTRIB_GETTABLE, { VAGenericValueTypeInteger, { .i = MAX_SIZE } } },
     };
     unsigned int n = sizeof(attribs) / sizeof(attribs[0]);
+    /* The second pixel format only where there are both. */
+    if (formats != (VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10)) {
+        memmove(&attribs[1], &attribs[2], sizeof(attribs) - 2 * sizeof(attribs[0]));
+        n--;
+    }
     if (!list) {
         *count = n;
         return VA_STATUS_SUCCESS;
@@ -669,7 +715,7 @@ static VAStatus query_surface_attributes(VADriverContextP ctx, VAConfigID id,
         *count = n;
         return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
     }
-    memcpy(list, attribs, sizeof(attribs));
+    memcpy(list, attribs, n * sizeof(attribs[0]));
     *count = n;
     return VA_STATUS_SUCCESS;
 }
@@ -700,7 +746,8 @@ static VAStatus export_surface_handle(VADriverContextP ctx, VASurfaceID id, uint
     if (mem_type != VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2) return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
     VADRMPRIMESurfaceDescriptor *d = descriptor;
     memset(d, 0, sizeof(*d));
-    d->fourcc = VA_FOURCC_NV12;
+    int p010 = surface->bytes == 2;
+    d->fourcc = p010 ? VA_FOURCC_P010 : VA_FOURCC_NV12;
     d->width = surface->width;
     d->height = surface->height;
     d->num_objects = 1;
@@ -710,12 +757,14 @@ static VAStatus export_surface_handle(VADriverContextP ctx, VASurfaceID id, uint
     d->objects[0].drm_format_modifier = DRM_FORMAT_MOD_LINEAR;
     if (flags & VA_EXPORT_SURFACE_SEPARATE_LAYERS) {
         d->num_layers = 2;
-        d->layers[0] = (typeof(d->layers[0])){ DRM_FORMAT_R8, 1, { 0 }, { 0 }, { surface->stride } };
-        d->layers[1] = (typeof(d->layers[1])){ DRM_FORMAT_GR88, 1, { 0 }, { surface->uv_offset },
+        d->layers[0] = (typeof(d->layers[0])){ p010 ? DRM_FORMAT_R16 : DRM_FORMAT_R8, 1, { 0 }, { 0 },
+                                               { surface->stride } };
+        d->layers[1] = (typeof(d->layers[1])){ p010 ? DRM_FORMAT_GR1616 : DRM_FORMAT_GR88, 1, { 0 },
+                                               { surface->uv_offset },
                                                { surface->stride } };
     } else {
         d->num_layers = 1;
-        d->layers[0] = (typeof(d->layers[0])){ DRM_FORMAT_NV12, 2, { 0, 0 },
+        d->layers[0] = (typeof(d->layers[0])){ p010 ? DRM_FORMAT_P010 : DRM_FORMAT_NV12, 2, { 0, 0 },
                                                { 0, surface->uv_offset },
                                                { surface->stride, surface->stride } };
     }
@@ -759,28 +808,45 @@ static void free_context(VADriverContextP ctx, Context *c) {
     free(c);
 }
 
+/* Connects context c to the app, for pictures of c->bytes; a new serial,
+ * so that surfaces are shared again. 0 if it is connected. */
+static int connect_context(Context *c) {
+    static uint32_t serials;
+    c->serial = __atomic_add_fetch(&serials, 1, __ATOMIC_RELAXED);
+    int progressive_only = 0;
+    c->fd = connect_app(c->codec, c->width, c->height, c->bytes == 2 ? 10 : 8, &progressive_only);
+    if (c->h264) h264_progressive_only(c->h264, progressive_only);
+    c->failed = c->fd < 0;
+    return c->fd < 0 ? -1 : 0;
+}
+
 static VAStatus create_context(VADriverContextP ctx, VAConfigID config_id, int width, int height,
                                int flag, VASurfaceID *targets, int count, VAContextID *id) {
-    (void)flag; (void)targets; (void)count;
+    (void)flag;
     Config *config = find(ctx, CONFIG, config_id);
     if (!config) return VA_STATUS_ERROR_INVALID_CONFIG;
     Context *c = calloc(1, sizeof(*c));
     if (!c) return VA_STATUS_ERROR_ALLOCATION_FAILED;
     pthread_mutex_init(&c->io, NULL);
+    c->fd = -1;
     c->profile = config->profile;
     c->width = width;
     c->height = height;
     c->target = VA_INVALID_ID;
     for (int i = 0; i < IN_FLIGHT; i++) c->in_flight[i].surface = VA_INVALID_ID;
     c->slice_parameters = VA_INVALID_ID;
+    /* The depth of the pictures: that of the surfaces they go to, if the
+     * program names them, else what the profile has. */
+    Surface *first = count > 0 && targets ? find(ctx, SURFACE, targets[0]) : NULL;
+    c->bytes = first ? first->bytes : rt_formats(config->profile) & VA_RT_FORMAT_YUV420 ? 1 : 2;
     const char *codec = "vp9";
     if (config->profile == VAProfileAV1Profile0) {
         codec = "av1";
         c->av1 = av1_new(width, height);
-    } else if (config->profile == VAProfileHEVCMain) {
+    } else if (config->profile == VAProfileHEVCMain || config->profile == VAProfileHEVCMain10) {
         codec = "hevc";
         c->hevc = hevc_new();
-    } else if (config->profile != VAProfileVP9Profile0) {
+    } else if (config->profile != VAProfileVP9Profile0 && config->profile != VAProfileVP9Profile2) {
         codec = "h264";
         c->h264 = h264_new();
     }
@@ -788,18 +854,14 @@ static VAStatus create_context(VADriverContextP ctx, VAConfigID config_id, int w
         free_context(ctx, c);
         return VA_STATUS_ERROR_ALLOCATION_FAILED;
     }
-    static uint32_t serials;
-    c->serial = __atomic_add_fetch(&serials, 1, __ATOMIC_RELAXED);
-    int progressive_only = 0;
-    c->fd = connect_app(codec, width, height, &progressive_only);
-    if (c->h264) h264_progressive_only(c->h264, progressive_only);
-    if (c->fd < 0) {
+    c->codec = codec;
+    if (connect_context(c) != 0) {
         /* The program then decodes some other way. */
         free_context(ctx, c);
         return VA_STATUS_ERROR_OPERATION_FAILED;
     }
     *id = add(ctx, CONTEXT, c);
-    debug("CreateContext %dx%d -> %#x", width, height, *id);
+    debug("CreateContext %dx%d (%d bits) -> %#x", width, height, c->bytes == 2 ? 10 : 8, *id);
     if (*id == VA_INVALID_ID) {
         free_context(ctx, c);
         return VA_STATUS_ERROR_ALLOCATION_FAILED;
@@ -817,7 +879,21 @@ static VAStatus destroy_context(VADriverContextP ctx, VAContextID id) {
 static VAStatus begin_picture(VADriverContextP ctx, VAContextID id, VASurfaceID target) {
     Context *context = find(ctx, CONTEXT, id);
     if (!context) return VA_STATUS_ERROR_INVALID_CONTEXT;
-    if (!find(ctx, SURFACE, target)) return VA_STATUS_ERROR_INVALID_SURFACE;
+    Surface *s = find(ctx, SURFACE, target);
+    if (!s) return VA_STATUS_ERROR_INVALID_SURFACE;
+    if (s->bytes != context->bytes) {
+        /* Pictures of another depth than the context was made for (the
+         * program named no surfaces then): the app decodes them anew. */
+        pthread_mutex_lock(&context->io);
+        fail_context(ctx, context, NULL);
+        close(context->fd);
+        context->fd = -1;
+        context->bytes = s->bytes;
+        int failed = connect_context(context);
+        pthread_mutex_unlock(&context->io);
+        debug("context %#x now %d bits%s", id, s->bytes == 2 ? 10 : 8, failed ? ": no decoder" : "");
+        if (failed) return VA_STATUS_ERROR_OPERATION_FAILED;
+    }
     context->target = target;
     context->frame_size = 0;
     context->shown = 1;
@@ -1052,9 +1128,11 @@ static VAStatus end_picture(VADriverContextP ctx, VAContextID id) {
         }
         ok = send_frame(ctx, c, c->shown ? target : VA_INVALID_ID, c->frame, c->frame_size) == 0;
         /* A hidden frame: shown at once, its picture into its surface. */
-        int slot = ok && !c->shown ? vp9_stored_slot(c->frame, c->frame_size) : -1;
+        int profile = 0;
+        int slot = ok && !c->shown ? vp9_stored_slot(c->frame, c->frame_size, &profile) : -1;
         if (slot >= 0) {
-            const uint8_t show_existing = 0x88 | slot; /* marker 2, profile 0, slot */
+            /* frame_marker 2, profile (low bit, high bit), show_existing_frame, slot */
+            const uint8_t show_existing = 0x80 | (profile & 1) << 5 | (profile >> 1) << 4 | 0x08 | slot;
             ok = send_frame(ctx, c, target, &show_existing, 1) == 0;
         }
     }
@@ -1130,18 +1208,20 @@ static VAStatus buffer_info(VADriverContextP ctx, VABufferID id, VABufferType *t
     return VA_STATUS_SUCCESS;
 }
 
-/* Images (NV12, for programs that read frames back) */
+/* Images (NV12 or P010, for programs that read frames back) */
 
 static const VAImageFormat nv12 = { VA_FOURCC_NV12, VA_LSB_FIRST, 12, 0, 0, 0, 0, 0, { 0 } };
+static const VAImageFormat p010 = { VA_FOURCC_P010, VA_LSB_FIRST, 24, 0, 0, 0, 0, 0, { 0 } };
 
 static VAStatus query_image_formats(VADriverContextP ctx, VAImageFormat *list, int *count) {
     (void)ctx;
     list[0] = nv12;
-    *count = 1;
+    list[1] = p010;
+    *count = 2;
     return VA_STATUS_SUCCESS;
 }
 
-static VAStatus new_image(VADriverContextP ctx, int width, int height, uint8_t *data,
+static VAStatus new_image(VADriverContextP ctx, int width, int height, int bytes, uint8_t *data,
                           size_t size, int stride, int uv_offset, VAImage *out) {
     Image *image = calloc(1, sizeof(*image));
     Buffer *buffer = calloc(1, sizeof(*buffer));
@@ -1153,7 +1233,7 @@ static VAStatus new_image(VADriverContextP ctx, int width, int height, uint8_t *
     buffer->owned = !data;
     if (!buffer->data) goto fail;
     VAImage *i = &image->image;
-    i->format = nv12;
+    i->format = bytes == 2 ? p010 : nv12;
     i->width = width;
     i->height = height;
     i->data_size = size;
@@ -1175,18 +1255,19 @@ fail:
 
 static VAStatus create_image(VADriverContextP ctx, VAImageFormat *format, int width, int height,
                              VAImage *out) {
-    if (format->fourcc != VA_FOURCC_NV12) return VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
-    int stride = (width + PITCH_ALIGN - 1) & ~(PITCH_ALIGN - 1);
+    int bytes = format->fourcc == VA_FOURCC_NV12 ? 1 : format->fourcc == VA_FOURCC_P010 ? 2 : 0;
+    if (!bytes) return VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
+    int stride = (width * bytes + PITCH_ALIGN - 1) & ~(PITCH_ALIGN - 1);
     int uv_offset = stride * height;
-    return new_image(ctx, width, height, NULL, (size_t)uv_offset + (size_t)stride * ((height + 1) / 2),
-                     stride, uv_offset, out);
+    return new_image(ctx, width, height, bytes, NULL,
+                     (size_t)uv_offset + (size_t)stride * ((height + 1) / 2), stride, uv_offset, out);
 }
 
 static VAStatus derive_image(VADriverContextP ctx, VASurfaceID id, VAImage *out) {
     Surface *s = find(ctx, SURFACE, id);
     if (!s) return VA_STATUS_ERROR_INVALID_SURFACE;
     await_picture(ctx, id, s);
-    return new_image(ctx, s->width, s->height, s->map, s->size, s->stride, s->uv_offset, out);
+    return new_image(ctx, s->width, s->height, s->bytes, s->map, s->size, s->stride, s->uv_offset, out);
 }
 
 static VAStatus destroy_image(VADriverContextP ctx, VAImageID id) {
@@ -1198,13 +1279,15 @@ static VAStatus destroy_image(VADriverContextP ctx, VAImageID id) {
 }
 
 static void copy_planes(uint8_t *dst, int dst_stride, int dst_uv, const uint8_t *src,
-                        int src_stride, int src_uv, int width, int height) {
+                        int src_stride, int src_uv, int width, int height, int bytes) {
     for (int y = 0; y < height; y++)
-        memcpy(dst + (size_t)y * dst_stride, src + (size_t)y * src_stride, width);
+        memcpy(dst + (size_t)y * dst_stride, src + (size_t)y * src_stride, (size_t)width * bytes);
     for (int y = 0; y < (height + 1) / 2; y++)
         memcpy(dst + dst_uv + (size_t)y * dst_stride, src + src_uv + (size_t)y * src_stride,
-               (width + 1) & ~1);
+               (size_t)((width + 1) & ~1) * bytes);
 }
+
+static int image_bytes(const VAImage *image) { return image->format.fourcc == VA_FOURCC_P010 ? 2 : 1; }
 
 static VAStatus get_image(VADriverContextP ctx, VASurfaceID surface_id, int x, int y,
                           unsigned int width, unsigned int height, VAImageID image_id) {
@@ -1217,8 +1300,9 @@ static VAStatus get_image(VADriverContextP ctx, VASurfaceID surface_id, int x, i
     if (x || y || width > (unsigned)s->width || height > (unsigned)s->height ||
         width > image->image.width || height > image->image.height)
         return VA_STATUS_ERROR_INVALID_PARAMETER;
+    if (image_bytes(&image->image) != s->bytes) return VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
     copy_planes(buffer->data, image->image.pitches[0], image->image.offsets[1], s->map, s->stride,
-                s->uv_offset, width, height);
+                s->uv_offset, width, height, s->bytes);
     return VA_STATUS_SUCCESS;
 }
 
@@ -1234,8 +1318,9 @@ static VAStatus put_image(VADriverContextP ctx, VASurfaceID surface_id, VAImageI
         dest_width > (unsigned)s->width || dest_height > (unsigned)s->height ||
         src_width > image->image.width || src_height > image->image.height)
         return VA_STATUS_ERROR_INVALID_PARAMETER;
+    if (image_bytes(&image->image) != s->bytes) return VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
     copy_planes(s->map, s->stride, s->uv_offset, buffer->data, image->image.pitches[0],
-                image->image.offsets[1], dest_width, dest_height);
+                image->image.offsets[1], dest_width, dest_height, s->bytes);
     return VA_STATUS_SUCCESS;
 }
 
@@ -1287,7 +1372,7 @@ EXPORT VAStatus __vaDriverInit_1_22(VADriverContextP ctx) {
     ctx->max_profiles = PROFILE_COUNT;
     ctx->max_entrypoints = 1;
     ctx->max_attributes = 8;
-    ctx->max_image_formats = 1;
+    ctx->max_image_formats = 2;
     ctx->max_subpic_formats = 1;
     ctx->max_display_attributes = 1;
     ctx->str_vendor = "Virtola VA-API (Android MediaCodec) 0.1";

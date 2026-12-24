@@ -13,8 +13,8 @@
  *   written again with their reference pictures spelled out, as the
  *   picture parameters list them (which pictures stay, which the picture
  *   uses). The rest of the header, and the slice data, stay as they are.
- * - Profile, level, sub-layers and parameter set numbers: Main profile at
- *   the lowest level that fits, room for every temporal sub-layer, and
+ * - Profile, level, sub-layers and parameter set numbers: Main or Main 10
+ *   profile (by bit depth) at the lowest level that fits, room for every temporal sub-layer, and
  *   every PPS a slice names written under its number.
  * - The scaling lists come as they apply, so they are written into the
  *   PPS, all of them.
@@ -62,8 +62,13 @@ static int level_for(uint32_t luma_samples, int dpb) {
 static void profile_tier_level(Bits *w, const VAPictureParameterBufferHEVC *p) {
     put(w, 2, 0); /* general_profile_space */
     put_bit(w, 0); /* general_tier_flag */
-    put(w, 5, 1); /* general_profile_idc: Main */
-    put(w, 32, 0x60000000); /* general_profile_compatibility_flags: Main, Main 10 */
+    if (p->bit_depth_luma_minus8) {
+        put(w, 5, 2);           /* general_profile_idc: Main 10 */
+        put(w, 32, 0x20000000); /* general_profile_compatibility_flags: Main 10 */
+    } else {
+        put(w, 5, 1);           /* general_profile_idc: Main */
+        put(w, 32, 0x60000000); /* general_profile_compatibility_flags: Main, Main 10 */
+    }
     put_bit(w, 1);  /* general_progressive_source_flag */
     put_bit(w, 0);  /* general_interlaced_source_flag */
     put_bit(w, 0);  /* general_non_packed_constraint_flag */
@@ -472,8 +477,9 @@ int hevc_picture(Hevc *h, const VAPictureParameterBufferHEVC *p, const VAIQMatri
                  const HevcSlice *slices, int count, const uint8_t *data, const uint8_t **unit, size_t *size,
                  const char **error) {
     *error = NULL;
-    if (p->pic_fields.bits.chroma_format_idc != 1 || p->bit_depth_luma_minus8 || p->bit_depth_chroma_minus8) {
-        *error = "only 8-bit 4:2:0 video (Main profile)";
+    if (p->pic_fields.bits.chroma_format_idc != 1 || (p->bit_depth_luma_minus8 != 0 && p->bit_depth_luma_minus8 != 2) ||
+        p->bit_depth_chroma_minus8 != p->bit_depth_luma_minus8) {
+        *error = "only 8-bit and 10-bit 4:2:0 video (Main and Main 10 profiles)";
         return -1;
     }
     h->unit.size = 0;

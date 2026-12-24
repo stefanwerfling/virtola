@@ -31,13 +31,15 @@ static void sync_buffer(int fd, uint64_t flags) {
 
 /*
  * Copies width x height pixels at (left, top) of a YUV 4:2:0 picture
- * (MediaCodec's image planes) into an NV12 surface of surface_width x
- * surface_height, cut to fit. False if the planes are not what they say.
+ * (MediaCodec's image planes, samples of bytes bytes) into an NV12 surface
+ * (P010 with bytes 2) of surface_width x surface_height, cut to fit. False
+ * if the planes are not what they say.
  */
 JNIEXPORT jboolean JNICALL FN(copyPicture)(JNIEnv *env, jclass cls, jint fd, jlong address, jint stride,
                                            jint uv_offset, jint surface_width, jint surface_height,
                                            jobject jy, jint y_stride, jobject ju, jobject jv, jint uv_stride,
-                                           jint uv_pixel_stride, jint left, jint top, jint width, jint height) {
+                                           jint uv_pixel_stride, jint left, jint top, jint width, jint height,
+                                           jint bytes) {
     (void)cls;
     const uint8_t *y = (*env)->GetDirectBufferAddress(env, jy);
     const uint8_t *u = (*env)->GetDirectBufferAddress(env, ju);
@@ -45,31 +47,31 @@ JNIEXPORT jboolean JNICALL FN(copyPicture)(JNIEnv *env, jclass cls, jint fd, jlo
     jlong y_size = (*env)->GetDirectBufferCapacity(env, jy);
     jlong u_size = (*env)->GetDirectBufferCapacity(env, ju);
     jlong v_size = (*env)->GetDirectBufferCapacity(env, jv);
-    if (!y || !u || !v || left < 0 || top < 0 || (left | top) & 1) return JNI_FALSE;
+    if (!y || !u || !v || left < 0 || top < 0 || (left | top) & 1 || (bytes != 1 && bytes != 2)) return JNI_FALSE;
     int w = width < surface_width ? width : surface_width;
     int h = height < surface_height ? height : surface_height;
     int cw = (w + 1) / 2, ch = (h + 1) / 2;
     if (w <= 0 || h <= 0) return JNI_FALSE;
-    if ((jlong)(top + h - 1) * y_stride + left + w > y_size) return JNI_FALSE;
-    jlong last = (jlong)(top / 2 + ch - 1) * uv_stride + (jlong)(left / 2 + cw - 1) * uv_pixel_stride + 1;
+    if ((jlong)(top + h - 1) * y_stride + (jlong)(left + w) * bytes > y_size) return JNI_FALSE;
+    jlong last = (jlong)(top / 2 + ch - 1) * uv_stride + (jlong)(left / 2 + cw - 1) * uv_pixel_stride + bytes;
     if (last > u_size || last > v_size) return JNI_FALSE;
-    /* Semi-planar U first (NV12), as hardware decoders give it: V is U
-     * one byte on, so rows of U cover the pairs. */
-    int nv12 = uv_pixel_stride == 2 && v == u + 1;
+    /* Semi-planar U first (NV12, P010), as hardware decoders give it: V is
+     * U one sample on, so rows of U cover the pairs. */
+    int semi_planar = uv_pixel_stride == 2 * bytes && v == u + bytes;
 
     uint8_t *dst = (uint8_t *)(uintptr_t)address;
     sync_buffer(fd, DMA_BUF_SYNC_START);
     for (int r = 0; r < h; r++)
-        memcpy(dst + (size_t)r * stride, y + (size_t)(top + r) * y_stride + left, w);
+        memcpy(dst + (size_t)r * stride, y + (size_t)(top + r) * y_stride + (size_t)left * bytes, (size_t)w * bytes);
     for (int r = 0; r < ch; r++) {
         uint8_t *o = dst + uv_offset + (size_t)r * stride;
         size_t at = (size_t)(top / 2 + r) * uv_stride + (size_t)(left / 2) * uv_pixel_stride;
-        if (nv12) {
-            memcpy(o, u + at, 2 * cw);
+        if (semi_planar) {
+            memcpy(o, u + at, (size_t)2 * cw * bytes);
         } else {
             for (int c = 0; c < cw; c++) {
-                o[2 * c] = u[at + (size_t)c * uv_pixel_stride];
-                o[2 * c + 1] = v[at + (size_t)c * uv_pixel_stride];
+                memcpy(o + (size_t)2 * c * bytes, u + at + (size_t)c * uv_pixel_stride, bytes);
+                memcpy(o + (size_t)(2 * c + 1) * bytes, v + at + (size_t)c * uv_pixel_stride, bytes);
             }
         }
     }
