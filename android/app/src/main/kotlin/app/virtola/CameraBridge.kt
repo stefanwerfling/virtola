@@ -34,6 +34,9 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * Lends the phone's cameras to a machine. libvirtola-camera.so in the machine
@@ -53,7 +56,17 @@ object CameraBridge : MachineServiceType {
         private var server: Closeable? = null
 
         override fun started() {
-            server = start(machine.context, machine.id, machine.rootfs)
+            val part = machine.report.part(id)
+            part.change {
+                backend = "camera2"
+                val cameras = runCatching { cameras(machine.context) }.getOrElse { JSONArray() }
+                measured.put("cameras", cameras)
+                measured.put("permission", hasPermission(machine.context))
+                fallback = if (cameras.length() == 0) "no front or back camera" else null
+                listOf("sessions", "refused", "failed", "frames").forEach { runtime.put(it, 0) }
+                runtime.put("recent", JSONArray())
+            }
+            server = start(machine.context, machine.id, machine.rootfs, part)
         }
 
         override fun close() {
@@ -73,8 +86,37 @@ object CameraBridge : MachineServiceType {
 
     private fun hasPermission(context: Context) = MachineServices.hasPermission(context, permission)
 
+    /** The cameras the machine gets (/dev/video0 front, /dev/video1 back) and what they deliver. */
+    private fun cameras(context: Context): JSONArray {
+        val manager = context.getSystemService(CameraManager::class.java)
+        val list = JSONArray()
+        for ((facing, name) in listOf(
+            CameraCharacteristics.LENS_FACING_FRONT to "front",
+            CameraCharacteristics.LENS_FACING_BACK to "back",
+        )) {
+            val id = manager.cameraIdList.firstOrNull {
+                manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == facing
+            } ?: continue
+            val chars = manager.getCameraCharacteristics(id)
+            val sizes = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                ?.getOutputSizes(ImageFormat.YUV_420_888).orEmpty()
+                .sortedByDescending { it.width * it.height }
+            val rates = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                .orEmpty().map { it.upper }.distinct().sorted()
+            list.put(
+                JSONObject()
+                    .put("facing", name)
+                    .put("device", if (name == "front") "/dev/video0" else "/dev/video1")
+                    .put("sensor_orientation", chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0)
+                    .put("sizes", JSONArray(sizes.map { "${it.width}x${it.height}" }))
+                    .put("fps", JSONArray(rates)),
+            )
+        }
+        return list
+    }
+
     /** Serves camera requests from the machine until the result is closed. */
-    fun start(context: Context, machineId: String, rootfs: File): Closeable {
+    fun start(context: Context, machineId: String, rootfs: File, part: HardwareReport.Part): Closeable {
         val app = context.applicationContext
         val file = File(rootfs, SOCKET)
         file.delete()
@@ -85,7 +127,7 @@ object CameraBridge : MachineServiceType {
         Thread {
             while (open.get()) {
                 val client = runCatching { server.accept() }.getOrNull() ?: break
-                Thread { serve(app, client) }.apply { name = "camera-client"; isDaemon = true }.start()
+                Thread { serve(app, client, part) }.apply { name = "camera-client"; isDaemon = true }.start()
             }
         }.apply { name = "camera-$machineId"; isDaemon = true }.start()
         return Closeable {
@@ -97,19 +139,55 @@ object CameraBridge : MachineServiceType {
         }
     }
 
-    private fun serve(context: Context, client: LocalSocket) {
+    private fun serve(context: Context, client: LocalSocket, part: HardwareReport.Part) {
+        // What became of the request, for the report.
+        val session = Session()
         // The machine may hang up at any point (a program giving up while
         // the user is asked for the camera); that must not end the app.
-        runCatching { client.use { serveRequest(context, it) } }
-            .onFailure { Log.d(TAG, "Camera client ended: ${it.message}") }
+        runCatching { client.use { serveRequest(context, it, session) } }
+            .onFailure {
+                Log.d(TAG, "Camera client ended: ${it.message}")
+                if (session.result == null) session.result = "hung up"
+            }
+        session.report(part)
     }
 
-    private fun serveRequest(context: Context, client: LocalSocket) {
+    /** One request from the machine, as the report shows it. */
+    private class Session {
+        var facing = ""
+        var size = ""
+        var fps = 0
+        /** "streamed", "refused" (permission), "failed" or "hung up"; null while open. */
+        var result: String? = null
+        var reason: String? = null
+        val frames = AtomicLong()
+        private val begun = System.currentTimeMillis()
+
+        fun report(part: HardwareReport.Part) = part.change {
+            when (result) {
+                "streamed" -> count("sessions")
+                "refused" -> count("refused")
+                "failed", "bad request" -> count("failed")
+            }
+            count("frames", frames.get())
+            recent(
+                JSONObject()
+                    .put("facing", facing).put("size", size).put("fps", fps)
+                    .put("result", result ?: "ended")
+                    .put("reason", reason ?: JSONObject.NULL)
+                    .put("frames", frames.get())
+                    .put("seconds", (System.currentTimeMillis() - begun) / 1000),
+            )
+        }
+    }
+
+    private fun serveRequest(context: Context, client: LocalSocket, session: Session) {
         val input = client.inputStream
         val out = client.outputStream
         val requested = System.currentTimeMillis()
         val request = readLine(input)?.split(' ')
         if (request == null || request.size != 5 || request[0] != "START") {
+            session.result = "bad request"
             out.write("ERR bad request\n".toByteArray())
             return
         }
@@ -121,14 +199,20 @@ object CameraBridge : MachineServiceType {
         val width = request[2].toIntOrNull() ?: 0
         val height = request[3].toIntOrNull() ?: 0
         val fps = request[4].toIntOrNull() ?: 30
+        session.facing = request[1]
+        session.size = "${width}x$height"
+        session.fps = fps
 
         if (!awaitPermission(context)) {
+            session.result = "refused"
             out.write("ERR Virtola may not use the camera\n".toByteArray())
             return
         }
-        val stream = runCatching { CameraStream(context, facing, width, height, fps, out) }
+        val stream = runCatching { CameraStream(context, facing, width, height, fps, out, session.frames) }
             .getOrElse {
                 Log.w(TAG, "Cannot start camera", it)
+                session.result = "failed"
+                session.reason = it.message ?: "camera unavailable"
                 out.write("ERR ${it.message ?: "camera unavailable"}\n".toByteArray())
                 return
             }
@@ -139,15 +223,22 @@ object CameraBridge : MachineServiceType {
             // permission included; opening gets what is left of that.
             val left = GUEST_WAIT_MS - 1000 - (System.currentTimeMillis() - requested)
             stream.start(left.coerceIn(1000, OPEN_TIMEOUT_MS))?.let { problem ->
+                session.result = "failed"
+                session.reason = problem
                 out.write("ERR $problem\n".toByteArray())
                 return
             }
+            session.result = "streamed"
             // The machine ends streaming by closing the connection.
             val buf = ByteArray(64)
             try {
                 while (input.read(buf) >= 0 && !stream.failed) Unit
             } catch (_: java.io.IOException) {
                 // Connection closed.
+            }
+            if (stream.failed && session.frames.get() == 0L) {
+                session.result = "failed"
+                session.reason = "the camera stopped before the first frame"
             }
         }
     }
@@ -186,6 +277,7 @@ object CameraBridge : MachineServiceType {
         private val height: Int,
         fps: Int,
         private val out: OutputStream,
+        private val frames: AtomicLong,
     ) : Closeable {
         private val manager = context.getSystemService(CameraManager::class.java)
         private val thread = HandlerThread("camera-frames").apply { start() }
@@ -338,7 +430,7 @@ object CameraBridge : MachineServiceType {
                     }
                 }
             }
-            runCatching { out.write(frame) }.onFailure { failed = true }
+            runCatching { out.write(frame) }.onSuccess { frames.incrementAndGet() }.onFailure { failed = true }
         }
 
         override fun close() {

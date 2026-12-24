@@ -3,6 +3,8 @@ package app.virtola
 import android.Manifest
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
@@ -12,6 +14,7 @@ import android.net.LocalSocketAddress
 import android.os.FileObserver
 import android.util.Log
 import java.io.File
+import org.json.JSONObject
 
 /**
  * Connects a machine's sound to the phone. While a program in the machine
@@ -31,7 +34,31 @@ object AudioBridge : MachineServiceType {
     override fun open(machine: MachineServiceContext): MachineService = object : MachineService {
         private val running = java.util.concurrent.atomic.AtomicBoolean(true)
 
-        override fun started() = start(machine.context, machine.id, machine.rootfs) { running.get() }
+        override fun started() {
+            val part = machine.report.part(id)
+            part.change {
+                backend = "pulseaudio-socket"
+                fallback = null
+                val audio = machine.context.getSystemService(AudioManager::class.java)
+                val features = machine.context.packageManager
+                measured.put("speaker", "$RATE Hz, 2 channels, 16 bit")
+                measured.put("microphone", "$RATE Hz, 1 channel, 16 bit")
+                measured.put("phone_sample_rate", audio.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull() ?: 0)
+                measured.put(
+                    "phone_frames_per_buffer",
+                    audio.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)?.toIntOrNull() ?: 0,
+                )
+                measured.put("low_latency", features.hasSystemFeature(android.content.pm.PackageManager.FEATURE_AUDIO_LOW_LATENCY))
+                measured.put("pro_audio", features.hasSystemFeature(android.content.pm.PackageManager.FEATURE_AUDIO_PRO))
+                measured.put("microphone_permission", hasMicrophonePermission(machine.context))
+                listOf(
+                    "speaker_streams", "speaker_seconds", "speaker_underruns",
+                    "microphone_streams", "microphone_seconds", "microphone_errors", "microphone_asked",
+                ).forEach { runtime.put(it, 0) }
+                runtime.put("last_output", JSONObject.NULL)
+            }
+            start(machine.context, machine.id, machine.rootfs, part) { running.get() }
+        }
 
         override fun close() = running.set(false)
     }
@@ -56,15 +83,26 @@ object AudioBridge : MachineServiceType {
     private fun hasMicrophonePermission(context: Context) = MachineServices.hasPermission(context, permission)
 
     /** Connects sound while [isRunning]; reconnects when PulseAudio restarts. */
-    fun start(context: Context, machineId: String, rootfs: File, isRunning: () -> Boolean) {
+    fun start(context: Context, machineId: String, rootfs: File, part: HardwareReport.Part, isRunning: () -> Boolean) {
         // Flags of an earlier run are stale.
         File(rootfs, SPEAKER_ACTIVE).delete()
         File(rootfs, MIC_ACTIVE).delete()
-        startSpeaker(machineId, rootfs, isRunning)
-        startMicrophone(context.applicationContext, machineId, rootfs, isRunning)
+        startSpeaker(machineId, rootfs, part, isRunning)
+        startMicrophone(context.applicationContext, machineId, rootfs, part, isRunning)
     }
 
-    private fun startSpeaker(machineId: String, rootfs: File, isRunning: () -> Boolean) {
+    /** What Android played the sound on (the report's "last_output"). */
+    private fun output(type: Int?) = when (type) {
+        null -> "unknown"
+        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "speaker"
+        AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "earpiece"
+        AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET -> "wired"
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "bluetooth"
+        AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET -> "usb"
+        else -> if (android.os.Build.VERSION.SDK_INT >= 31 && type == AudioDeviceInfo.TYPE_BLE_HEADSET) "bluetooth" else "type $type"
+    }
+
+    private fun startSpeaker(machineId: String, rootfs: File, part: HardwareReport.Part, isRunning: () -> Boolean) {
         val socket = File(rootfs, SOCKET)
         val flag = File(rootfs, SPEAKER_ACTIVE)
         fun active() = runCatching { flag.readText().trim() == "1" }.getOrDefault(false)
@@ -81,7 +119,7 @@ object AudioBridge : MachineServiceType {
                 while (isRunning()) {
                     synchronized(changed) { if (!active()) changed.wait(RETRY_MS) }
                     if (!active() || !socket.exists()) continue
-                    runCatching { stream(socket, ::active) }.onFailure {
+                    runCatching { stream(socket, part, ::active) }.onFailure {
                         Log.d(TAG, "No sound stream yet: ${it.message}")
                         Thread.sleep(RETRY_MS)
                     }
@@ -93,7 +131,7 @@ object AudioBridge : MachineServiceType {
     }
 
     /** Plays the machine's sound until it has been quiet for [SPEAKER_HOLD_MS]. */
-    private fun stream(socket: File, active: () -> Boolean) {
+    private fun stream(socket: File, part: HardwareReport.Part, active: () -> Boolean) {
         LocalSocket().use { s ->
             s.connect(LocalSocketAddress(socket.path, LocalSocketAddress.Namespace.FILESYSTEM))
             val input = s.inputStream
@@ -103,6 +141,7 @@ object AudioBridge : MachineServiceType {
             var n = input.read(buf)
             if (n < 0) return
             val track = createTrack()
+            val begun = System.currentTimeMillis()
             try {
                 track.play()
                 var carry = 0 // bytes of an incomplete frame kept at the start of buf
@@ -122,6 +161,14 @@ object AudioBridge : MachineServiceType {
                     n = input.read(buf, carry, buf.size - carry)
                 }
             } finally {
+                val underruns = runCatching { track.underrunCount.toLong() }.getOrDefault(0)
+                val routed = runCatching { track.routedDevice?.type }.getOrNull()
+                part.change {
+                    count("speaker_streams")
+                    count("speaker_seconds", (System.currentTimeMillis() - begun) / 1000)
+                    count("speaker_underruns", underruns)
+                    runtime.put("last_output", output(routed))
+                }
                 runCatching { track.stop() }
                 track.release()
             }
@@ -151,7 +198,13 @@ object AudioBridge : MachineServiceType {
             .build()
     }
 
-    private fun startMicrophone(context: Context, machineId: String, rootfs: File, isRunning: () -> Boolean) {
+    private fun startMicrophone(
+        context: Context,
+        machineId: String,
+        rootfs: File,
+        part: HardwareReport.Part,
+        isRunning: () -> Boolean,
+    ) {
         val flag = File(rootfs, MIC_ACTIVE)
         val socket = File(rootfs, MIC_SOCKET)
         fun wanted() = isRunning() && runCatching { flag.readText().trim() == "1" }.getOrDefault(false)
@@ -161,10 +214,24 @@ object AudioBridge : MachineServiceType {
                 val want = wanted()
                 when {
                     !want -> asked = false
-                    hasMicrophonePermission(context) ->
-                        runCatching { record(socket, ::wanted) }
-                            .onFailure { Log.d(TAG, "Microphone stream ended: ${it.message}") }
-                    !asked -> MachineServices.askFor?.let { asked = true; it(Manifest.permission.RECORD_AUDIO) }
+                    hasMicrophonePermission(context) -> {
+                        val begun = System.currentTimeMillis()
+                        var connected = false
+                        val failure = runCatching { record(socket, ::wanted) { connected = true } }.exceptionOrNull()
+                        failure?.let { Log.d(TAG, "Microphone stream ended: ${it.message}") }
+                        // Not yet connected: PulseAudio is not ready, tried again shortly.
+                        if (connected) part.change {
+                            measured.put("microphone_permission", true)
+                            count("microphone_streams")
+                            count("microphone_seconds", (System.currentTimeMillis() - begun) / 1000)
+                            if (failure != null) count("microphone_errors")
+                        }
+                    }
+                    !asked -> MachineServices.askFor?.let {
+                        asked = true
+                        part.change { count("microphone_asked") }
+                        it(Manifest.permission.RECORD_AUDIO)
+                    }
                 }
                 Thread.sleep(MIC_POLL_MS)
             }
@@ -173,7 +240,7 @@ object AudioBridge : MachineServiceType {
 
     /** Sends the microphone to the machine while [wanted]. */
     @Suppress("MissingPermission") // checked by the caller
-    private fun record(socket: File, wanted: () -> Boolean) {
+    private fun record(socket: File, wanted: () -> Boolean, connected: () -> Unit) {
         val minBuffer = AudioRecord.getMinBufferSize(
             RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
         )
@@ -184,6 +251,7 @@ object AudioBridge : MachineServiceType {
         try {
             LocalSocket().use { s ->
                 s.connect(LocalSocketAddress(socket.path, LocalSocketAddress.Namespace.FILESYSTEM))
+                connected()
                 val out = s.outputStream
                 val buf = ByteArray(RATE / 50 * 2) // 20 ms
                 recorder.startRecording()

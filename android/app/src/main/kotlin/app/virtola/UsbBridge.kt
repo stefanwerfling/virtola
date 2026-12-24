@@ -19,6 +19,8 @@ import android.util.Log
 import java.io.Closeable
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * Shares USB devices plugged into the phone with machines, for programs that
@@ -41,7 +43,18 @@ object UsbBridge : MachineServiceType {
         private var server: Closeable? = null
 
         override fun started() {
-            server = start(machine.context, machine.id, machine.rootfs)
+            val part = machine.report.part(id)
+            part.change {
+                backend = "usbfs"
+                fallback = null
+                measured.put(
+                    "host",
+                    machine.context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_USB_HOST),
+                )
+                listOf("opened", "not_shared").forEach { runtime.put(it, 0) }
+                runtime.put("devices", JSONArray())
+            }
+            server = start(machine.context, machine.id, machine.rootfs, part)
         }
 
         override fun close() {
@@ -75,13 +88,17 @@ object UsbBridge : MachineServiceType {
     /** Devices asked for since they were plugged in, so the user is asked once. */
     private val asked = mutableSetOf<String>()
     private var receiver: BroadcastReceiver? = null
+    /** Each running machine's report part. */
+    private val parts = mutableMapOf<String, HardwareReport.Part>()
+    /** Plugged devices and what became of them, by name, for the reports. */
+    private val devices = LinkedHashMap<String, JSONObject>()
 
     /** Host directories bound to [GUEST_SYS] and [GUEST_DEV] in the machine. */
     fun sysDir(context: Context, id: String) = File(context.filesDir, "machines/$id/usb/sys")
     fun devDir(context: Context, id: String) = File(context.filesDir, "machines/$id/usb/dev")
 
     /** Shares USB devices with a machine until the result is closed. */
-    fun start(context: Context, id: String, rootfs: File): Closeable {
+    fun start(context: Context, id: String, rootfs: File, part: HardwareReport.Part): Closeable {
         val app = context.applicationContext
         val machine = Machine(sysDir(app, id), devDir(app, id))
         // Empty what a previous run left; the directories themselves are bound.
@@ -90,23 +107,27 @@ object UsbBridge : MachineServiceType {
             dir.listFiles()?.forEach { MachineInstaller.deleteTree(it.toPath()) }
         }
 
-        val server = serve(id, File(rootfs, SOCKET))
+        val server = serve(id, File(rootfs, SOCKET), part)
         synchronized(lock) {
             machines[id] = machine
+            parts[id] = part
             if (receiver == null) register(app)
             open.forEach { (name, connection) -> export(machine, name, connection) }
         }
         scan(app)
+        publish()
         return Closeable {
             server.close()
             synchronized(lock) {
                 machines.remove(id)
+                parts.remove(id)
                 if (machines.isEmpty()) {
                     runCatching { app.unregisterReceiver(receiver) }
                     receiver = null
                     open.values.forEach { it.close() }
                     open.clear()
                     asked.clear()
+                    devices.clear()
                 }
             }
         }
@@ -120,7 +141,11 @@ object UsbBridge : MachineServiceType {
                     UsbManager.ACTION_USB_DEVICE_ATTACHED -> offer(c, device)
                     UsbManager.ACTION_USB_DEVICE_DETACHED -> remove(device.deviceName)
                     ACTION_PERMISSION ->
-                        if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) add(c, device)
+                        if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
+                            add(c, device)
+                        } else {
+                            note(device, "refused")
+                        }
                 }
             }
         }
@@ -155,8 +180,45 @@ object UsbBridge : MachineServiceType {
             (classes.isNotEmpty() && classes.all { it in ANDROID_CLASSES })
     }
 
+    /** What the reports say of [device]: [state] is "android", "asked", "refused", "shared", "serial" or "open failed". */
+    private fun note(device: UsbDevice, state: String) {
+        val classes = (0 until device.interfaceCount).map { className(device.getInterface(it).interfaceClass) }.distinct()
+        val entry = JSONObject()
+            .put("node", device.deviceName)
+            .put("id", "%04x:%04x".format(device.vendorId, device.productId))
+            .put("manufacturer", runCatching { device.manufacturerName }.getOrNull() ?: JSONObject.NULL)
+            .put("product", runCatching { device.productName }.getOrNull() ?: JSONObject.NULL)
+            .put("classes", JSONArray(classes))
+            .put("state", state)
+        synchronized(lock) { devices[device.deviceName] = entry }
+        publish()
+    }
+
+    private fun className(c: Int) = when (c) {
+        UsbConstants.USB_CLASS_AUDIO -> "audio"
+        UsbConstants.USB_CLASS_COMM -> "comm"
+        UsbConstants.USB_CLASS_HID -> "hid"
+        UsbConstants.USB_CLASS_PRINTER -> "printer"
+        UsbConstants.USB_CLASS_MASS_STORAGE -> "storage"
+        UsbConstants.USB_CLASS_HUB -> "hub"
+        UsbConstants.USB_CLASS_CDC_DATA -> "cdc-data"
+        UsbConstants.USB_CLASS_VIDEO -> "video"
+        UsbConstants.USB_CLASS_WIRELESS_CONTROLLER -> "wireless"
+        UsbConstants.USB_CLASS_VENDOR_SPEC -> "vendor"
+        else -> "class $c"
+    }
+
+    /** Writes the device list into every running machine's report. */
+    private fun publish() {
+        val (list, targets) = synchronized(lock) { devices.values.toList() to parts.values.toList() }
+        targets.forEach { it.change { runtime.put("devices", JSONArray(list)) } }
+    }
+
     private fun offer(context: Context, device: UsbDevice) {
-        if (usedByAndroid(device)) return
+        if (usedByAndroid(device)) {
+            note(device, "android")
+            return
+        }
         val manager = context.getSystemService(UsbManager::class.java) ?: return
         if (manager.hasPermission(device)) {
             add(context, device)
@@ -165,6 +227,7 @@ object UsbBridge : MachineServiceType {
         synchronized(lock) {
             if (machines.isEmpty() || !asked.add(device.deviceName)) return
         }
+        note(device, "asked")
         val intent = Intent(ACTION_PERMISSION).setPackage(context.packageName)
         // Mutable: the system adds the device and the user's answer.
         val pending = PendingIntent.getBroadcast(
@@ -178,22 +241,34 @@ object UsbBridge : MachineServiceType {
         val manager = context.getSystemService(UsbManager::class.java) ?: return
         // Serial adapters become /dev/ttyACM0 or /dev/ttyUSB0 instead, if a
         // machine has that port free.
-        if (SerialBridge.handles(device) && SerialBridge.attach(context, device)) return
-        synchronized(lock) {
-            if (device.deviceName in open || machines.isEmpty()) return
-            val connection = manager.openDevice(device) ?: run {
-                Log.w(TAG, "Cannot open ${device.deviceName}")
-                return
-            }
-            open[device.deviceName] = connection
-            machines.values.forEach { export(it, device.deviceName, connection, device) }
-            Log.i(TAG, "Shared ${device.deviceName} (${device.productName})")
+        if (SerialBridge.handles(device) && SerialBridge.attach(context, device)) {
+            note(device, "serial")
+            return
         }
+        val shared = synchronized(lock) {
+            if (device.deviceName in open || machines.isEmpty()) return
+            val connection = manager.openDevice(device)
+            if (connection == null) {
+                Log.w(TAG, "Cannot open ${device.deviceName}")
+            } else {
+                open[device.deviceName] = connection
+                machines.values.forEach { export(it, device.deviceName, connection, device) }
+                Log.i(TAG, "Shared ${device.deviceName} (${device.productName})")
+            }
+            connection != null
+        }
+        note(device, if (shared) "shared" else "open failed")
     }
 
-    private fun remove(name: String) = synchronized(lock) {
+    private fun remove(name: String) {
+        removeShared(name)
+        publish()
+    }
+
+    private fun removeShared(name: String) = synchronized(lock) {
         SerialBridge.detach(name)
         asked.remove(name)
+        devices.remove(name)
         open.remove(name)?.close() ?: return@synchronized
         val (bus, dev) = busAndDevice(name) ?: return@synchronized
         machines.values.forEach { m ->
@@ -266,7 +341,7 @@ object UsbBridge : MachineServiceType {
     }
 
     /** Answers "OPEN BBB/DDD" with the device's descriptor (SCM_RIGHTS). */
-    private fun serve(id: String, file: File): Closeable {
+    private fun serve(id: String, file: File, part: HardwareReport.Part): Closeable {
         file.delete()
         val listener = LocalSocket(LocalSocket.SOCKET_STREAM)
         listener.bind(LocalSocketAddress(file.path, LocalSocketAddress.Namespace.FILESYSTEM))
@@ -276,7 +351,7 @@ object UsbBridge : MachineServiceType {
             while (running.get()) {
                 val client = runCatching { server.accept() }.getOrNull() ?: break
                 // A program that hangs up before the answer must not end the app.
-                runCatching { client.use { answer(it) } }.onFailure { Log.d(TAG, "USB client ended: ${it.message}") }
+                runCatching { client.use { answer(it, part) } }.onFailure { Log.d(TAG, "USB client ended: ${it.message}") }
             }
         }.apply { name = "usb-$id"; isDaemon = true }.start()
         return Closeable {
@@ -287,7 +362,7 @@ object UsbBridge : MachineServiceType {
         }
     }
 
-    private fun answer(client: LocalSocket) {
+    private fun answer(client: LocalSocket, part: HardwareReport.Part) {
         val line = StringBuilder()
         val input = client.inputStream
         while (line.length < 32) {
@@ -298,9 +373,11 @@ object UsbBridge : MachineServiceType {
         val node = line.removePrefix("OPEN ").toString()
         val connection = synchronized(lock) { open["$GUEST_DEV/$node"] }
         if (connection == null) {
+            part.change { count("not_shared") }
             client.outputStream.write(OsConstants.ENODEV)
             return
         }
+        part.change { count("opened") }
         ParcelFileDescriptor.fromFd(connection.fileDescriptor).use { fd ->
             client.setFileDescriptorsForSend(arrayOf(fd.fileDescriptor))
             client.outputStream.write(0)

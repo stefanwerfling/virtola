@@ -48,6 +48,18 @@ class HardwareReport(context: Context, rootfs: File) {
             }
         }
 
+        /** Adds [by] to the counter [key] of [runtime] (inside [change]). */
+        fun count(key: String, by: Long = 1) {
+            runtime.put(key, runtime.optLong(key) + by)
+        }
+
+        /** Adds [entry] to the list [key] of [runtime], keeping the last [keep] (inside [change]). */
+        fun recent(entry: JSONObject, key: String = "recent", keep: Int = 10) {
+            val list = runtime.optJSONArray(key) ?: org.json.JSONArray().also { runtime.put(key, it) }
+            list.put(entry)
+            while (list.length() > keep) list.remove(0)
+        }
+
         internal fun json() = JSONObject()
             .put("backend", backend)
             .put("fallback", fallback ?: JSONObject.NULL)
