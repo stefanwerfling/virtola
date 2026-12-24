@@ -174,7 +174,13 @@ class MachineRunner(
             val binds = (if (shareStorage) sharedStorageBinds(id) else emptyList()) +
                 ContainerRuntime.Bind(BatteryBridge.directory(context).path, BatteryBridge.GUEST_PATH) +
                 ContainerRuntime.Bind(NetworkBridge.directory(context).path, NetworkBridge.GUEST_PATH)
-            val gpu = if (useGpu) GpuBridge.start(context, id, runtime.rootfsDir(id))?.also { opened += it } else null
+            val hardware = HardwareReport(context, runtime.rootfsDir(id))
+            val gpu = if (useGpu) {
+                GpuBridge.start(context, id, runtime.rootfsDir(id), hardware.part("gpu"))?.also { opened += it }
+            } else {
+                hardware.part("gpu").fallback = "turned off for the machine: OpenGL on the CPU"
+                null
+            }
             val xServer = if (canRunNativeX(runtime.rootfsDir(id))) {
                 XServer.start(context, runtime, id, session, log, gpu?.xServerEnv.orEmpty()) {
                     running[id]?.let { r ->
@@ -185,6 +191,8 @@ class MachineRunner(
             } else {
                 null
             }
+            // DRI3: GPU pictures go to the X server without copying.
+            if (gpu != null) hardware.part("gpu").measured.put("presentation", if (xServer != null) "dri3" else "copy")
             val serial = SerialBridge.start(context, id).also { opened += it }
             val process = runtime.startProcess(
                 id,
@@ -206,7 +214,15 @@ class MachineRunner(
             val outbox = FileTransfer.watchOutbox(context, runtime.rootfsDir(id))
             opened += java.io.Closeable { outbox.stopWatching() }
             val camera = CameraBridge.start(context, id, runtime.rootfsDir(id)).also { opened += it }
-            val video = VideoBridge.start(context, id, runtime.rootfsDir(id)).also { opened += it }
+            val video = VideoBridge.start(context, id, runtime.rootfsDir(id), hardware.part("video")).also { opened += it }
+            // The machine's programs reach the VA-API driver only with Turnip
+            // and the app's X server (GpuBridge's DRI3 environment).
+            val vaApi = gpu != null && xServer != null && hardware.part("gpu").backend == "turnip"
+            hardware.part("video").change {
+                measured.put("va_api", vaApi)
+                if (!vaApi) fallback = "VA-API not offered to the machine (needs Turnip and the app's X server): decoded in software"
+            }
+            hardware.publish()
             val usb = UsbBridge.start(context, id, runtime.rootfsDir(id)).also { opened += it }
             Running(process, session, outbox, camera, video, usb, gpu, xServer, serial, locked || encrypted, machineName) to log
         } catch (e: Exception) {

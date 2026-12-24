@@ -33,6 +33,8 @@ object GpuBridge {
     private const val START_TIMEOUT_MS = 3000L
 
     private const val KGSL = "/dev/kgsl-3d0"
+    /** The GPU's name as KGSL gives it (e.g. "Adreno740v2"). */
+    private const val GPU_MODEL = "/sys/class/kgsl/kgsl-3d0/gpu_model"
     /** Guest path of Turnip's Vulkan driver manifest (from the guest files). */
     private const val TURNIP_ICD = "/usr/share/vulkan/icd.d/virtola_turnip.json"
     /** Guest path of Virtola's Mesa build (from the guest files). */
@@ -101,19 +103,38 @@ object GpuBridge {
 
     /**
      * Gets a machine's OpenGL onto the GPU; null if neither way works, and
-     * the machine then draws on the CPU.
+     * the machine then draws on the CPU. What it finds and picks goes into
+     * [report] (backend "turnip", "virgl" or "none").
      */
-    fun start(context: Context, id: String, rootfs: File): Gpu? =
-        if (canUseTurnip(rootfs)) {
+    fun start(context: Context, id: String, rootfs: File, report: HardwareReport.Part): Gpu? {
+        val kgsl = File(KGSL)
+        report.measured
+            .put("kgsl", kgsl.exists())
+            .put("kgsl_accessible", kgsl.canRead() && kgsl.canWrite())
+            .put("gpu_model", runCatching { File(GPU_MODEL).readText().trim() }.getOrNull() ?: org.json.JSONObject.NULL)
+            .put("turnip_in_machine", File(rootfs, TURNIP_ICD.removePrefix("/")).isFile)
+            .put("vulkan_loader_in_machine", File(rootfs, VULKAN_LOADER).exists())
+        val noTurnip = whyNoTurnip(rootfs)
+        if (noTurnip == null) {
             val node = renderNode(File(rootfs.parentFile, "render-node"))
-            Gpu(
+            report.measured.put("render_node", node != null)
+            report.backend = "turnip"
+            // Without a render node, Firefox finds no hardware EGL device
+            // and neither uses VA-API nor shows dma-bufs.
+            report.fallback = if (node == null) "no render node: Firefox decodes video in software" else null
+            Log.i(TAG, "$id uses Zink on Turnip" + if (node != null) " with a render node" else "")
+            return Gpu(
                 TURNIP_ENV, COPY_PRESENT_ENV, DRI3_ENV,
                 binds = node?.binds.orEmpty(),
                 xServerEnv = if (node != null) mapOf("VFB_DRI3_DEVICE" to KGSL) else emptyMap(),
-            ).also { Log.i(TAG, "$id uses Zink on Turnip" + if (node != null) " with a render node" else "") }
-        } else {
-            startVirgl(context, id, rootfs)
+            )
         }
+        val virgl = startVirgl(context, id, rootfs)
+        report.measured.put("render_node", false)
+        report.backend = if (virgl.gpu != null) "virgl" else "none"
+        report.fallback = if (virgl.gpu != null) "no Turnip: $noTurnip" else "no Turnip: $noTurnip; no virgl: ${virgl.why}"
+        return virgl.gpu
+    }
 
     private class RenderNode(val binds: List<ContainerRuntime.Bind>)
 
@@ -158,20 +179,28 @@ object GpuBridge {
         )
     }.onFailure { Log.w(TAG, "No render node for the machine", it) }.getOrNull()
 
-    private fun canUseTurnip(rootfs: File): Boolean {
+    /** Why Turnip cannot run for the machine; null if it can. */
+    private fun whyNoTurnip(rootfs: File): String? {
         val kgsl = File(KGSL)
-        return kgsl.canRead() && kgsl.canWrite() &&
-            File(rootfs, TURNIP_ICD.removePrefix("/")).isFile &&
-            File(rootfs, VULKAN_LOADER).exists()
+        return when {
+            !kgsl.exists() -> "no $KGSL (not an Adreno GPU)"
+            !kgsl.canRead() || !kgsl.canWrite() -> "$KGSL not accessible to apps"
+            !File(rootfs, TURNIP_ICD.removePrefix("/")).isFile -> "Turnip not installed in the machine"
+            !File(rootfs, VULKAN_LOADER).exists() -> "no Vulkan loader in the machine"
+            else -> null
+        }
     }
 
+    /** The virgl server, or why it does not run. */
+    private class Virgl(val gpu: Gpu?, val why: String? = null)
+
     /**
-     * Starts the virgl server for a machine; null if it cannot run. Closing
-     * the result ends the server and the processes it forked.
+     * Starts the virgl server for a machine. Closing the result's [Virgl.gpu]
+     * ends the server and the processes it forked.
      */
-    private fun startVirgl(context: Context, id: String, rootfs: File): Gpu? {
+    private fun startVirgl(context: Context, id: String, rootfs: File): Virgl {
         val server = File(context.applicationInfo.nativeLibraryDir, SERVER)
-        if (!server.canExecute()) return null
+        if (!server.canExecute()) return Virgl(null, "$SERVER missing")
         val socket = File(rootfs, SOCKET).apply { delete() }
         val log = File(rootfs.parentFile, "gpu.log")
         val process = try {
@@ -181,7 +210,7 @@ object GpuBridge {
             ).redirectErrorStream(true).redirectOutput(log).start()
         } catch (e: java.io.IOException) {
             Log.w(TAG, "Cannot start the GPU server for $id", e)
-            return null
+            return Virgl(null, "cannot start: ${e.message}")
         }
         val deadline = System.currentTimeMillis() + START_TIMEOUT_MS
         while (!socket.exists() && process.isAlive && System.currentTimeMillis() < deadline) {
@@ -190,9 +219,9 @@ object GpuBridge {
         if (!socket.exists()) {
             Log.w(TAG, "The GPU server for $id did not start; see ${log.path}")
             stop(process, socket)
-            return null
+            return Virgl(null, "server did not start (see gpu.log)")
         }
-        return Gpu(VIRGL_ENV) { stop(process, socket) }
+        return Virgl(Gpu(VIRGL_ENV) { stop(process, socket) })
     }
 
     private fun stop(process: Process, socket: File) {

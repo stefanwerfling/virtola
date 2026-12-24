@@ -16,6 +16,8 @@ import android.os.SystemClock
 import android.system.Os
 import android.system.OsConstants
 import android.util.Log
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.Closeable
 import java.io.DataInputStream
 import java.io.File
@@ -26,6 +28,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Decodes video for machines on the phone's hardware decoder. Virtola's
@@ -42,6 +45,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * used where there is one.
  *
  * While frames come in, the phone is kept from sleeping (see [Awake]).
+ *
+ * The hardware report's "video" part (HardwareReport) lists the decoders
+ * found for each codec and, while the machine runs, every video: decoded,
+ * refused (and why), or failed.
  */
 object VideoBridge {
     private const val TAG = "VirtolaVideo"
@@ -137,9 +144,33 @@ object VideoBridge {
         "hevc" to MediaFormat.MIMETYPE_VIDEO_HEVC,
     )
 
-    /** Serves decoding requests from the machine until the result is closed. */
-    fun start(context: Context, machineId: String, rootfs: File): Closeable {
+    /** Videos kept in the report's list of recent ones. */
+    private const val RECENT = 20
+
+    /** What one video did, for the report. */
+    private class Stats {
+        val frames = AtomicInteger()
+        val shared = AtomicInteger()
+        val copied = AtomicInteger()
+    }
+
+    /**
+     * Serves decoding requests from the machine until the result is closed;
+     * what it finds and does goes into [report].
+     */
+    fun start(context: Context, machineId: String, rootfs: File, report: HardwareReport.Part): Closeable {
         val app = context.applicationContext
+        report.measured.put("codecs", capabilities())
+        report.backend = if (MIME.keys.any { report.measured.getJSONObject("codecs").getJSONObject(it).has("decoder") }) {
+            "mediacodec"
+        } else {
+            "none"
+        }
+        report.fallback = MIME.keys.filter { !report.measured.getJSONObject("codecs").getJSONObject(it).has("decoder") }
+            .takeIf { it.isNotEmpty() }?.let { "no hardware decoder for ${it.joinToString()}: decoded in software" }
+        listOf("videos", "decoded", "unused", "refused", "failed", "frames", "pictures_shared", "pictures_copied")
+            .forEach { report.runtime.put(it, 0) }
+        report.runtime.put("recent", JSONArray())
         val file = File(rootfs, SOCKET)
         file.delete()
         val listener = LocalSocket(LocalSocket.SOCKET_STREAM)
@@ -149,7 +180,7 @@ object VideoBridge {
         Thread {
             while (open.get()) {
                 val client = runCatching { server.accept() }.getOrNull() ?: break
-                Thread { client.use { serve(app, it) } }.apply { name = "video-client"; isDaemon = true }.start()
+                Thread { client.use { serve(app, it, report) } }.apply { name = "video-client"; isDaemon = true }.start()
             }
         }.apply { name = "video-$machineId"; isDaemon = true }.start()
         return Closeable {
@@ -161,7 +192,35 @@ object VideoBridge {
         }
     }
 
-    private fun serve(context: Context, client: LocalSocket) {
+    /** Adds one video to [report]: [result] "decoded", "unused", "refused" or "failed". */
+    private fun record(
+        report: HardwareReport.Part, codec: String?, width: Int, height: Int, bits: Int,
+        decoder: String?, result: String, reason: String?, stats: Stats?,
+    ) = report.change {
+        val r = runtime
+        fun add(key: String, n: Int) = r.put(key, r.getInt(key) + n)
+        add("videos", 1)
+        add(result, 1)
+        if (stats != null) {
+            add("frames", stats.frames.get())
+            add("pictures_shared", stats.shared.get())
+            add("pictures_copied", stats.copied.get())
+        }
+        val entry = JSONObject()
+            .put("time", HardwareReport.timestamp())
+            .put("codec", codec ?: JSONObject.NULL)
+            .put("size", "${width}x$height")
+            .put("bits", bits)
+            .put("decoder", decoder ?: JSONObject.NULL)
+            .put("result", result)
+            .put("reason", reason ?: JSONObject.NULL)
+        if (stats != null) entry.put("frames", stats.frames.get())
+        val recent = r.getJSONArray("recent")
+        recent.put(entry)
+        while (recent.length() > RECENT) recent.remove(0)
+    }
+
+    private fun serve(context: Context, client: LocalSocket, report: HardwareReport.Part) {
         // Unbuffered: a surface's dma-buf comes with the read that takes
         // its message, and reading ahead would mix them up.
         val input = DataInputStream(client.inputStream)
@@ -176,11 +235,14 @@ object VideoBridge {
             width !in 1..MAX_SIZE || height !in 1..MAX_SIZE || bits !in setOf(8, 10)
         ) {
             out.write("ERR bad request\n".toByteArray())
+            record(report, request?.getOrNull(1), width, height, bits, null, "refused", "bad request", null)
             return
         }
+        val codecId = request[1]
         val codec = runCatching { openDecoder(mime, width, height, bits) }.getOrElse {
             Log.w(TAG, "No decoder for $mime ${width}x$height ($bits bits)", it)
             out.write("ERR ${it.message ?: "no decoder"}\n".toByteArray())
+            record(report, codecId, width, height, bits, null, "refused", it.message ?: "no decoder", null)
             return
         }
         Log.i(TAG, "Decoding $mime ${width}x$height ($bits bits) with ${codec.name}")
@@ -192,25 +254,33 @@ object VideoBridge {
         val session = Session()
         val awake = Awake(context)
         val bytes = if (bits == 10) 2 else 1
-        val pictures = Thread { sendPictures(codec, session, out, done, bytes) }.apply {
+        val stats = Stats()
+        var failure: String? = null
+        val pictures = Thread { failure = sendPictures(codec, session, out, done, bytes, stats) }.apply {
             name = "video-out"
             isDaemon = true
             start()
         }
         try {
-            feedFrames(codec, client, input, session, awake, done)
+            feedFrames(codec, client, input, session, awake, done, stats)
         } catch (e: IOException) {
             // The machine closed the connection: the video is over.
         } catch (e: RuntimeException) {
             Log.w(TAG, "Decoding failed", e)
-            sendError(out, e.message ?: "decoder failed")
+            failure = e.message ?: "decoder failed"
+            sendError(out, failure!!)
         } finally {
             done.set(true)
             awake.release()
             pictures.join(1000)
             runCatching { codec.stop() }
+            val name = codec.name
             codec.release()
             if (!pictures.isAlive) session.close() // else leaked rather than unmapped under it
+            // A decoder that got no frame: the driver asked again (another
+            // bit depth) or the program only tried it.
+            val result = if (failure != null) "failed" else if (stats.frames.get() == 0) "unused" else "decoded"
+            record(report, codecId, width, height, bits, name, result, failure, stats)
         }
     }
 
@@ -224,16 +294,10 @@ object VideoBridge {
             format.setInteger(MediaFormat.KEY_COLOR_FORMAT, p010)
             TEN_BIT_PROFILE[mime]?.let { format.setInteger(MediaFormat.KEY_PROFILE, it) }
         }
-        val decoders = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { info ->
-            if (info.isEncoder || info.supportedTypes.none { it.equals(mime, ignoreCase = true) }) return@filter false
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !info.isHardwareAccelerated) return@filter false
-            val caps = runCatching { info.getCapabilitiesForType(mime) }.getOrNull() ?: return@filter false
-            // The size checked here: Qualcomm's decoders (minimum 96x96)
-            // take smaller video at configure and fail on the first frame.
-            caps.videoCapabilities?.isSizeSupported(width, height) != false && (bits == 8 || p010 in caps.colorFormats)
-        }
-        // A decoder made for low latency first: it does not hold pictures back.
-        val name = (decoders.firstOrNull { it.name.endsWith(".low_latency") } ?: decoders.firstOrNull())?.name
+        // The size checked here: Qualcomm's decoders (minimum 96x96) take
+        // smaller video at configure and fail on the first frame.
+        val name = hardwareDecoders(mime, bits)
+            .firstOrNull { (_, caps) -> caps.videoCapabilities?.isSizeSupported(width, height) != false }?.first?.name
             ?: throw IllegalStateException("no hardware decoder for $mime ${width}x$height ($bits bits)")
         val codec = MediaCodec.createByCodecName(name)
         // Qualcomm's decoders hold H.264 and HEVC pictures back for display
@@ -271,7 +335,7 @@ object VideoBridge {
     /** Reads frames from the machine into the decoder until it closes. */
     private fun feedFrames(
         codec: MediaCodec, client: LocalSocket, input: DataInputStream, session: Session, awake: Awake,
-        done: AtomicBoolean,
+        done: AtomicBoolean, stats: Stats,
     ) {
         val head = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
         val chunk = ByteArray(1 shl 16)
@@ -305,11 +369,79 @@ object VideoBridge {
             // The sequence number travels as the time stamp; frames with
             // flags bit 0 clear give no picture.
             codec.queueInputBuffer(index, 0, size, seq, 0)
+            stats.frames.incrementAndGet()
         }
     }
 
-    /** Hands each decoded picture to the machine, in order. */
-    private fun sendPictures(codec: MediaCodec, session: Session, out: OutputStream, done: AtomicBoolean, bytes: Int) {
+    /**
+     * The hardware decoders for [mime] that give pictures of [bits] bits
+     * (for 10 bits: P010 pictures and the type's 10-bit profile), the ones
+     * made for low latency first (they do not hold pictures back).
+     */
+    private fun hardwareDecoders(mime: String, bits: Int): List<Pair<MediaCodecInfo, MediaCodecInfo.CodecCapabilities>> {
+        val p010 = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUVP010
+        if (bits == 10 && Build.VERSION.SDK_INT < 33) return emptyList()
+        return MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.mapNotNull { info ->
+            if (info.isEncoder || info.supportedTypes.none { it.equals(mime, ignoreCase = true) }) return@mapNotNull null
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !info.isHardwareAccelerated) return@mapNotNull null
+            val caps = runCatching { info.getCapabilitiesForType(mime) }.getOrNull() ?: return@mapNotNull null
+            if (bits == 10 && (p010 !in caps.colorFormats || caps.profileLevels.none { it.profile == TEN_BIT_PROFILE[mime] })) {
+                return@mapNotNull null
+            }
+            info to caps
+        }.sortedBy { (info, _) -> if (info.name.endsWith(".low_latency")) 0 else 1 }
+    }
+
+    /**
+     * What the phone's decoders say they can, for the report: per codec the
+     * decoder used, its sizes, profiles and the frame rate at 1080p.
+     */
+    private fun capabilities(): JSONObject {
+        val all = JSONObject()
+        for ((id, mime) in MIME) {
+            val entry = JSONObject()
+            all.put(id, entry)
+            val (info, caps) = runCatching { hardwareDecoders(mime, 8).firstOrNull() }.getOrNull() ?: continue
+            val video = caps.videoCapabilities
+            entry.put("decoder", info.name)
+                .put("low_latency", info.name.endsWith(".low_latency"))
+                .put("ten_bit", runCatching { hardwareDecoders(mime, 10).isNotEmpty() }.getOrDefault(false))
+                .put("profiles", JSONArray(caps.profileLevels.map { profileName(mime, it.profile) }.distinct()))
+            if (video != null) {
+                entry.put("width", "${video.supportedWidths.lower}-${video.supportedWidths.upper}")
+                    .put("height", "${video.supportedHeights.lower}-${video.supportedHeights.upper}")
+                    .put("alignment", "${video.widthAlignment}x${video.heightAlignment}")
+                if (video.isSizeSupported(1920, 1080)) {
+                    entry.put("fps_1080p", video.getSupportedFrameRatesFor(1920, 1080).upper.toInt())
+                }
+                if (video.isSizeSupported(3840, 2160)) {
+                    entry.put("fps_2160p", video.getSupportedFrameRatesFor(3840, 2160).upper.toInt())
+                }
+            }
+        }
+        return all
+    }
+
+    /** A profile by the name the codec's specification gives it (VP9: "Profile2"). */
+    private fun profileName(mime: String, profile: Int): String {
+        val codec = when (mime) {
+            MediaFormat.MIMETYPE_VIDEO_VP9 -> "VP9"
+            MediaFormat.MIMETYPE_VIDEO_AV1 -> "AV1"
+            MediaFormat.MIMETYPE_VIDEO_AVC -> "AVC"
+            MediaFormat.MIMETYPE_VIDEO_HEVC -> "HEVC"
+            else -> return profile.toString()
+        }
+        // The constants of CodecProfileLevel, so new ones need no list here.
+        val name = MediaCodecInfo.CodecProfileLevel::class.java.fields.firstOrNull {
+            it.name.startsWith("${codec}Profile") && it.type == Int::class.java && it.getInt(null) == profile
+        }?.name ?: return profile.toString()
+        return if (codec == "VP9") name.removePrefix(codec) else name.removePrefix("${codec}Profile")
+    }
+
+    /** Hands each decoded picture to the machine, in order; the reason, if decoding failed. */
+    private fun sendPictures(
+        codec: MediaCodec, session: Session, out: OutputStream, done: AtomicBoolean, bytes: Int, stats: Stats,
+    ): String? {
         val info = MediaCodec.BufferInfo()
         var picture = ByteArray(0)
         val head = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
@@ -340,6 +472,7 @@ object VideoBridge {
                                 head.clear()
                                 head.putInt(MAGIC_WRITTEN).putInt(seq.toInt()).putInt(width).putInt(height)
                                 synchronized(out) { out.write(head.array(), 0, 16) }
+                                stats.shared.incrementAndGet()
                                 return@use
                             }
                         }
@@ -353,6 +486,7 @@ object VideoBridge {
                             out.write(head.array())
                             out.write(picture, 0, size)
                         }
+                        stats.copied.incrementAndGet()
                     }
                 } finally {
                     codec.releaseOutputBuffer(index, false)
@@ -364,8 +498,10 @@ object VideoBridge {
             if (!done.get()) {
                 Log.w(TAG, "Decoding failed", e)
                 sendError(out, e.message ?: "decoder failed")
+                return e.message ?: "decoder failed"
             }
         }
+        return null
     }
 
     /**
