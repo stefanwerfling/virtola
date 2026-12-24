@@ -17,6 +17,9 @@
  *   driver: "VFRM" seq flags size surface, then size bytes of one frame
  *           (AV1: one temporal unit), flags bit 0: it gives a picture, for
  *           surface
+ *   driver: "VREF" size, then a message: the driver refused a frame it
+ *           cannot have decoded right (interlaced H.264, 4:4:4, ...) and
+ *           the program decodes some other way; once per connection
  *   app:    "VPIC" seq width height: the picture is in the frame's surface
  *   app:    "VOUT" seq width height size, then NV12 (or P010) rows of width
  *           samples (height rows of Y, then (height + 1) / 2 rows of UV), for
@@ -120,6 +123,8 @@ typedef struct Context {
     int fd;
     int failed;
     uint32_t serial, next_seq, hidden;
+    /* Whether the app was told of a refused frame (VREF). */
+    int told_refusal;
     struct { uint32_t seq; VASurfaceID surface; } in_flight[IN_FLIGHT];
     uint8_t *picture;
     size_t picture_capacity;
@@ -415,6 +420,20 @@ static int share_surface(VADriverContextP ctx, Context *c, VASurfaceID id, Surfa
         return send_all(ctx, c, (uint8_t *)head + n, sizeof(head) - n);
     }
     return -1;
+}
+
+/* Tells the app, once per connection, that a frame was refused and why
+ * (for its report of what the machine decodes in hardware); the caller
+ * holds c->io. */
+static void tell_refusal(VADriverContextP ctx, Context *c, const char *why) {
+    debug("frame %u not decoded: %s", c->next_seq, why);
+    if (c->told_refusal || c->failed || c->fd < 0) return;
+    c->told_refusal = 1;
+    size_t n = strlen(why);
+    if (n > 200) n = 200;
+    uint32_t head[2] = { 0, (uint32_t)n };
+    memcpy(head, "VREF", 4);
+    if (send_all(ctx, c, head, sizeof(head)) == 0) send_all(ctx, c, why, n);
 }
 
 /* Sends one frame, whose picture goes to surface picture (VA_INVALID_ID:
@@ -813,6 +832,7 @@ static void free_context(VADriverContextP ctx, Context *c) {
 static int connect_context(Context *c) {
     static uint32_t serials;
     c->serial = __atomic_add_fetch(&serials, 1, __ATOMIC_RELAXED);
+    c->told_refusal = 0;
     int progressive_only = 0;
     c->fd = connect_app(c->codec, c->width, c->height, c->bytes == 2 ? 10 : 8, &progressive_only);
     if (c->h264) h264_progressive_only(c->h264, progressive_only);
@@ -1081,7 +1101,7 @@ static VAStatus end_picture(VADriverContextP ctx, VAContextID id) {
         } else {
             s->owner = c;
             s->pending = 0;
-            debug("frame %u not decoded: %s", c->next_seq, error);
+            tell_refusal(ctx, c, error);
             ok = 0;
         }
     } else if (c->h264) {
@@ -1099,7 +1119,7 @@ static VAStatus end_picture(VADriverContextP ctx, VAContextID id) {
             /* Refused: an error, so that the program decodes some other way
              * rather than show nothing. */
             if (result < 0) {
-                debug("frame %u not decoded: %s", c->next_seq, error);
+                tell_refusal(ctx, c, error);
                 ok = 0;
             }
         }
@@ -1117,7 +1137,7 @@ static VAStatus end_picture(VADriverContextP ctx, VAContextID id) {
         Sender to = { ctx, c };
         const char *error = NULL;
         if (av1_frame(c->av1, p, c->tiles, c->tile_count, c->frame, send_unit, &to, &error) != 0) {
-            debug("frame %u not decoded: %s", c->next_seq, error);
+            if (!c->failed) tell_refusal(ctx, c, error ? error : "not decoded");
             ok = !c->failed;
         }
     } else {

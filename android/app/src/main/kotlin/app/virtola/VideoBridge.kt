@@ -48,7 +48,8 @@ import java.util.concurrent.atomic.AtomicInteger
  *
  * The hardware report's "video" part (HardwareReport) lists the decoders
  * found for each codec and, while the machine runs, every video: decoded,
- * refused (and why), or failed.
+ * refused (and why: by the app, or by the driver in the machine, VREF),
+ * failed, or unused.
  */
 object VideoBridge {
     private const val TAG = "VirtolaVideo"
@@ -57,6 +58,7 @@ object VideoBridge {
     private const val SOCKET = "tmp/virtola-video.sock"
     private const val MAX_FRAME = 16 shl 20
     private const val MAX_SIZE = 4096
+    private const val MAX_MESSAGE = 1024
     private const val DEQUEUE_US = 20_000L
 
     /** How long the phone stays awake after the last frame. */
@@ -152,6 +154,8 @@ object VideoBridge {
         val frames = AtomicInteger()
         val shared = AtomicInteger()
         val copied = AtomicInteger()
+        /** Why the driver refused a frame (VREF), if it did. */
+        @Volatile var refusal: String? = null
     }
 
     /**
@@ -279,8 +283,14 @@ object VideoBridge {
             if (!pictures.isAlive) session.close() // else leaked rather than unmapped under it
             // A decoder that got no frame: the driver asked again (another
             // bit depth) or the program only tried it.
-            val result = if (failure != null) "failed" else if (stats.frames.get() == 0) "unused" else "decoded"
-            record(report, codecId, width, height, bits, name, result, failure, stats)
+            val refusal = stats.refusal
+            val result = when {
+                failure != null -> "failed"
+                refusal != null -> "refused"
+                stats.frames.get() == 0 -> "unused"
+                else -> "decoded"
+            }
+            record(report, codecId, width, height, bits, name, result, failure ?: refusal?.let { "driver: $it" }, stats)
         }
     }
 
@@ -344,6 +354,15 @@ object VideoBridge {
             input.readFully(head.array(), 0, 4)
             if (head.getInt(0) == MAGIC_SURFACE) {
                 addSurface(client, input, session)
+                continue
+            }
+            if (head.getInt(0) == MAGIC_REFUSED) {
+                input.readFully(head.array(), 4, 4)
+                val size = head.getInt(4)
+                if (size !in 0..MAX_MESSAGE) throw IOException("bad message size $size")
+                val text = ByteArray(size).also { input.readFully(it) }
+                stats.refusal = String(text)
+                Log.i(TAG, "The machine's driver refused a frame: ${stats.refusal}")
                 continue
             }
             input.readFully(head.array(), 4, 16)
@@ -574,4 +593,5 @@ object VideoBridge {
     private val MAGIC_WRITTEN = magic("VPIC")
     private val MAGIC_PICTURE = magic("VOUT")
     private val MAGIC_ERROR = magic("VERR")
+    private val MAGIC_REFUSED = magic("VREF")
 }
