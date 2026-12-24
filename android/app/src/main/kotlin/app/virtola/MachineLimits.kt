@@ -90,11 +90,14 @@ object CoreSet {
      * The [n] fastest cores (the higher numbered of equally fast ones,
      * which phones give the bigger cores), ascending; null if [n] is all of them.
      */
-    fun fastest(n: Int): List<Int>? {
-        if (n <= 0 || n >= count) return null
-        return (0 until count).sortedWith(compareByDescending<Int> { speeds[it] }.thenByDescending { it })
+    fun fastest(n: Int): List<Int>? =
+        fastest(n, speeds)?.also { Log.i(TAG, "Cores $it of $count (max kHz $speeds)") }
+
+    /** [fastest] for cores of the given [speeds] (one per core). */
+    internal fun fastest(n: Int, speeds: List<Long>): List<Int>? {
+        if (n <= 0 || n >= speeds.size) return null
+        return speeds.indices.sortedWith(compareByDescending<Int> { speeds[it] }.thenByDescending { it })
             .take(n).sorted()
-            .also { Log.i(TAG, "Cores $it of $count (max kHz ${speeds})") }
     }
 
     /**

@@ -26,6 +26,7 @@ on the phone (Android's location permission).
 
 import json
 import math
+import os
 import socket
 import sys
 import time
@@ -35,7 +36,8 @@ import gi
 gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib  # noqa: E402
 
-SOCKET = "/tmp/virtola-location.sock"
+# Elsewhere only for the tests (tests/guest).
+SOCKET = os.environ.get("VIRTOLA_LOCATION_SOCKET", "/tmp/virtola-location.sock")
 NAME = "org.freedesktop.GeoClue2"
 MANAGER = "/org/freedesktop/GeoClue2/Manager"
 # The stand-in ends this long after its last client, as geoclue does.

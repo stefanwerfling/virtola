@@ -50,8 +50,21 @@ without one. A release build for your own phones only:
 `flutter run --release`); it carries the debug key and must not be
 published.
 
-Kotlin unit tests: `cd android && ./gradlew :app:testDebugUnitTest`.
-Flutter tests: `flutter test`.
+### Tests
+
+`tests/run.sh` runs every test that needs no phone, as CI does on each push
+(`.github/workflows/ci.yml`; needs `dbus-daemon`, `python3-gi` and a C
+compiler besides Flutter):
+
+| Part | Where | What |
+|---|---|---|
+| Flutter app | `test/` | Machine list, settings, start and stop (`flutter test`) |
+| Android side | `android/app/src/test/` | Archive import checks, home encryption, core limits (`./gradlew :app:testDebugUnitTest`) |
+| Guest scripts | `tests/guest/` | The notification server and the GeoClue stand-in, against a private D-Bus daemon and a fake app socket |
+| Native helpers | `tests/native/` | The VA-API driver's Exp-Golomb and emulation prevention code, with sanitizers |
+
+The GPU (Turnip, virgl), video decoding, camera, sound and USB need the
+phone and are not covered by these tests.
 
 `third_party/proot/` describes the bundled proot binaries and their licenses.
 `termux-setup/` is the earlier approach with Termux and Termux:X11, kept for

@@ -1,0 +1,81 @@
+# Checks every push and pull request without a phone: the Flutter app, the
+# Android side (unit tests and a debug APK) and the scripts and native code
+# that run in a machine. What needs a phone (GPU, video, camera) is not covered.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FLUTTER_VERSION: 3.47.9
+
+jobs:
+  flutter:
+    name: Flutter (analyze, tests)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter analyze
+      - run: flutter test
+
+  android:
+    name: Android (unit tests, debug APK)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - uses: gradle/actions/setup-gradle@v4
+      # The native libraries are built by native/build.sh and committed;
+      # the APK only packs them.
+      - run: flutter build apk --debug
+      - name: Unit tests
+        working-directory: android
+        run: ./gradlew :app:testDebugUnitTest
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-test-results
+          path: build/app/test-results/testDebugUnitTest/
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: virtola-debug-apk
+          path: build/app/outputs/flutter-apk/app-debug.apk
+          retention-days: 7
+
+  guest:
+    name: Guest (bridges, native helpers)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dbus, PyGObject and a C compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            dbus-daemon python3-gi gir1.2-glib-2.0 gir1.2-gdkpixbuf-2.0 gcc
+      - name: Guest scripts
+        run: python3 -W error::ResourceWarning -m unittest discover -v -s tests/guest
+      - name: Native helpers
+        run: tests/native/run.sh

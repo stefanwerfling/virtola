@@ -51,7 +51,8 @@ try:
 except (ImportError, ValueError):
     Gtk = None
 
-SOCKET = "/tmp/virtola-notify.sock"
+# Elsewhere only for the tests (tests/guest).
+SOCKET = os.environ.get("VIRTOLA_NOTIFY_SOCKET", "/tmp/virtola-notify.sock")
 RETRY_SECONDS = 5
 ICON_SIZE = 96
 MAX_ICON_BYTES = 96 * 1024
@@ -450,4 +451,8 @@ def background():
 
 
 if __name__ == "__main__":
-    background()
+    # --foreground: stays the process that was started (for the tests).
+    if "--foreground" in sys.argv[1:]:
+        main(lambda: None)
+    else:
+        background()
