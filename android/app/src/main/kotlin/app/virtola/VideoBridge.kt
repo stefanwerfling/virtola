@@ -1,5 +1,6 @@
 package app.virtola
 
+import android.content.Context
 import android.media.MediaCodec
 import android.media.MediaCodecList
 import android.media.MediaFormat
@@ -8,6 +9,8 @@ import android.net.LocalSocket
 import android.net.LocalSocketAddress
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
+import android.os.SystemClock
 import android.system.Os
 import android.system.OsConstants
 import android.util.Log
@@ -34,6 +37,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * The program waits for each picture before it asks for the next frame, so
  * the decoder must hand out pictures right away: the low-latency variant is
  * used where there is one.
+ *
+ * While frames come in, the phone is kept from sleeping (see [Awake]).
  */
 object VideoBridge {
     private const val TAG = "VirtolaVideo"
@@ -43,6 +48,11 @@ object VideoBridge {
     private const val MAX_FRAME = 16 shl 20
     private const val MAX_SIZE = 4096
     private const val DEQUEUE_US = 20_000L
+
+    /** How long the phone stays awake after the last frame. */
+    private const val AWAKE_MS = 5_000L
+    /** How often a running video renews that. */
+    private const val AWAKE_RENEW_MS = 1_000L
 
     init {
         System.loadLibrary("virtola-video")
@@ -81,6 +91,35 @@ object VideoBridge {
         }
     }
 
+    /**
+     * Keeps the CPU running while one video plays. With the screen off and
+     * no charger the phone suspends whenever nothing holds a wake lock; a
+     * foreground service does not prevent that. Every suspend freezes the
+     * whole app and machine for about a second, so the pictures come late
+     * and Firefox, after a few late ones, gives up on the hardware decoder
+     * and decodes in software on the little cores it gets while the phone is
+     * locked. The lock times out on its own when frames stop
+     * coming (a paused video keeps its connection), so it is renewed now and
+     * then, not taken for the whole connection.
+     */
+    private class Awake(context: Context) {
+        private val lock = context.getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Virtola:video")
+            .apply { setReferenceCounted(false) }
+        private var renewed = 0L
+
+        fun frame() {
+            val now = SystemClock.elapsedRealtime()
+            if (renewed != 0L && now - renewed < AWAKE_RENEW_MS) return
+            renewed = now
+            lock.acquire(AWAKE_MS)
+        }
+
+        fun release() {
+            runCatching { if (lock.isHeld) lock.release() }
+        }
+    }
+
     private val MIME = mapOf(
         "vp9" to MediaFormat.MIMETYPE_VIDEO_VP9,
         "av1" to MediaFormat.MIMETYPE_VIDEO_AV1,
@@ -89,7 +128,8 @@ object VideoBridge {
     )
 
     /** Serves decoding requests from the machine until the result is closed. */
-    fun start(machineId: String, rootfs: File): Closeable {
+    fun start(context: Context, machineId: String, rootfs: File): Closeable {
+        val app = context.applicationContext
         val file = File(rootfs, SOCKET)
         file.delete()
         val listener = LocalSocket(LocalSocket.SOCKET_STREAM)
@@ -99,7 +139,7 @@ object VideoBridge {
         Thread {
             while (open.get()) {
                 val client = runCatching { server.accept() }.getOrNull() ?: break
-                Thread { client.use { serve(it) } }.apply { name = "video-client"; isDaemon = true }.start()
+                Thread { client.use { serve(app, it) } }.apply { name = "video-client"; isDaemon = true }.start()
             }
         }.apply { name = "video-$machineId"; isDaemon = true }.start()
         return Closeable {
@@ -111,7 +151,7 @@ object VideoBridge {
         }
     }
 
-    private fun serve(client: LocalSocket) {
+    private fun serve(context: Context, client: LocalSocket) {
         // Unbuffered: a surface's dma-buf comes with the read that takes
         // its message, and reading ahead would mix them up.
         val input = DataInputStream(client.inputStream)
@@ -135,13 +175,14 @@ object VideoBridge {
         out.write("OK\n".toByteArray())
         val done = AtomicBoolean(false)
         val session = Session()
+        val awake = Awake(context)
         val pictures = Thread { sendPictures(codec, session, out, done) }.apply {
             name = "video-out"
             isDaemon = true
             start()
         }
         try {
-            feedFrames(codec, client, input, session, done)
+            feedFrames(codec, client, input, session, awake, done)
         } catch (e: IOException) {
             // The machine closed the connection: the video is over.
         } catch (e: RuntimeException) {
@@ -149,6 +190,7 @@ object VideoBridge {
             sendError(out, e.message ?: "decoder failed")
         } finally {
             done.set(true)
+            awake.release()
             pictures.join(1000)
             runCatching { codec.stop() }
             codec.release()
@@ -201,7 +243,8 @@ object VideoBridge {
 
     /** Reads frames from the machine into the decoder until it closes. */
     private fun feedFrames(
-        codec: MediaCodec, client: LocalSocket, input: DataInputStream, session: Session, done: AtomicBoolean,
+        codec: MediaCodec, client: LocalSocket, input: DataInputStream, session: Session, awake: Awake,
+        done: AtomicBoolean,
     ) {
         val head = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
         val chunk = ByteArray(1 shl 16)
@@ -214,6 +257,7 @@ object VideoBridge {
             }
             input.readFully(head.array(), 4, 16)
             if (head.getInt(0) != MAGIC_FRAME) throw IOException("bad frame header")
+            awake.frame()
             val seq = head.getInt(4).toLong() and 0xffffffffL
             val size = head.getInt(12)
             if (head.getInt(8) and 1 != 0) session.targets[seq] = head.getInt(16)

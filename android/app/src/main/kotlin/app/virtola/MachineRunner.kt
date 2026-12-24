@@ -206,7 +206,7 @@ class MachineRunner(
             val outbox = FileTransfer.watchOutbox(context, runtime.rootfsDir(id))
             opened += java.io.Closeable { outbox.stopWatching() }
             val camera = CameraBridge.start(context, id, runtime.rootfsDir(id)).also { opened += it }
-            val video = VideoBridge.start(id, runtime.rootfsDir(id)).also { opened += it }
+            val video = VideoBridge.start(context, id, runtime.rootfsDir(id)).also { opened += it }
             val usb = UsbBridge.start(context, id, runtime.rootfsDir(id)).also { opened += it }
             Running(process, session, outbox, camera, video, usb, gpu, xServer, serial, locked || encrypted, machineName) to log
         } catch (e: Exception) {
