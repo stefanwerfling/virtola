@@ -85,6 +85,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
             Toast.makeText(this, "The machine is not running.", Toast.LENGTH_SHORT).show()
             return finish()
         }
+        NotificationBridge.tapped(intent)
         socketFile = runner.xSocket(machineId, session)
         fbFile = runner.framebuffer(machineId, session)
         screen = runner.screen(machineId)
@@ -159,6 +160,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     /** From the notification while showing: another machine shows anew. */
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
+        NotificationBridge.tapped(intent)
         if (intent.getStringExtra(EXTRA_MACHINE) != machineId) {
             setIntent(intent)
             recreate()

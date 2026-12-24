@@ -26,11 +26,14 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Shows a machine's desktop notifications on the phone. The desktop keeps
- * its own notification server; notify-bridge.py in the machine watches it
- * and sends each notification here over a Unix socket in the machine's
- * /tmp (protocol in notify-bridge.py). Swiping one away on the phone closes
- * it on the desktop too, and one the desktop closes goes from the phone.
+ * Shows a machine's desktop notifications on the phone, with their
+ * buttons. notify-bridge.py in the machine serves the notifications (and
+ * passes them on to the desktop's own server, which still shows them) and
+ * sends each here over a Unix socket in the machine's /tmp (protocol in
+ * notify-bridge.py). A button pressed, the notification tapped or swiped
+ * away on the phone goes back to the program that sent it, and one closed
+ * in the machine goes from the phone. If the desktop's server got its name
+ * first, the script only mirrors it: no buttons then ("mode" in the report).
  *
  * While the machine's desktop is on screen, its notifications show there
  * and are not posted on the phone as well.
@@ -43,8 +46,15 @@ object NotificationBridge : MachineServiceType {
     private const val CHANNEL = "machine-notifications"
     private const val URGENT_CHANNEL = "machine-notifications-urgent"
     private const val ACTION_DISMISSED = "app.virtola.NOTIFICATION_DISMISSED"
+    private const val ACTION_INVOKED = "app.virtola.NOTIFICATION_ACTION"
     private const val EXTRA_MACHINE = "machine"
     private const val EXTRA_ID = "id"
+    private const val EXTRA_KEY = "key"
+    /** On DesktopActivity's intent: the notification tapped to open it. */
+    const val EXTRA_NOTIFICATION = "app.virtola.notification"
+    const val EXTRA_NOTIFICATION_MACHINE = "app.virtola.notification_machine"
+    /** Android shows at most three buttons. */
+    private const val MAX_ACTIONS = 3
     private const val MAX_LINE = 512 * 1024
 
     override val id = "notifications"
@@ -80,7 +90,10 @@ object NotificationBridge : MachineServiceType {
                     else -> null
                 }
                 measured.put("notifications_enabled", manager.areNotificationsEnabled())
-                listOf("shown", "not_shown_desktop_visible", "dismissed_on_phone", "closed_on_desktop")
+                listOf(
+                    "shown", "not_shown_desktop_visible", "dismissed_on_phone", "tapped_on_phone",
+                    "actions_on_phone", "closed_on_desktop",
+                )
                     .forEach { runtime.put(it, 0) }
             }
             machines[machine.id] = state
@@ -109,24 +122,47 @@ object NotificationBridge : MachineServiceType {
         )
     }
 
-    /** Swiped away on the phone: the machine closes it on the desktop. */
+    /**
+     * Swiped away or a button pressed on the phone: the machine passes it on
+     * to the program (and closes the notification on the desktop).
+     */
     private fun registerReceiver(context: Context) {
         if (!receiverRegistered.compareAndSet(false, true)) return
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(c: Context, intent: Intent) {
                 val machine = machines[intent.getStringExtra(EXTRA_MACHINE) ?: return] ?: return
                 val n = intent.getIntExtra(EXTRA_ID, 0)
+                if (intent.action == ACTION_INVOKED) {
+                    val key = intent.getStringExtra(EXTRA_KEY) ?: return
+                    machine.report.change { count(this, "actions_on_phone") }
+                    // It stays on the phone until the machine closes it (a
+                    // resident one stays open after its buttons).
+                    write(machine, JSONObject().put("op", "action").put("id", n).put("key", key))
+                    return
+                }
                 machine.shown.remove(n)
                 machine.report.change { count(this, "dismissed_on_phone") }
                 write(machine, JSONObject().put("op", "dismissed").put("id", n))
             }
         }
-        val filter = IntentFilter(ACTION_DISMISSED)
+        val filter = IntentFilter(ACTION_DISMISSED).apply { addAction(ACTION_INVOKED) }
         if (Build.VERSION.SDK_INT >= 33) {
             context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
         } else {
             context.registerReceiver(receiver, filter)
         }
+    }
+
+    /** DesktopActivity opened from a notification: it was tapped (its default action). */
+    fun tapped(intent: Intent) {
+        val machine = machines[intent.getStringExtra(EXTRA_NOTIFICATION_MACHINE) ?: return] ?: return
+        val n = intent.getIntExtra(EXTRA_NOTIFICATION, 0)
+        // Once: the intent stays the activity's.
+        intent.removeExtra(EXTRA_NOTIFICATION_MACHINE)
+        if (n == 0) return
+        machine.shown.remove(n)
+        machine.report.change { count(this, "tapped_on_phone") }
+        write(machine, JSONObject().put("op", "clicked").put("id", n))
     }
 
     private fun count(part: HardwareReport.Part, key: String) {
@@ -185,8 +221,9 @@ object NotificationBridge : MachineServiceType {
     private fun handle(context: Context, machine: Machine, message: JSONObject) {
         val manager = context.getSystemService(NotificationManager::class.java)
         val n = message.optInt("id")
-        if (n == 0) return
+        if (n == 0 && message.optString("op") != "hello") return
         when (message.optString("op")) {
+            "hello" -> machine.report.change { measured.put("mode", message.optString("mode")) }
             "show" -> {
                 if (visibleMachine == machine.id) {
                     machine.report.change { count(this, "not_shown_desktop_visible") }
@@ -217,10 +254,26 @@ object NotificationBridge : MachineServiceType {
         )
         val open = active?.let {
             PendingIntent.getActivity(
-                context, code, DesktopActivity.intent(context, it),
+                context, code,
+                DesktopActivity.intent(context, it)
+                    .putExtra(EXTRA_NOTIFICATION_MACHINE, machine.id).putExtra(EXTRA_NOTIFICATION, n),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
         }
+        val actions = message.optJSONArray("actions")
+        val buttons = (0 until (actions?.length() ?: 0)).mapNotNull { i ->
+            val pair = actions?.optJSONArray(i) ?: return@mapNotNull null
+            val key = pair.optString(0).takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            val label = pair.optString(1).ifBlank { key }
+            val intent = PendingIntent.getBroadcast(
+                // One request code per button too.
+                context, (code * 31 + i + 1) and 0x7fffffff,
+                Intent(ACTION_INVOKED).setPackage(context.packageName)
+                    .putExtra(EXTRA_MACHINE, machine.id).putExtra(EXTRA_ID, n).putExtra(EXTRA_KEY, key),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            Notification.Action.Builder(null, label, intent).build()
+        }.take(MAX_ACTIONS)
         val summary = message.optString("summary")
         // Bodies may carry the simple markup of the notification spec (b, i, u, a, img).
         val body = Html.fromHtml(message.optString("body"), Html.FROM_HTML_MODE_COMPACT).toString().trim()
@@ -243,6 +296,7 @@ object NotificationBridge : MachineServiceType {
             .setDeleteIntent(dismissed)
             .apply { open?.let(::setContentIntent) }
             .apply { picture?.let(::setLargeIcon) }
+            .apply { buttons.forEach(::addAction) }
             .setAutoCancel(true)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setPublicVersion(public)
