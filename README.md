@@ -68,6 +68,10 @@ compiler besides Flutter):
 The GPU (Turnip, virgl), video decoding, camera, sound and USB need the
 phone and are not covered by these tests.
 
+[`docs/mesa.md`](docs/mesa.md) lists the Mesa builds (Turnip, Zink, the X
+server's headers), their versions, the patches on them and what to test
+when a version changes.
+
 `third_party/proot/` describes the bundled proot binaries and their licenses.
 `termux-setup/` is the earlier approach with Termux and Termux:X11, kept for
 reference.
