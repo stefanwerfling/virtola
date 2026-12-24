@@ -19,7 +19,16 @@ import java.util.concurrent.TimeUnit
  * Android owns the network interfaces. A stand-in service in the machine
  * reads the state file this bridge keeps up to date.
  */
-object NetworkBridge {
+object NetworkBridge : MachineServiceType {
+    override val id = "network"
+
+    override fun open(machine: MachineServiceContext): MachineService {
+        File(machine.rootfs, GUEST_PATH.removePrefix("/")).mkdirs()
+        return object : MachineService {
+            override val binds = listOf(ContainerRuntime.Bind(directory(machine.context).path, GUEST_PATH))
+        }
+    }
+
     private const val TAG = "VirtolaNetwork"
 
     /** Where machines see the state file's folder. */

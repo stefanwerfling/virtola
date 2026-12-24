@@ -89,9 +89,7 @@ class ContainerService : Service() {
         // while Virtola is in the background. Android only grants them while
         // the app is in the foreground, so they are added again whenever the
         // desktop shows (see allowDevices).
-        var devices = 0
-        if (AudioBridge.hasMicrophonePermission(this)) devices = devices or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-        if (CameraBridge.hasPermission(this)) devices = devices or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+        val devices = MachineServices.foregroundTypes(this)
         if (devices != 0 && runCatching { startForeground(NOTIFICATION_ID, notification, special or devices) }.isSuccess) {
             return
         }

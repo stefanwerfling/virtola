@@ -3,7 +3,6 @@ package app.virtola
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
-import android.content.pm.PackageManager
 import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
@@ -45,7 +44,23 @@ import java.util.concurrent.atomic.AtomicBoolean
  * turns that make the picture upright, then I420), or "ERR <reason>". The
  * camera is on exactly as long as the connection lasts.
  */
-object CameraBridge {
+object CameraBridge : MachineServiceType {
+    override val id = "camera"
+    override val permission = Manifest.permission.CAMERA
+    override val foregroundType = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+
+    override fun open(machine: MachineServiceContext): MachineService = object : MachineService {
+        private var server: Closeable? = null
+
+        override fun started() {
+            server = start(machine.context, machine.id, machine.rootfs)
+        }
+
+        override fun close() {
+            server?.close()
+        }
+    }
+
     private const val TAG = "VirtolaCamera"
 
     /** Relative to the root filesystem (see virtola-camera.c). */
@@ -56,14 +71,7 @@ object CameraBridge {
     /** START_TIMEOUT_MS in virtola-camera.c. */
     private const val GUEST_WAIT_MS = 30_000L
 
-    /**
-     * Asks the user for camera access; set by the visible desktop, since only
-     * an activity can ask. Called on a background thread.
-     */
-    @Volatile var askForCamera: (() -> Unit)? = null
-
-    fun hasPermission(context: Context) =
-        context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+    private fun hasPermission(context: Context) = MachineServices.hasPermission(context, permission)
 
     /** Serves camera requests from the machine until the result is closed. */
     fun start(context: Context, machineId: String, rootfs: File): Closeable {
@@ -90,7 +98,10 @@ object CameraBridge {
     }
 
     private fun serve(context: Context, client: LocalSocket) {
-        client.use { serveRequest(context, it) }
+        // The machine may hang up at any point (a program giving up while
+        // the user is asked for the camera); that must not end the app.
+        runCatching { client.use { serveRequest(context, it) } }
+            .onFailure { Log.d(TAG, "Camera client ended: ${it.message}") }
     }
 
     private fun serveRequest(context: Context, client: LocalSocket) {
@@ -143,7 +154,7 @@ object CameraBridge {
 
     private fun awaitPermission(context: Context): Boolean {
         if (hasPermission(context)) return true
-        askForCamera?.invoke()
+        MachineServices.askFor?.invoke(Manifest.permission.CAMERA)
         val end = System.currentTimeMillis() + PERMISSION_WAIT_MS
         while (System.currentTimeMillis() < end) {
             Thread.sleep(250)

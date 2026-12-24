@@ -2,7 +2,6 @@ package app.virtola
 
 import android.Manifest
 import android.content.Context
-import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -24,7 +23,19 @@ import java.io.File
  * virtola-audio-watch in the machine tells which of the two is in use, so
  * neither the phone's audio nor PulseAudio run while the machine is quiet.
  */
-object AudioBridge {
+object AudioBridge : MachineServiceType {
+    override val id = "audio"
+    override val permission = Manifest.permission.RECORD_AUDIO
+    override val foregroundType = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+
+    override fun open(machine: MachineServiceContext): MachineService = object : MachineService {
+        private val running = java.util.concurrent.atomic.AtomicBoolean(true)
+
+        override fun started() = start(machine.context, machine.id, machine.rootfs) { running.get() }
+
+        override fun close() = running.set(false)
+    }
+
     private const val TAG = "VirtolaAudio"
 
     /** The socket, relative to the root filesystem (see virtola.pa). */
@@ -42,14 +53,7 @@ object AudioBridge {
     private const val MIC_ACTIVE = "tmp/virtola-mic-active"
     private const val MIC_POLL_MS = 500L
 
-    /**
-     * Asks the user for microphone access; set by the visible desktop, since
-     * only an activity can ask. Called on a background thread.
-     */
-    @Volatile var askForMicrophone: (() -> Unit)? = null
-
-    fun hasMicrophonePermission(context: Context) =
-        context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    private fun hasMicrophonePermission(context: Context) = MachineServices.hasPermission(context, permission)
 
     /** Connects sound while [isRunning]; reconnects when PulseAudio restarts. */
     fun start(context: Context, machineId: String, rootfs: File, isRunning: () -> Boolean) {
@@ -160,7 +164,7 @@ object AudioBridge {
                     hasMicrophonePermission(context) ->
                         runCatching { record(socket, ::wanted) }
                             .onFailure { Log.d(TAG, "Microphone stream ended: ${it.message}") }
-                    !asked -> askForMicrophone?.let { asked = true; it() }
+                    !asked -> MachineServices.askFor?.let { asked = true; it(Manifest.permission.RECORD_AUDIO) }
                 }
                 Thread.sleep(MIC_POLL_MS)
             }

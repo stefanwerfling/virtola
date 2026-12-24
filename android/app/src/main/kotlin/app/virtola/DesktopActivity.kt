@@ -242,11 +242,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     override fun onResume() {
         super.onResume()
         clipboard.addPrimaryClipChangedListener(clipListener)
-        AudioBridge.askForMicrophone = { askFor(Manifest.permission.RECORD_AUDIO) }
-        CameraBridge.askForCamera = { askFor(Manifest.permission.CAMERA) }
-        if (AudioBridge.hasMicrophonePermission(this) || CameraBridge.hasPermission(this)) {
-            ContainerService.allowDevices(this)
-        }
+        MachineServices.askFor = { askFor(it) }
+        if (MachineServices.foregroundTypes(this) != 0) ContainerService.allowDevices(this)
         running = true
         shownAt = android.os.SystemClock.uptimeMillis()
         val previous = renderThread
@@ -300,8 +297,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onPause() {
         clipboard.removePrimaryClipChangedListener(clipListener)
-        AudioBridge.askForMicrophone = null
-        CameraBridge.askForCamera = null
+        MachineServices.askFor = null
         running = false
         synchronized(lock) { lock.notifyAll() }
         // The render thread ends by itself; the next one waits for that.

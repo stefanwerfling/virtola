@@ -18,7 +18,22 @@ import java.util.Locale
  * the desktop user's download folder; `virtola-send` in a machine opens
  * Android's share menu for files from Linux.
  */
-object FileTransfer {
+object FileTransfer : MachineServiceType {
+    override val id = "files"
+
+    /** Shares what the machine puts in its outbox while it runs (see [watchOutbox]). */
+    override fun open(machine: MachineServiceContext): MachineService = object : MachineService {
+        private var outbox: FileObserver? = null
+
+        override fun started() {
+            outbox = watchOutbox(machine.context, machine.rootfs)
+        }
+
+        override fun close() {
+            outbox?.stopWatching()
+        }
+    }
+
     private const val TAG = "VirtolaTransfer"
 
     /** Where `virtola-send` drops requests (one guest path per line). */

@@ -31,16 +31,10 @@ class MachineRunner(
     private class Running(
         val process: Process,
         val session: Session,
-        val outbox: android.os.FileObserver,
-        val camera: java.io.Closeable,
-        /** Hardware video decoding for the machine's VA-API driver. */
-        val video: java.io.Closeable,
-        val usb: java.io.Closeable,
-        /** The way to the GPU; null when the machine draws on the CPU. */
-        val gpu: GpuBridge.Gpu?,
+        /** The machine's services (MachineServices) and X server, in the order they opened. */
+        val opened: List<java.io.Closeable>,
         /** The X server outside the machine; null if the machine runs its own. */
         val xServer: XServer?,
-        val serial: java.io.Closeable,
         /** Locked machines leave no pictures of their screen behind. */
         val locked: Boolean,
         /** The machine's name, for the notification. */
@@ -170,17 +164,10 @@ class MachineRunner(
                 height.coerceIn(480, 4320),
                 margin.coerceAtLeast(0),
             )
-            File(runtime.rootfsDir(id), NetworkBridge.GUEST_PATH.removePrefix("/")).mkdirs()
-            val binds = (if (shareStorage) sharedStorageBinds(id) else emptyList()) +
-                ContainerRuntime.Bind(BatteryBridge.directory(context).path, BatteryBridge.GUEST_PATH) +
-                ContainerRuntime.Bind(NetworkBridge.directory(context).path, NetworkBridge.GUEST_PATH)
             val hardware = HardwareReport(context, runtime.rootfsDir(id))
-            val gpu = if (useGpu) {
-                GpuBridge.start(context, id, runtime.rootfsDir(id), hardware.part("gpu"))?.also { opened += it }
-            } else {
-                hardware.part("gpu").fallback = "turned off for the machine: OpenGL on the CPU"
-                null
-            }
+            val machine = MachineServiceContext(context.applicationContext, id, runtime.rootfsDir(id), hardware, useGpu)
+            val services = MachineServices.types.mapNotNull { type -> type.open(machine)?.also { opened += it } }
+            val gpu = services.filterIsInstance<GpuBridge.Gpu>().firstOrNull()
             val xServer = if (canRunNativeX(runtime.rootfsDir(id))) {
                 XServer.start(context, runtime, id, session, log, gpu?.xServerEnv.orEmpty()) {
                     running[id]?.let { r ->
@@ -191,16 +178,15 @@ class MachineRunner(
             } else {
                 null
             }
-            // DRI3: GPU pictures go to the X server without copying.
-            if (gpu != null) hardware.part("gpu").measured.put("presentation", if (xServer != null) "dri3" else "copy")
-            val serial = SerialBridge.start(context, id).also { opened += it }
+            val boot = MachineService.Boot(dri3 = xServer != null, gpu = hardware.part(GpuBridge.id).backend)
+            val serviceEnv = services.fold(emptyMap<String, String>()) { env, service -> env + service.boot(boot) }
             val process = runtime.startProcess(
                 id,
                 // Language and time zone first, if they changed (a few
                 // seconds the first time a language is used).
                 "/bin/sh $SETTINGS_SCRIPT; exec /bin/sh $BOOT_SCRIPT",
                 log,
-                binds = binds + serial.binds + gpu?.binds.orEmpty(),
+                binds = (if (shareStorage) sharedStorageBinds(id) else emptyList()) + services.flatMap { it.binds },
                 env = mapOf(
                     "VIRTOLA_DISPLAY" to session.display.toString(),
                     "VIRTOLA_WIDTH" to session.width.toString(),
@@ -209,29 +195,18 @@ class MachineRunner(
                     "VIRTOLA_LOCALE" to (locale ?: MachineInstaller.androidLocale()),
                     // The time zone always follows the phone's.
                     "VIRTOLA_TZ" to java.util.TimeZone.getDefault().id,
-                ) + FIREFOX_ENV + (gpu?.env(dri3 = xServer != null) ?: emptyMap()) + (if (xServer != null) XServer.BOOT_ENV else emptyMap()),
+                ) + FIREFOX_ENV + serviceEnv + (if (xServer != null) XServer.BOOT_ENV else emptyMap()),
             ).also { started = it }
-            val outbox = FileTransfer.watchOutbox(context, runtime.rootfsDir(id))
-            opened += java.io.Closeable { outbox.stopWatching() }
-            val camera = CameraBridge.start(context, id, runtime.rootfsDir(id)).also { opened += it }
-            val video = VideoBridge.start(context, id, runtime.rootfsDir(id), hardware.part("video")).also { opened += it }
-            // The machine's programs reach the VA-API driver only with Turnip
-            // and the app's X server (GpuBridge's DRI3 environment).
-            val vaApi = gpu != null && xServer != null && hardware.part("gpu").backend == "turnip"
-            hardware.part("video").change {
-                measured.put("va_api", vaApi)
-                if (!vaApi) fallback = "VA-API not offered to the machine (needs Turnip and the app's X server): decoded in software"
-            }
+            services.forEach { it.started() }
             hardware.publish()
-            val usb = UsbBridge.start(context, id, runtime.rootfsDir(id)).also { opened += it }
-            Running(process, session, outbox, camera, video, usb, gpu, xServer, serial, locked || encrypted, machineName) to log
+            Running(process, session, opened.toList(), xServer, locked || encrypted, machineName) to log
         } catch (e: Exception) {
             started?.let { p ->
                 processId(p)?.let { root -> (guestProcesses(root) + root).forEach { signal(it, OsConstants.SIGKILL) } }
                     ?: p.destroy()
                 p.waitFor(5, TimeUnit.SECONDS)
             }
-            opened.asReversed().forEach { runCatching { it.close() } }
+            closeAll(opened)
             if (encrypted) {
                 runCatching { HomeVault.seal(id, machineDir(id), runtime.rootfsDir(id)) }
                     .onFailure { android.util.Log.e(TAG, "Cannot seal the home of $id after a failed start", it) }
@@ -249,19 +224,12 @@ class MachineRunner(
         emitStatus(id, running = true, session = session)
         ContainerService.update(context)
         watchForSessionFailure(id, entry, log)
-        AudioBridge.start(context, id, runtime.rootfsDir(id)) { running[id] === entry }
         Virtola.monitor(context).start()
 
         Thread {
             val code = process.waitFor()
             running.remove(id, entry)
-            entry.outbox.stopWatching()
-            entry.camera.close()
-            entry.video.close()
-            entry.usb.close()
-            entry.gpu?.close()
-            entry.xServer?.close()
-            entry.serial.close()
+            closeAll(entry.opened)
             if (HomeVault.exists(machineDir(id))) {
                 runCatching { HomeVault.seal(id, machineDir(id), runtime.rootfsDir(id)) }
                     .onFailure {
@@ -280,6 +248,13 @@ class MachineRunner(
             Virtola.monitor(context).refreshDisk(id)
             entry.ended.countDown()
         }.apply { name = "machine-$id" }.start()
+    }
+
+    /** Closes what a machine opened, the last first; one failing does not keep the others open. */
+    private fun closeAll(opened: List<java.io.Closeable>) {
+        for (c in opened.asReversed()) {
+            runCatching { c.close() }.onFailure { android.util.Log.w(TAG, "Cannot close $c", it) }
+        }
     }
 
     /**

@@ -15,7 +15,13 @@ import java.io.File
  * (a battery and a mains adapter) and machines see it there through a proot
  * bind. UPower reads it like a real battery, so desktop battery applets work.
  */
-object BatteryBridge {
+object BatteryBridge : MachineServiceType {
+    override val id = "battery"
+
+    override fun open(machine: MachineServiceContext): MachineService = object : MachineService {
+        override val binds = listOf(ContainerRuntime.Bind(directory(machine.context).path, GUEST_PATH))
+    }
+
     private const val TAG = "VirtolaBattery"
 
     /** Where machines see the files. */

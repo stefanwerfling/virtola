@@ -4,7 +4,6 @@ import android.content.Context
 import android.system.Os
 import android.system.OsConstants
 import android.util.Log
-import java.io.Closeable
 import java.io.File
 
 /**
@@ -25,7 +24,18 @@ import java.io.File
  * The server forks a process for each program that connects, so one crashing
  * program does not take the others with it.
  */
-object GpuBridge {
+object GpuBridge : MachineServiceType {
+    override val id = "gpu"
+
+    override fun open(machine: MachineServiceContext): MachineService? {
+        val report = machine.report.part(id)
+        if (!machine.useGpu) {
+            report.fallback = "turned off for the machine: OpenGL on the CPU"
+            return null
+        }
+        return start(machine.context, machine.id, machine.rootfs, report)
+    }
+
     private const val TAG = "VirtolaGpu"
     private const val SERVER = "libvirgl.so"
     /** Mesa's default vtest socket, relative to the root filesystem. */
@@ -83,20 +93,24 @@ object GpuBridge {
 
     /** The way a machine reaches the GPU; closing it ends what it started. */
     class Gpu(
+        private val report: HardwareReport.Part,
         private val baseEnv: Map<String, String>,
         private val copyPresentEnv: Map<String, String> = emptyMap(),
         private val dri3Env: Map<String, String> = emptyMap(),
         /** Folders the machine needs to see (the render node). */
-        val binds: List<ContainerRuntime.Bind> = emptyList(),
+        override val binds: List<ContainerRuntime.Bind> = emptyList(),
         /** Environment for XServer in the app (the device DRI3 hands out). */
         val xServerEnv: Map<String, String> = emptyMap(),
         private val onClose: () -> Unit = {},
-    ) : Closeable {
+    ) : MachineService {
         /**
-         * Environment for the machine; [dri3] if its X server takes GPU
+         * Environment for the machine; with DRI3 its X server takes GPU
          * buffers (XServer), so frames need not be copied through the socket.
          */
-        fun env(dri3: Boolean) = baseEnv + if (dri3) dri3Env else copyPresentEnv
+        override fun boot(boot: MachineService.Boot): Map<String, String> {
+            report.change { measured.put("presentation", if (boot.dri3) "dri3" else "copy") }
+            return baseEnv + if (boot.dri3) dri3Env else copyPresentEnv
+        }
 
         override fun close() = onClose()
     }
@@ -124,12 +138,12 @@ object GpuBridge {
             report.fallback = if (node == null) "no render node: Firefox decodes video in software" else null
             Log.i(TAG, "$id uses Zink on Turnip" + if (node != null) " with a render node" else "")
             return Gpu(
-                TURNIP_ENV, COPY_PRESENT_ENV, DRI3_ENV,
+                report, TURNIP_ENV, COPY_PRESENT_ENV, DRI3_ENV,
                 binds = node?.binds.orEmpty(),
                 xServerEnv = if (node != null) mapOf("VFB_DRI3_DEVICE" to KGSL) else emptyMap(),
             )
         }
-        val virgl = startVirgl(context, id, rootfs)
+        val virgl = startVirgl(context, id, rootfs, report)
         report.measured.put("render_node", false)
         report.backend = if (virgl.gpu != null) "virgl" else "none"
         report.fallback = if (virgl.gpu != null) "no Turnip: $noTurnip" else "no Turnip: $noTurnip; no virgl: ${virgl.why}"
@@ -198,7 +212,7 @@ object GpuBridge {
      * Starts the virgl server for a machine. Closing the result's [Virgl.gpu]
      * ends the server and the processes it forked.
      */
-    private fun startVirgl(context: Context, id: String, rootfs: File): Virgl {
+    private fun startVirgl(context: Context, id: String, rootfs: File, report: HardwareReport.Part): Virgl {
         val server = File(context.applicationInfo.nativeLibraryDir, SERVER)
         if (!server.canExecute()) return Virgl(null, "$SERVER missing")
         val socket = File(rootfs, SOCKET).apply { delete() }
@@ -221,7 +235,7 @@ object GpuBridge {
             stop(process, socket)
             return Virgl(null, "server did not start (see gpu.log)")
         }
-        return Virgl(Gpu(VIRGL_ENV) { stop(process, socket) })
+        return Virgl(Gpu(report, VIRGL_ENV) { stop(process, socket) })
     }
 
     private fun stop(process: Process, socket: File) {

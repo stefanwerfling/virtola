@@ -8,7 +8,6 @@ import com.hoho.android.usbserial.driver.CdcAcmSerialDriver
 import com.hoho.android.usbserial.driver.UsbSerialDriver
 import com.hoho.android.usbserial.driver.UsbSerialPort
 import com.hoho.android.usbserial.driver.UsbSerialProber
-import java.io.Closeable
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
@@ -30,7 +29,11 @@ import java.util.concurrent.TimeUnit
  * offer nothing else); programs cannot set DTR and RTS themselves; one port
  * per adapter; the ports are always there, with or without an adapter.
  */
-object SerialBridge {
+object SerialBridge : MachineServiceType {
+    override val id = "serial"
+
+    override fun open(machine: MachineServiceContext): MachineService = start(machine.context, machine.id)
+
     private const val TAG = "VirtolaSerial"
     private const val HELPER = "libvirtola-serial.so"
     private const val READ_TIMEOUT_MS = 200
@@ -50,7 +53,7 @@ object SerialBridge {
     }
 
     /** A running machine's ports: the binds for its start, and how to end them. */
-    class Ports(val binds: List<ContainerRuntime.Bind>, private val onClose: () -> Unit) : Closeable {
+    class Ports(override val binds: List<ContainerRuntime.Bind>, private val onClose: () -> Unit) : MachineService {
         override fun close() = onClose()
     }
 

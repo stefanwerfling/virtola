@@ -51,7 +51,33 @@ import java.util.concurrent.atomic.AtomicInteger
  * refused (and why: by the app, or by the driver in the machine, VREF),
  * failed, or unused.
  */
-object VideoBridge {
+object VideoBridge : MachineServiceType {
+    override val id = "video"
+
+    override fun open(machine: MachineServiceContext): MachineService = object : MachineService {
+        private val report = machine.report.part(id)
+        private var server: Closeable? = null
+
+        override fun boot(boot: MachineService.Boot): Map<String, String> {
+            // The machine's programs reach the VA-API driver only with Turnip
+            // and the app's X server (GpuBridge's DRI3 environment).
+            val vaApi = boot.dri3 && boot.gpu == "turnip"
+            report.change {
+                measured.put("va_api", vaApi)
+                if (!vaApi) fallback = "VA-API not offered to the machine (needs Turnip and the app's X server): decoded in software"
+            }
+            return emptyMap()
+        }
+
+        override fun started() {
+            server = start(machine.context, machine.id, machine.rootfs, report)
+        }
+
+        override fun close() {
+            server?.close()
+        }
+    }
+
     private const val TAG = "VirtolaVideo"
 
     /** Relative to the root filesystem (SOCKET_PATH in virtola-va.c). */

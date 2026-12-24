@@ -34,7 +34,21 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Programs see devices that are there when they start; there are no hotplug
  * events. Serial adapters are lent as serial ports instead (see SerialBridge).
  */
-object UsbBridge {
+object UsbBridge : MachineServiceType {
+    override val id = "usb"
+
+    override fun open(machine: MachineServiceContext): MachineService = object : MachineService {
+        private var server: Closeable? = null
+
+        override fun started() {
+            server = start(machine.context, machine.id, machine.rootfs)
+        }
+
+        override fun close() {
+            server?.close()
+        }
+    }
+
     private const val TAG = "VirtolaUsb"
     private const val ACTION_PERMISSION = "app.virtola.USB_PERMISSION"
 
@@ -261,7 +275,8 @@ object UsbBridge {
         Thread {
             while (running.get()) {
                 val client = runCatching { server.accept() }.getOrNull() ?: break
-                client.use { answer(it) }
+                // A program that hangs up before the answer must not end the app.
+                runCatching { client.use { answer(it) } }.onFailure { Log.d(TAG, "USB client ended: ${it.message}") }
             }
         }.apply { name = "usb-$id"; isDaemon = true }.start()
         return Closeable {
