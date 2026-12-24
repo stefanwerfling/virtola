@@ -1,0 +1,8 @@
+# Installed by Virtola. The phone knows where it is; geoclue would look
+# for Wi-Fi networks and a GPS it cannot reach here, so a small bridge
+# gives programs the phone's location (asked of the phone only while one
+# wants it).
+[D-BUS Service]
+Name=org.freedesktop.GeoClue2
+Exec=/usr/bin/python3 /usr/local/lib/virtola/location-bridge.py
+User=root
