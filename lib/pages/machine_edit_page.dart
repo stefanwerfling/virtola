@@ -185,6 +185,9 @@ class _MachineEditPageState extends State<MachineEditPage> {
                     max: _maxCpu.toDouble(),
                     divisions: _maxCpu > 1 ? _maxCpu - 1 : null,
                     onChanged: (v) => setState(() => _cpu = v.round()),
+                    hint: _cpu < _maxCpu
+                        ? 'Runs on the $_cpu fastest cores.'
+                        : null,
                   ),
                   _SliderTile(
                     label: 'Memory',
@@ -197,7 +200,8 @@ class _MachineEditPageState extends State<MachineEditPage> {
                         : null,
                     onChanged: (v) => setState(() => _ramMb = v.round()),
                     hint: _backend == MachineBackend.container
-                        ? 'Container mode: guideline only (monitored).'
+                        ? 'Container mode: not enforced; Virtola warns when '
+                            'the machine uses more.'
                         : null,
                   ),
                   _SliderTile(
@@ -210,7 +214,8 @@ class _MachineEditPageState extends State<MachineEditPage> {
                     onChanged: (v) => setState(() => _diskGb = v.round()),
                     hint:
                         'Free on device: ${widget.host.freeStorageGb} GB'
-                        '${_isNew ? '' : ' - shrinking is not possible'}',
+                        '${_isNew ? '' : ' - shrinking is not possible'}'
+                        ' - Virtola warns when the machine grows past it',
                   ),
                   const SizedBox(height: 8),
                   Text(

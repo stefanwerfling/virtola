@@ -13,7 +13,8 @@ run at close to native speed.
 
 ## Features
 
-- Several machines side by side, each with its own cores, memory and disk limit
+- Several machines side by side, each with its own number of cores, and a
+  memory and disk size Virtola warns about (see [Machine limits](#machine-limits))
 - Desktop with touch, mouse and keyboard: zoom and move with two fingers or
   the floating tool button, the phone's keyboard with a row of extra keys
   (Esc, Tab, Ctrl, Alt, arrows, F1–F12)
@@ -87,6 +88,22 @@ beyond what Virtola itself may do.
 a machine only if you would also trust it with the permissions you gave
 Virtola. For untrusted code, use a real virtual machine (for example Android's
 Virtualization Framework on phones that offer it) instead.
+
+### Machine limits
+
+Android gives apps no control groups, so of a machine's three limits only the
+cores are enforced:
+
+| Limit | Enforced? | How |
+|---|---|---|
+| Cores | Yes | The machine's processes run on that many of the phone's cores (the fastest), as their CPU affinity; programs in the machine see that many (`nproc`). Android moving Virtola between foreground and background makes the kernel drop the affinity; Virtola sets it again within about two seconds. Should Android put Virtola among background apps (its foreground service normally prevents that), it allows only the small cores, and the machine gets those. |
+| Memory | No, watched | Virtola measures what the machine's processes use (PSS) and shows a notification when it goes over the limit. Nothing is stopped; Android itself ends the machine if the phone runs out of memory. Programs in the machine see the phone's whole memory (`/proc/meminfo`). |
+| Disk | No, watched | Virtola measures the machine's folder and shows a notification when it grows past the limit. Nothing is refused. |
+
+Virtola's own helpers (the X server, the GPU and device bridges) do not count
+towards a machine's cores or memory. The machine's hardware report
+(`/var/lib/virtola/hardware.json`, part `limits`) shows which cores it got and
+whether a limit was crossed.
 
 ### What the protections do and do not cover
 

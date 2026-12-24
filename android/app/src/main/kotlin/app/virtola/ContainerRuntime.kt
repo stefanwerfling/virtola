@@ -73,9 +73,11 @@ class ContainerRuntime(private val context: Context) {
         log: File,
         env: Map<String, String> = emptyMap(),
         binds: List<Bind> = emptyList(),
+        /** Changes the command line, e.g. to start it on fewer cores (MachineLimits.wrap). */
+        wrap: (List<String>) -> List<String> = { it },
     ): Process {
         log.parentFile?.mkdirs()
-        return processBuilder(containerCommand(machineId, command, env, binds))
+        return processBuilder(wrap(containerCommand(machineId, command, env, binds)))
             .redirectOutput(ProcessBuilder.Redirect.appendTo(log))
             .start()
             .also { it.outputStream.close() }

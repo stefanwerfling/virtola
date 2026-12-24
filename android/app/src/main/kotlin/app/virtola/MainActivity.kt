@@ -209,9 +209,14 @@ class MainActivity : FlutterActivity() {
                         val locked = call.argument<Boolean>("locked") ?: false
                         val password = call.argument<String>("password")
                         val locale = MachineInstaller.checkedLocale(call.argument<String>("language"))
+                        val limits = MachineLimits(
+                            cores = call.argument<Int>("cpuCores") ?: 0,
+                            memoryMb = call.argument<Int>("ramMb") ?: 0,
+                            diskMb = (call.argument<Int>("diskGb") ?: 0) * 1024,
+                        )
                         background(result) {
                             val name = call.argument<String>("name")?.take(80) ?: id
-                            runner.start(id, w, h, margin, share, gpu, locked, password, locale, name)
+                            runner.start(id, w, h, margin, share, gpu, locked, password, locale, name, limits)
                         }
                     }
                 }

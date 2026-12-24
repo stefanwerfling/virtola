@@ -17,7 +17,7 @@ internal fun processId(process: Process): Int? = runCatching {
  * process executing the machine's boot script.
  */
 class MachineRunner(
-    private val context: Context,
+    val context: Context,
     private val runtime: ContainerRuntime,
 ) {
     /**
@@ -39,6 +39,9 @@ class MachineRunner(
         val locked: Boolean,
         /** The machine's name, for the notification. */
         val name: String,
+        val limits: MachineLimits,
+        /** The hardware report's part for [limits]. */
+        val limitsReport: HardwareReport.Part,
         @Volatile var stopRequested: Boolean = false,
         /** Counted down once the machine has ended and its home is sealed. */
         val ended: java.util.concurrent.CountDownLatch = java.util.concurrent.CountDownLatch(1),
@@ -80,6 +83,10 @@ class MachineRunner(
     fun consoleLog(id: String) = File(machineDir(id), "console.log")
 
     fun session(id: String): Session? = running[id]?.session
+
+    /** A running machine's limits, its name and their report part (MachineMonitor watches them). */
+    fun limits(id: String): Triple<MachineLimits, String, HardwareReport.Part>? =
+        running[id]?.let { Triple(it.limits, it.name, it.limitsReport) }
 
     /**
      * A picture of the machine's desktop as JPEG: taken now while it runs,
@@ -128,6 +135,7 @@ class MachineRunner(
         /** Linux's language, e.g. "de_DE.UTF-8"; null for the phone's. */
         locale: String? = null,
         machineName: String = id,
+        limits: MachineLimits = MachineLimits(0, 0, 0),
     ) {
         MachineInstaller.validateId(id)
         if (running.containsKey(id)) return
@@ -187,6 +195,7 @@ class MachineRunner(
                 "/bin/sh $SETTINGS_SCRIPT; exec /bin/sh $BOOT_SCRIPT",
                 log,
                 binds = (if (shareStorage) sharedStorageBinds(id) else emptyList()) + services.flatMap { it.binds },
+                wrap = limits::wrap,
                 env = mapOf(
                     "VIRTOLA_DISPLAY" to session.display.toString(),
                     "VIRTOLA_WIDTH" to session.width.toString(),
@@ -198,8 +207,12 @@ class MachineRunner(
                 ) + FIREFOX_ENV + serviceEnv + (if (xServer != null) XServer.BOOT_ENV else emptyMap()),
             ).also { started = it }
             services.forEach { it.started() }
+            val limitsReport = hardware.part(MachineLimits.ID)
+            limits.report(limitsReport)
             hardware.publish()
-            Running(process, session, opened.toList(), xServer, locked || encrypted, machineName) to log
+            Running(
+                process, session, opened.toList(), xServer, locked || encrypted, machineName, limits, limitsReport,
+            ) to log
         } catch (e: Exception) {
             started?.let { p ->
                 processId(p)?.let { root -> (guestProcesses(root) + root).forEach { signal(it, OsConstants.SIGKILL) } }
@@ -242,6 +255,7 @@ class MachineRunner(
                 entry.stopRequested || code == 0 -> null
                 else -> "Stopped unexpectedly (exit $code). ${lastLines(log)}".trim()
             }
+            LimitNotices.clear(context, id)
             emitStatus(id, running = false, message = message)
             ContainerService.update(context)
             // The guest may have written files; measure the final size.

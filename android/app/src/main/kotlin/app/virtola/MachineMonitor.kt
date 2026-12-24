@@ -10,9 +10,12 @@ import java.util.concurrent.Executors
  * Measures what running machines use: memory (PSS, so shared libraries are
  * not counted twice), CPU load and process count every [INTERVAL_MS], and
  * disk space now and then. Results go to Flutter as "stats" and "disk"
- * events. Container limits are not enforced; this only makes usage visible.
- * Measuring takes noticeable CPU time with many processes, so it pauses while
- * the figures are not shown ([watched]).
+ * events. The load is a share of the cores the machine may use.
+ *
+ * It also watches the memory and disk limits (MachineLimits), which
+ * Android gives no way to enforce: going over shows a notification.
+ * Measuring takes noticeable CPU time with many processes, so while the
+ * figures are not shown ([watched]) it only checks the limits, rarely.
  */
 class MachineMonitor(
     private val runner: MachineRunner,
@@ -31,6 +34,9 @@ class MachineMonitor(
     /** When memory was last measured, and the result, per machine. */
     private val lastMemory = ConcurrentHashMap<String, Pair<Long, Long>>()
     private val lastDisk = ConcurrentHashMap<String, Long>()
+    private val lastLimitCheck = ConcurrentHashMap<String, Long>()
+    /** A process of each machine whose cores tell whether its affinity still holds. */
+    private val probes = ConcurrentHashMap<String, Int>()
 
     /** Walking a whole root filesystem takes a while: one at a time. */
     private val diskWorker = Executors.newSingleThreadExecutor { r ->
@@ -61,15 +67,31 @@ class MachineMonitor(
                 // A load averaged over the pause would mislead.
                 lastTicks.clear()
                 lastSample.clear()
+                val now = System.currentTimeMillis()
+                for (id in ids) {
+                    if (now - (lastLimitCheck[id] ?: 0) >= UNWATCHED_CHECK_MS) {
+                        lastLimitCheck[id] = now
+                        runCatching {
+                            val pids = runner.processIds(id)
+                            checkMemory(id, pids.sumOf(::memoryKb))
+                        }
+                    }
+                    runCatching { checkCores(id) }
+                    if (now - (lastDisk[id] ?: 0) >= UNWATCHED_DISK_MS) refreshDisk(id)
+                }
                 lastMemory.clear()
+                lastLimitCheck.keys.retainAll(ids.toSet())
+                probes.keys.retainAll(ids.toSet())
                 Thread.sleep(INTERVAL_MS)
                 continue
             }
             val now = System.currentTimeMillis()
             for (id in ids) {
                 runCatching { sample(id, now) }
+                runCatching { checkCores(id) }
                 if (now - (lastDisk[id] ?: 0) >= DISK_INTERVAL_MS) refreshDisk(id)
             }
+            probes.keys.retainAll(ids.toSet())
             lastTicks.keys.retainAll(ids.toSet())
             lastSample.keys.retainAll(ids.toSet())
             lastMemory.keys.retainAll(ids.toSet())
@@ -89,13 +111,19 @@ class MachineMonitor(
             if (measureMemory) memoryKb += memoryKb(pid)
             cpuTicks(pid)?.let { ticks[pid] = it }
         }
-        if (measureMemory) lastMemory[id] = now to memoryKb else memoryKb = lastMemory[id]?.second ?: 0
+        if (measureMemory) {
+            lastMemory[id] = now to memoryKb
+            checkMemory(id, memoryKb)
+        } else {
+            memoryKb = lastMemory[id]?.second ?: 0
+        }
         // Load since the last sample; processes that ended meanwhile are lost.
         val previous = lastTicks[id]
         val since = lastSample[id]
         val cpuPercent = if (previous != null && since != null && now > since) {
             val used = ticks.entries.sumOf { (pid, t) -> (t - (previous[pid] ?: 0)).coerceAtLeast(0) }
-            val available = (now - since) / 1000.0 * ticksPerSecond * cores
+            val allowed = runner.limits(id)?.first?.cpus?.size ?: cores
+            val available = (now - since) / 1000.0 * ticksPerSecond * allowed
             (used / available * 100).coerceIn(0.0, 100.0)
         } else {
             null
@@ -111,6 +139,47 @@ class MachineMonitor(
                 "processes" to pids.size,
             ),
         )
+    }
+
+    /** Warns when the machine uses more memory than its limit, and keeps the peak. */
+    private fun checkMemory(id: String, memoryKb: Long) {
+        val (limits, name, part) = runner.limits(id) ?: return
+        val mb = (memoryKb / 1024).toInt()
+        val crossed = LimitNotices.check(runner.context, id, name, "memory", mb, limits.memoryMb)
+        if (crossed || mb > part.runtime.optInt("memory_peak_mb")) {
+            part.change {
+                if (crossed) count("memory_over")
+                runtime.put("memory_peak_mb", maxOf(mb, runtime.optInt("memory_peak_mb")))
+            }
+        }
+    }
+
+    /**
+     * Keeps the machine on its cores. The kernel resets the affinity of
+     * the machine's processes when Android moves the app to another group
+     * of cores (cpuset), e.g. from the foreground to the background and
+     * back; this sets it again then. Only one process is looked at each
+     * time (a child of proot: proot itself keeps its affinity).
+     */
+    private fun checkCores(id: String) {
+        val (limits, _, part) = runner.limits(id) ?: return
+        val cpus = limits.cpus?.toSet() ?: return
+        var probe = probes[id]
+        var allowed = probe?.let(CoreSet::allowed)
+        if (allowed == null) {
+            probe = runner.processIds(id).getOrNull(1) ?: return
+            probes[id] = probe
+            allowed = CoreSet.allowed(probe) ?: return
+        }
+        if (cpus.containsAll(allowed)) return
+        val pids = runner.processIds(id)
+        val ok = CoreSet.apply(limits, pids)
+        val now = CoreSet.allowed(probe!!)
+        part.change {
+            count("cpus_reset")
+            runtime.put("cpus_reapplied", ok && now != null && cpus.containsAll(now))
+            runtime.put("cpus_found", org.json.JSONArray(allowed.sorted()))
+        }
     }
 
     /** Proportional set size, or the resident size if smaps is not readable. */
@@ -146,6 +215,11 @@ class MachineMonitor(
             try {
                 val mb = diskUsageMb(id) ?: return@execute
                 EventBus.emit(mapOf("type" to "disk", "id" to id, "diskMb" to mb))
+                runner.limits(id)?.let { (limits, name, part) ->
+                    if (LimitNotices.check(runner.context, id, name, "disk", mb, limits.diskMb)) {
+                        part.change { count("disk_over") }
+                    }
+                }
             } finally {
                 diskPending.remove(id)
             }
@@ -169,5 +243,8 @@ class MachineMonitor(
         private const val INTERVAL_MS = 2000L
         private const val DISK_INTERVAL_MS = 60_000L
         private const val MEMORY_INTERVAL_MS = 10_000L
+        /** While the figures are not shown: how often the limits are checked. */
+        private const val UNWATCHED_CHECK_MS = 30_000L
+        private const val UNWATCHED_DISK_MS = 300_000L
     }
 }
