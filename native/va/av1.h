@@ -32,6 +32,8 @@ typedef struct Av1 Av1;
 /* For a video of at most width x height. */
 Av1 *av1_new(int width, int height);
 void av1_free(Av1 *a);
+/* Frames sent to decode, and how many of them were frames decoded twice. */
+void av1_counts(const Av1 *a, unsigned int *decoded, unsigned int *twice);
 
 /*
  * Takes one decoded frame: its picture parameters and the tiles in data.

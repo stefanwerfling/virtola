@@ -172,7 +172,10 @@ object VideoBridge {
             return
         }
         Log.i(TAG, "Decoding $mime ${width}x$height with ${codec.name}")
-        out.write("OK\n".toByteArray())
+        // Qualcomm's decoders (tested: S23) decode interlaced H.264 into one
+        // field shown twice; the driver then refuses such video, and the
+        // program decodes it in software.
+        out.write(if (codec.name.startsWith("c2.qti.")) "OK progressive\n".toByteArray() else "OK\n".toByteArray())
         val done = AtomicBoolean(false)
         val session = Session()
         val awake = Awake(context)

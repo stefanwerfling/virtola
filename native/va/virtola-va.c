@@ -8,8 +8,9 @@
  * (DRM PRIME) and show without a copy.
  *
  * Protocol, one connection per decoding context, little-endian:
- *   driver: "START <codec> <width> <height>\n" app: "OK\n" or "ERR <reason>\n"
- *           (codec: vp9, av1, h264 or hevc)
+ *   driver: "START <codec> <width> <height>\n" app: "OK[ <flags>]\n" or "ERR <reason>\n"
+ *           (codec: vp9, av1, h264 or hevc; flags: "progressive" when the
+ *           decoder shows interlaced H.264 wrong, which is then refused)
  *   driver: "VSRF" surface width height stride uv_offset size, with the
  *           surface's dma-buf (SCM_RIGHTS); before the first frame for it
  *   driver: "VFRM" seq flags size surface, then size bytes of one frame
@@ -28,11 +29,12 @@
  * which av1.c turns back into a bitstream; H.264 and HEVC as slices with
  * parsed parameter sets, which h264.c and hevc.c write again.
  *
- * A VP9 frame that is not shown and that a later frame shows with
- * show_existing_frame never reaches the driver (FFmpeg handles that frame
- * itself), so its surface keeps no picture; the debug log counts hidden
- * frames to tell whether videos have them. For AV1, where such frames are
- * common, av1.c has the decoder show them as soon as they are decoded, or
+ * A frame that is not shown can be shown later by a frame that only says
+ * so (show_existing_frame). For VP9 such a frame never reaches the driver:
+ * FFmpeg shows the surface of the hidden frame itself. So the driver has
+ * the decoder show a hidden VP9 frame right after decoding it, with a
+ * show_existing_frame of its own, and the picture goes into its surface.
+ * For AV1, av1.c has the decoder show them as soon as they are decoded, or
  * when the program syncs that surface (av1_show). VIRTOLA_VA_DEBUG=1 logs
  * to stderr.
  */
@@ -63,6 +65,7 @@
 #include "av1.h"
 #include "h264.h"
 #include "hevc.h"
+#include "bits.h"
 
 #define EXPORT __attribute__((visibility("default")))
 
@@ -416,7 +419,29 @@ static int send_frame(VADriverContextP ctx, Context *c, VASurfaceID picture, con
     return send_all(ctx, c, head, sizeof(head)) == 0 && send_all(ctx, c, data, size) == 0 ? 0 : -1;
 }
 
-static int connect_app(const char *codec, int width, int height) {
+/* The reference slot a VP9 frame (profile 0) is stored in, from its
+ * uncompressed header (VP9 specification, section 6.2), or -1 if it is
+ * stored in none. */
+static int vp9_stored_slot(const uint8_t *data, size_t size) {
+    Reader r = { .data = data, .size = size, .raw = 1 };
+    if (get(&r, 2) != 2) return -1; /* frame_marker */
+    int profile = get_bit(&r);
+    profile |= get_bit(&r) << 1;
+    if (profile != 0 || get_bit(&r)) return -1; /* show_existing_frame */
+    int key = get_bit(&r) == 0;                   /* frame_type */
+    int show = get_bit(&r);
+    int error_resilient = get_bit(&r);
+    unsigned int refresh = 0xff;
+    if (!key) {
+        int intra_only = show ? 0 : get_bit(&r);
+        if (!error_resilient) get(&r, 2); /* reset_frame_context */
+        if (intra_only && get(&r, 24) != 0x498342) return -1; /* frame_sync_code */
+        refresh = get(&r, 8);
+    }
+    return r.failed || !refresh ? -1 : __builtin_ctz(refresh);
+}
+
+static int connect_app(const char *codec, int width, int height, int *progressive_only) {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     struct sockaddr_un address = { .sun_family = AF_UNIX };
     strncpy(address.sun_path, SOCKET_PATH, sizeof(address.sun_path) - 1);
@@ -434,7 +459,8 @@ static int connect_app(const char *codec, int width, int height) {
         if (line[n] == '\n') break;
     }
     line[n] = 0;
-    if (strcmp(line, "OK") != 0) {
+    *progressive_only = strcmp(line, "OK progressive") == 0;
+    if (strcmp(line, "OK") != 0 && !*progressive_only) {
         debug("app: %s", line);
         goto fail;
     }
@@ -707,6 +733,11 @@ static void free_context(VADriverContextP ctx, Context *c) {
         pthread_mutex_unlock(&c->io);
         close(c->fd);
         debug("context closed after %u frames, %u hidden", c->next_seq, c->hidden);
+        if (c->av1) {
+            unsigned int decoded, twice;
+            av1_counts(c->av1, &decoded, &twice);
+            debug("AV1: %u frames decoded, %u of them a second time", decoded, twice);
+        }
     }
     /* Surfaces outlive their context. */
     Driver *d = driver(ctx);
@@ -759,7 +790,9 @@ static VAStatus create_context(VADriverContextP ctx, VAConfigID config_id, int w
     }
     static uint32_t serials;
     c->serial = __atomic_add_fetch(&serials, 1, __ATOMIC_RELAXED);
-    c->fd = connect_app(codec, width, height);
+    int progressive_only = 0;
+    c->fd = connect_app(codec, width, height, &progressive_only);
+    if (c->h264) h264_progressive_only(c->h264, progressive_only);
     if (c->fd < 0) {
         /* The program then decodes some other way. */
         free_context(ctx, c);
@@ -973,6 +1006,7 @@ static VAStatus end_picture(VADriverContextP ctx, VAContextID id) {
             s->owner = c;
             s->pending = 0;
             debug("frame %u not decoded: %s", c->next_seq, error);
+            ok = 0;
         }
     } else if (c->h264) {
         const uint8_t *unit;
@@ -986,7 +1020,12 @@ static VAStatus end_picture(VADriverContextP ctx, VAContextID id) {
             /* The first field of a frame: its picture comes with the second. */
             s->owner = c;
             s->pending = 0;
-            if (result < 0) debug("frame %u not decoded: %s", c->next_seq, error);
+            /* Refused: an error, so that the program decodes some other way
+             * rather than show nothing. */
+            if (result < 0) {
+                debug("frame %u not decoded: %s", c->next_seq, error);
+                ok = 0;
+            }
         }
     } else if (c->av1) {
         const VADecPictureParameterBufferAV1 *p = &c->av1_picture;
@@ -1012,6 +1051,12 @@ static VAStatus end_picture(VADriverContextP ctx, VAContextID id) {
             c->hidden++;
         }
         ok = send_frame(ctx, c, c->shown ? target : VA_INVALID_ID, c->frame, c->frame_size) == 0;
+        /* A hidden frame: shown at once, its picture into its surface. */
+        int slot = ok && !c->shown ? vp9_stored_slot(c->frame, c->frame_size) : -1;
+        if (slot >= 0) {
+            const uint8_t show_existing = 0x88 | slot; /* marker 2, profile 0, slot */
+            ok = send_frame(ctx, c, target, &show_existing, 1) == 0;
+        }
     }
     pthread_mutex_unlock(&c->io);
     return ok ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_DECODING_ERROR;

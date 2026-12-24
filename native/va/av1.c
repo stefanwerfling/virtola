@@ -88,6 +88,8 @@ struct Av1 {
     Slot slots[SLOTS];
     Pending pending[MAX_PENDING];
     int pending_count;
+    /* Frames decoded, and those decoded a second time (to store them). */
+    unsigned int decoded, decoded_twice;
     /* The unit being put together, and where finished ones go. */
     Buf unit;
     Av1Send send;
@@ -916,6 +918,8 @@ static int flush(Av1 *a, int n, const VASurfaceID *next, const char **error) {
         int showable = !x->decoded && x->p.pic_info_fields.bits.showable_frame;
         if (write_frame(a, &x->p, x->tiles, x->count, x->data, 0, showable, 1 << slot, &a->unit, error) != 0)
             goto fail;
+        a->decoded++;
+        if (x->decoded) a->decoded_twice++;
         if (showable && x->p.pic_info_fields.bits.frame_type != KEY_FRAME) {
             show_existing(a, slot);
             for (int i = 0; i < SLOTS; i++)
@@ -941,6 +945,11 @@ Av1 *av1_new(int width, int height) {
     a->max_width = width;
     a->max_height = height;
     return a;
+}
+
+void av1_counts(const Av1 *a, unsigned int *decoded, unsigned int *twice) {
+    *decoded = a->decoded;
+    *twice = a->decoded_twice;
 }
 
 void av1_free(Av1 *a) {
@@ -995,6 +1004,7 @@ int av1_frame(Av1 *a, const VADecPictureParameterBufferAV1 *p, const Av1Tile *ti
     int slot = all ? -1 : free_slot(a, p->ref_frame_map);
     int refresh = all ? ALL_SLOTS : slot >= 0 ? 1 << slot : 0;
     if (write_frame(a, p, tiles, count, data, 1, type != KEY_FRAME, refresh, &a->unit, error) != 0) goto fail;
+    a->decoded++;
     /* Every slot holds a frame the program has: decoded once more to store
      * it, once the next frame tells whether it is kept. */
     if (!refresh && hold(a, p, tiles, count, data, 1) != 0) {
@@ -1029,6 +1039,7 @@ int av1_show(Av1 *a, VASurfaceID surface, Av1Send send, void *opaque) {
         if (write_frame(a, &x->p, x->tiles, x->count, x->data, 1, 1, slot >= 0 ? 1 << slot : 0, &a->unit,
                         &error) != 0)
             return 0;
+        a->decoded++;
         if (slot < 0 && !after) {
             x->decoded = 1; /* stored with the next frame */
         } else {

@@ -21,6 +21,8 @@ typedef struct H264 H264;
 
 H264 *h264_new(void);
 void h264_free(H264 *h);
+/* Interlaced pictures are refused when the decoder shows them wrong. */
+void h264_progressive_only(H264 *h, int on);
 
 /*
  * Takes one picture (a frame, or a field): its parameters, its scaling

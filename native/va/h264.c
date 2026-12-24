@@ -47,6 +47,7 @@ struct H264 {
     int first_field;
     VASurfaceID field_surface;
     unsigned int field_parity;
+    int progressive_only;
 };
 
 /* What the slice header tells about the PPS: its number, and whether the
@@ -219,6 +220,10 @@ H264 *h264_new(void) {
     return h;
 }
 
+void h264_progressive_only(H264 *h, int on) {
+    h->progressive_only = on;
+}
+
 void h264_free(H264 *h) {
     if (!h) return;
     free(h->sps_sent.data);
@@ -233,6 +238,13 @@ int h264_picture(H264 *h, const VAPictureParameterBufferH264 *p, const VAIQMatri
     *error = NULL;
     if (p->seq_fields.bits.chroma_format_idc != 1 || p->bit_depth_luma_minus8 || p->bit_depth_chroma_minus8) {
         *error = "only 8-bit 4:2:0 video";
+        return -1;
+    }
+    /* Qualcomm's decoders (S23) decode interlaced video, fields or
+     * MBAFF frames, into one field shown twice; software decoders get the
+     * same access units right. */
+    if (h->progressive_only && !p->seq_fields.bits.frame_mbs_only_flag) {
+        *error = "interlaced video (the decoder shows one field only)";
         return -1;
     }
     if (p->seq_fields.bits.pic_order_cnt_type == 1) {
