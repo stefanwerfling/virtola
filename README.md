@@ -18,7 +18,9 @@ run at close to native speed.
 - Desktop with touch, mouse and keyboard: zoom and move with two fingers or
   the floating tool button, the phone's keyboard with a row of extra keys
   (Esc, Tab, Ctrl, Alt, arrows, F1–F12)
-- 3D graphics through the phone's GPU (virglrenderer)
+- 3D graphics on the phone's GPU: Vulkan (Turnip) with OpenGL on it (Zink)
+  on Adreno GPUs, checked before a machine boots (`virtola-gpu-probe`);
+  elsewhere, or if Turnip does not work, OpenGL through virglrenderer
 - Sound and microphone, the phone's cameras as `/dev/video0` and `/dev/video1`,
   USB devices and serial ports shared from Android
 - The phone's shared storage in the machine at `/mnt/android` (can be turned off)

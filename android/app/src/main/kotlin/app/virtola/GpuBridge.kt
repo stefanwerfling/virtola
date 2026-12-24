@@ -128,7 +128,16 @@ object GpuBridge : MachineServiceType {
             .put("gpu_model", runCatching { File(GPU_MODEL).readText().trim() }.getOrNull() ?: org.json.JSONObject.NULL)
             .put("turnip_in_machine", File(rootfs, TURNIP_ICD.removePrefix("/")).isFile)
             .put("vulkan_loader_in_machine", File(rootfs, VULKAN_LOADER).exists())
-        val noTurnip = whyNoTurnip(rootfs)
+        // The files first; then whether Turnip really works (GpuProbe).
+        val probe = if (whyNoTurnip(rootfs) == null) {
+            GpuProbe.result(context, id, rootfs, mapOf("VK_ICD_FILENAMES" to TURNIP_ICD))
+        } else {
+            null
+        }
+        report.measured.put("probe", probe?.json ?: org.json.JSONObject.NULL)
+        report.measured.put("probe_cached", probe?.cached ?: org.json.JSONObject.NULL)
+        // A probe that cannot run at all decides nothing: Turnip is tried.
+        val noTurnip = whyNoTurnip(rootfs) ?: probe?.why
         if (noTurnip == null) {
             val node = renderNode(File(rootfs.parentFile, "render-node"))
             report.measured.put("render_node", node != null)

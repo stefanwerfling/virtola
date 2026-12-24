@@ -6,6 +6,8 @@
 #   libvirtola-gl.so      works around Mesa bugs with the phone's GPU
 #   va/virtola_drv_video.so  a VA-API driver decoding video on the phone's
 #                         hardware through the app (VideoBridge.kt)
+#   ../../bin/virtola-gpu-probe  a program telling whether Vulkan works on the
+#                         phone's GPU, run before a machine boots (GpuBridge.kt)
 # and, for Android itself:
 #   libvirtola-serial.so  the program the app runs for each serial port of a
 #                         machine (an executable; Android only runs app files
@@ -33,6 +35,7 @@ g/glibc/libc6_2.41-12+deb13u6_arm64.deb ebcfd639bfc151e63d4826ea573aebc2a1cda2e0
 g/glibc/libc6-dev_2.41-12+deb13u6_arm64.deb 8d673c98e7eace49037a0133dbb17dd0387ce7d23bee6d9b717df0c4f0e04a77
 l/linux/linux-libc-dev_6.12.95-1~bpo12+1_all.deb 92b5dbdfb468b91d129e56cc0f361f3efbf16bf7aabf8db997b69e0d80482280
 libv/libva/libva-dev_2.22.0-3_arm64.deb 578baf0cef67d9b99fc94f7d2c570287859ef67eacbcc0e3bff6afc91e1af755
+v/vulkan-loader/libvulkan-dev_1.4.309.0-1_arm64.deb 3244f0422d3c5cf14f5d13bc48a0cae7786d94ea0ceff22414c094388666e70d
 "
 
 # Each package once; a package added later is fetched into an existing sysroot.
@@ -69,6 +72,18 @@ build libvirtola-gl.so gl/virtola-gl.c
 # libva looks for <name>_drv_video.so (LIBVA_DRIVER_NAME, LIBVA_DRIVERS_PATH
 # in GpuBridge.kt).
 build va/virtola_drv_video.so va/virtola-va.c va/av1.c va/h264.c va/hevc.c
+
+# A program, not a library: glibc's start files instead of -shared; it
+# loads libvulkan.so.1 itself, so it starts even where there is none.
+lib=$SYSROOT/usr/lib/aarch64-linux-gnu
+"$BIN/clang" --target=aarch64-linux-gnu --sysroot="$SYSROOT" -fuse-ld=lld \
+    -isystem "$SYSROOT/usr/include/aarch64-linux-gnu" \
+    -O2 -fPIE -pie -nostdlib -U_FORTIFY_SOURCE -Wall -Wextra -Werror \
+    -Wl,-dynamic-linker,/lib/ld-linux-aarch64.so.1 -Wl,-z,defs \
+    -o "$OUT/../../bin/virtola-gpu-probe" \
+    "$lib/Scrt1.o" "$lib/crti.o" gpu/virtola-gpu-probe.c "$lib/libc.so.6" "$lib/libc_nonshared.a" "$lib/crtn.o"
+"$BIN/llvm-strip" "$OUT/../../bin/virtola-gpu-probe"
+echo "Built $OUT/../../bin/virtola-gpu-probe"
 
 # For Android, not the machine.
 JNI=../android/app/src/main/jniLibs/arm64-v8a
