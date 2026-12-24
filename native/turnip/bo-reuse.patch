@@ -1,6 +1,6 @@
 --- a/src/freedreno/vulkan/tu_device.cc
 +++ b/src/freedreno/vulkan/tu_device.cc
-@@ -2825,6 +2825,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -2825,6 +2825,7 @@
     device->vk.get_timestamp = tu_device_get_timestamp;
  
     mtx_init(&device->bo_mutex, mtx_plain);
@@ -8,7 +8,7 @@
     mtx_init(&device->pipeline_mutex, mtx_plain);
     mtx_init(&device->kgsl_profiling_mutex, mtx_plain);
     mtx_init(&device->event_mutex, mtx_plain);
-@@ -3218,6 +3219,8 @@ fail_queues:
+@@ -3218,6 +3219,8 @@
     return result;
  }
  
@@ -17,7 +17,7 @@
  VKAPI_ATTR void VKAPI_CALL
  tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
  {
-@@ -3228,6 +3231,9 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+@@ -3228,6 +3231,9 @@
  
     tu_memory_trace_finish(device);
  
@@ -27,7 +27,7 @@
     if (FD_RD_DUMP(ENABLE))
        fd_rd_output_fini(&device->rd_output);
  
-@@ -3572,6 +3578,97 @@ tu_memory_emit_report(struct tu_device *device,
+@@ -3572,6 +3578,97 @@
                                  (uintptr_t)(mem), /* heap_index */ 0);
  }
  
@@ -125,17 +125,20 @@
  VKAPI_ATTR VkResult VKAPI_CALL
  tu_AllocateMemory(VkDevice _device,
                    const VkMemoryAllocateInfo *pAllocateInfo,
-@@ -3675,9 +3772,21 @@ tu_AllocateMemory(VkDevice _device,
+@@ -3675,9 +3772,24 @@
        VkMemoryPropertyFlags mem_property =
           device->physical_device->memory.types[pAllocateInfo->memoryTypeIndex];
  
 -      result = _tu_init_memory(device, mem, mem_property, alloc_flags,
 -                               pAllocateInfo->allocationSize, client_address,
 -                               name);
-+      /* Virtola: plain memory, not lazy, exported or for WSI, may reuse a
-+       * freed BO (see tu_bo_cache_take()). */
++      /* Virtola: plain memory, not lazy, exported, for WSI or asked to be
++       * zeroed (which only a new BO is), may reuse a freed BO (see
++       * tu_bo_cache_take()). */
 +      mem->reusable = alloc_flags == TU_BO_ALLOC_NO_FLAGS && !export_info &&
-+         !wsi_info && !(mem_property & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT);
++         !wsi_info && !(mem_property & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) &&
++         !(flags_info &&
++           (flags_info->flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT));
 +      mem->bo = mem->reusable ?
 +         tu_bo_cache_take(device, pAllocateInfo->allocationSize,
 +                          pAllocateInfo->memoryTypeIndex) : NULL;
@@ -150,7 +153,7 @@
     }
  
     if (result == VK_SUCCESS && !mem->lazy) {
-@@ -3770,6 +3879,13 @@ tu_FreeMemory(VkDevice _device,
+@@ -3770,6 +3882,13 @@
  
     tu_memory_emit_report(device, mem, /* alloc_info */ NULL, VK_SUCCESS);
  
@@ -166,7 +169,7 @@
     vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
 --- a/src/freedreno/vulkan/tu_device.h
 +++ b/src/freedreno/vulkan/tu_device.h
-@@ -344,6 +344,14 @@ struct tu_pvtmem_bo {
+@@ -344,6 +344,14 @@
  
  struct tu_virtio_device;
  
@@ -181,7 +184,7 @@
  struct tu_device
  {
     struct vk_device vk;
-@@ -439,6 +447,10 @@ struct tu_device
+@@ -439,6 +447,10 @@
     /* bo list for dumping: */
     struct util_dynarray dump_bo_list;
     mtx_t bo_mutex;
@@ -192,7 +195,7 @@
     /* protects imported BOs creation/freeing */
     struct u_rwlock dma_bo_lock;
     int vm_bind_fence_fd;
-@@ -576,6 +588,9 @@ struct tu_device_memory
+@@ -576,6 +588,9 @@
  
     /* for dedicated allocations */
     struct tu_image *image;
@@ -204,7 +207,7 @@
                                 VK_OBJECT_TYPE_DEVICE_MEMORY)
 --- a/src/freedreno/vulkan/tu_knl.cc
 +++ b/src/freedreno/vulkan/tu_knl.cc
-@@ -116,8 +116,9 @@ tu_bo_map(struct tu_device *dev, struct tu_bo *bo, void *placed_addr)
+@@ -116,8 +116,9 @@
  {
     if (bo->map && (placed_addr == NULL || placed_addr == bo->map))
        return VK_SUCCESS;
