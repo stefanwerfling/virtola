@@ -1,27 +1,27 @@
 --- a/src/vulkan/wsi/wsi_common.c
 +++ b/src/vulkan/wsi/wsi_common.c
-@@ -1555,7 +1555,17 @@
+@@ -2505,7 +2505,17 @@ wsi_common_queue_present(const struct wsi_device *wsi,
  #endif
        }
  
--      if (wsi->sw)
-+      /* Virtola: without explicit sync, and with neither dma-buf sync files
-+       * (Linux < 6.0) nor a driver that ties a sync to the memory (Turnip
-+       * on KGSL), nothing would keep the X server from reading the image
-+       * while the GPU still renders it: wait like the software path does,
-+       * or let the backend's present thread wait so the app can go on.
+-      if (wsi->sw) {
++      /* Virtola: without explicit sync and without dma-buf sync files
++       * (Linux < 6.0), only the memory's implicit sync would keep the X
++       * server from reading the image while the GPU still renders it, and
++       * Turnip on KGSL has none: wait like the software path does, or let
++       * the backend's present thread wait so the app can go on.
 +       */
 +      swapchain->wait_for_gpu =
-+         !wsi->sw && !explicit_sync && !has_signal_dma_buf &&
-+         !vk_device_from_handle(device)->create_sync_for_memory;
++         !wsi->sw && !swapchain->image_info.explicit_sync &&
++         swapchain->dma_buf_semaphore == VK_NULL_HANDLE;
 +      if (wsi->sw ||
-+          (swapchain->wait_for_gpu && !swapchain->present_waits_for_gpu))
-          wsi->WaitForFences(device, 1, &swapchain->fences[image_index], true, ~0ull);
- 
-       const VkPresentRegionKHR *region = NULL;
++          (swapchain->wait_for_gpu && !swapchain->present_waits_for_gpu)) {
+          wsi->WaitForFences(vk_device_to_handle(dev),
+                             1, &swapchain->fences[image_index], true, ~0ull);
+       }
 --- a/src/vulkan/wsi/wsi_common_private.h
 +++ b/src/vulkan/wsi/wsi_common_private.h
-@@ -207,6 +207,15 @@
+@@ -288,6 +288,15 @@ struct wsi_swapchain {
  
     bool capture_key_pressed;
  
@@ -39,7 +39,7 @@
  
 --- a/src/vulkan/wsi/wsi_common_x11.c
 +++ b/src/vulkan/wsi/wsi_common_x11.c
-@@ -2179,8 +2179,9 @@
+@@ -2170,8 +2170,9 @@ x11_manage_present_queue(void *state)
  
        VkPresentModeKHR present_mode = chain->images[image_index].present_mode;
  
@@ -51,7 +51,7 @@
            /* not necessary with explicit sync */
            !chain->base.image_info.explicit_sync) {
           MESA_TRACE_SCOPE("wait fence");
-@@ -3008,6 +3009,9 @@
+@@ -3006,6 +3007,9 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
           wsi_queue_push(&chain->acquire_queue, i);
     }
  
@@ -60,4 +60,4 @@
 +
     ret = thrd_create(&chain->queue_manager,
                       x11_manage_present_queue, chain);
-    if (ret != thrd_success)
+    if (ret != thrd_success) {

@@ -59,8 +59,8 @@ LIBDRM_SHA=d4bae92797a50f81a93524762e0410a49cd84cfa0f997795bc0172ac8fb1d96a
 PIXMAN=0.46.4
 PIXMAN_SHA=d09c44ebc3bd5bee7021c79f922fe8fb2fb57f7320f55e97ff9914d2346a591c
 # Only for its GL and Vulkan headers; the same release as ../turnip.
-MESA=25.2.8
-MESA_SHA=097842f3e49d996868b38688db87b006f7d4541e93ce86d2f341d8b3e7be7c93
+MESA=26.1.6
+MESA_SHA=5296b88a0f1e012e2cb9ada150a2bbadf728ca81e5a4fb2ab43c83a4d2158606
 
 X=https://www.x.org/releases/individual
 

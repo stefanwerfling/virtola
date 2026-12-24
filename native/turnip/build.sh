@@ -33,12 +33,18 @@ LIBS=../../android/app/src/main/jniLibs/arm64-v8a
 # As the X server (../xserver).
 ANDROID_API=26
 
-MESA=25.2.8
-MESA_SHA=097842f3e49d996868b38688db87b006f7d4541e93ce86d2f341d8b3e7be7c93
-MESON=1.6.1
-# Of meson-$MESON.tar.gz; its release signature (Jussi Pakkanen,
-# 19E2D6D9B46D8DAA6288F877C24E631BABB1FE70) checked when pinned.
-MESON_SHA=1eca49eb6c26d58bbee67fd3337d8ef557c0804e30a6d16bfdf269db997464de
+# The release of ../mesa (Zink), so both come from one Mesa.
+MESA=26.1.6
+MESA_SHA=5296b88a0f1e012e2cb9ada150a2bbadf728ca81e5a4fb2ab43c83a4d2158606
+MESON=1.7.2
+# Of meson-$MESON.tar.gz; its release signature (Eli Schwartz, subkey
+# 60411304C09D36628340EEFFCEB167EFB5722BD6) checked when pinned.
+MESON_SHA=4d40d63aa748a9c139cc41ab9bffe43edd113c5639d78bde81544ca955aea890
+# Turnip compiles its own shaders with glslang, and Mesa 26.1 needs 12.2 or
+# newer; built here if the host's is older. 14.3 is the newest that builds
+# with CMake 3.22 (Ubuntu 22.04). Of the tag's source archive on GitHub.
+GLSLANG=14.3.0
+GLSLANG_SHA=be6339048e20280938d9cb399fcdd06e04f8654d43e170e8cce5a56c9a754284
 
 # Headers and libraries to build against, from the Debian release machines
 # run (trixie, arm64): <pool path> <sha256>.
@@ -119,13 +125,35 @@ fi
 fetch "https://archive.mesa3d.org/mesa-$MESA.tar.xz" "$MESA_SHA" mesa.tar.xz
 
 MESON_CMD=meson
-if ! command -v meson >/dev/null; then
+if ! command -v meson >/dev/null || [ "$(printf '%s\n' "$(meson --version)" 1.7.0 | sort -V | head -1)" != 1.7.0 ]; then
     if [ ! -d "meson-$MESON" ]; then
         fetch "https://github.com/mesonbuild/meson/releases/download/$MESON/meson-$MESON.tar.gz" \
             "$MESON_SHA" "meson-$MESON.tar.gz"
         tar xzf "meson-$MESON.tar.gz"
     fi
     MESON_CMD="python3 $WORK/meson-$MESON/meson.py"
+fi
+
+glslang_version() {
+    "$1" --version 2>/dev/null | sed -n 's/^Glslang Version: [0-9]*:\([0-9.]*\).*/\1/p'
+}
+GLSLANG_OK=$(command -v glslangValidator || true)
+if [ -n "$GLSLANG_OK" ] && [ "$(printf '%s\n' "$(glslang_version "$GLSLANG_OK")" 12.2 | sort -V | head -1)" != 12.2 ]; then
+    GLSLANG_OK=
+fi
+if [ -z "$GLSLANG_OK" ]; then
+    if [ ! -x "glslang-$GLSLANG/bin/glslangValidator" ]; then
+        fetch "https://github.com/KhronosGroup/glslang/archive/refs/tags/$GLSLANG.tar.gz" \
+            "$GLSLANG_SHA" "glslang-$GLSLANG.tar.gz"
+        rm -rf "glslang-$GLSLANG"
+        tar xzf "glslang-$GLSLANG.tar.gz"
+        cmake -S "glslang-$GLSLANG" -B "glslang-$GLSLANG/build" -DCMAKE_BUILD_TYPE=Release \
+            -DENABLE_OPT=OFF -DENABLE_HLSL=OFF -DGLSLANG_TESTS=OFF -DBUILD_SHARED_LIBS=OFF
+        cmake --build "glslang-$GLSLANG/build" --target glslang-standalone -j"$(nproc)"
+        mkdir -p "glslang-$GLSLANG/bin"
+        cp "glslang-$GLSLANG/build/StandAlone/glslang" "glslang-$GLSLANG/bin/glslangValidator"
+    fi
+    PATH=$WORK/glslang-$GLSLANG/bin:$PATH
 fi
 
 SRC=mesa-$MESA

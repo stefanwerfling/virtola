@@ -1,6 +1,6 @@
 --- a/src/freedreno/vulkan/tu_pass.cc
 +++ b/src/freedreno/vulkan/tu_pass.cc
-@@ -816,6 +816,22 @@
+@@ -896,6 +896,22 @@ attachment_set_ops(struct tu_device *device,
           stencil_load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
     }
  
@@ -21,5 +21,5 @@
 +   }
 +
     /* load/store ops */
+    att->remapped_clear_att = VK_ATTACHMENT_UNUSED;
     att->clear_mask =
-       (load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) ? VK_IMAGE_ASPECT_COLOR_BIT : 0;

@@ -11,7 +11,7 @@
  *
  * Prints one JSON object on stdout, e.g.
  *   {"ok":true,"device":"Turnip Adreno (TM) 740","driver":"turnip Mesa driver",
- *    "driver_info":"Mesa 25.2.8","api":"1.3.335","vendor":20803,"device_id":...,
+ *    "driver_info":"Mesa 26.1.6","api":"1.4.354","vendor":20803,"device_id":...,
  *    "extensions":{...},"fill_ms":1.2}
  *   {"ok":false,"step":"vkCreateDevice","result":-3}
  * and exits with 0 if it works, else 1.

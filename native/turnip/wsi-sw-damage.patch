@@ -1,6 +1,6 @@
 --- a/src/vulkan/wsi/wsi_common_x11.c
 +++ b/src/vulkan/wsi/wsi_common_x11.c
-@@ -1168,6 +1168,13 @@
+@@ -1158,6 +1158,13 @@ struct x11_swapchain {
     uint64_t                                     present_id;
     VkResult                                     present_progress_error;
  
@@ -14,7 +14,7 @@
     struct x11_image                             images[0];
  };
  VK_DEFINE_NONDISP_HANDLE_CASTS(x11_swapchain, base.base, VkSwapchainKHR,
-@@ -1506,6 +1513,159 @@
+@@ -1497,6 +1504,159 @@ x11_present_to_x11_dri3(struct x11_swapchain *chain, uint32_t image_index,
     return x11_swapchain_result(chain, VK_SUCCESS);
  }
  #endif
@@ -174,7 +174,7 @@
  /**
   * Send image to X server unaccelerated (software drivers).
   */
-@@ -1543,6 +1703,9 @@
+@@ -1534,6 +1694,9 @@ x11_present_to_x11_sw(struct x11_swapchain *chain, uint32_t image_index)
              data += stride_b;
           }
        }
@@ -184,7 +184,7 @@
     } else if (size < max_req_len) {
        cookie = xcb_put_image(chain->conn, XCB_IMAGE_FORMAT_Z_PIXMAP,
                               chain->window,
-@@ -2479,6 +2642,8 @@
+@@ -2477,6 +2640,8 @@ x11_swapchain_destroy(struct wsi_swapchain *wsi_chain,
  
     wsi_swapchain_finish(&chain->base);
  
