@@ -1,7 +1,8 @@
 # Virtola
 
 A Linux desktop on an Android phone, without root. Virtola downloads Debian
-(arm64), sets up a Cinnamon desktop in the Linux Mint look and shows it in
+(arm64), sets up a Cinnamon desktop with Linux Mint's own tools and themes
+(from LMDE 7, which is built on Debian 13) and shows it in
 the app, full screen or on an external display (Samsung DeX).
 
 Machines run as containers with [proot](https://github.com/termux/proot)
@@ -36,7 +37,15 @@ run at close to native speed.
 - About 4 GB free space for a desktop machine, plus what you install
 - An internet connection during setup (the Debian image comes from
   [linuxcontainers.org](https://images.linuxcontainers.org/) and is checked
-  against its SHA-256 sum; packages come from Debian's signed repositories)
+  against its SHA-256 sum; packages come from Debian's and Linux Mint's
+  signed repositories)
+
+## Known limitations
+
+- Linux Mint's Update Manager lists updates, but cannot install them yet,
+  nor can the Software Manager: both get root through aptkit and polkit,
+  which do not work in a proot machine so far. Use `sudo apt` in a
+  terminal instead.
 
 ## Building
 
@@ -138,10 +147,11 @@ whether a limit was crossed.
 - The Debian image is verified against the `SHA256SUMS` of the build it comes
   from, over HTTPS.
 - Debian packages are verified by `apt` with Debian's signing keys.
-- The Linux Mint theme packages are installed without `apt`'s signature
-  check, so each file is pinned by its SHA-256 in
-  `android/app/src/main/assets/provision.sh`; a file that does not match is
-  not installed.
+- Linux Mint's packages come from LMDE 7's repository and are verified by
+  `apt` with Mint's signing key. That key comes from `linuxmint-keyring`,
+  pinned by its SHA-256 in `android/app/src/main/assets/provision.sh`. Mint
+  has no arm64 packages: only its architecture independent ones are
+  installed, and apt is pinned never to install an amd64 package.
 
 ### Reporting a problem
 

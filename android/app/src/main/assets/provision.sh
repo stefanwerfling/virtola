@@ -31,7 +31,7 @@ $APT full-upgrade
 step "Installing base packages"
 $APT install sudo locales tzdata ca-certificates curl wget unzip xz-utils \
     dbus-x11 x11-xkb-utils x11-xserver-utils xdg-utils \
-    fonts-dejavu fonts-noto-core nano
+    fonts-dejavu fonts-noto-core nano gpgv
 
 step "Setting language and time zone"
 if ! grep -q "^${LOCALE} " /etc/locale.gen 2>/dev/null; then
@@ -63,46 +63,98 @@ $APT install cinnamon-core nemo xfce4-terminal firefox-esr xvfb
 # version; installed from backports, they keep their updates from there.
 step "Installing newer graphics drivers"
 . /etc/os-release
-echo "deb http://deb.debian.org/debian ${VERSION_CODENAME}-backports main" \
+# LMDE's base-files (below) names its own release; Debian's is then in
+# DEBIAN_CODENAME.
+DEBIAN_RELEASE="${DEBIAN_CODENAME:-$VERSION_CODENAME}"
+echo "deb [arch=arm64] http://deb.debian.org/debian ${DEBIAN_RELEASE}-backports main" \
     > /etc/apt/sources.list.d/virtola-backports.list
 apt-get $NET update
 MESA_PKGS="$(dpkg-query -W -f '${db:Status-Status} ${Package} ${source:Package}\n' |
     awk '$1 == "installed" && $3 == "mesa" { print $2 }')"
 # shellcheck disable=SC2086 # one word per package
-[ -z "$MESA_PKGS" ] || $APT install -t "${VERSION_CODENAME}-backports" $MESA_PKGS
+[ -z "$MESA_PKGS" ] || $APT install -t "${DEBIAN_RELEASE}-backports" $MESA_PKGS
 
 # Machines set up with Virtola 0.1 used VNC; the display now goes through Xvfb.
 $APT purge tigervnc-standalone-server tigervnc-tools novnc python3-websockify \
     2>/dev/null || true
 $APT autoremove
 
-# Mint themes are architecture independent (_all.deb), from Linux Mint's pool.
-# packages.linuxmint.com has no HTTPS and these files come without apt's
-# signature check, so each one is pinned by its SHA-256: a file that does not
-# match is never installed. HTTPS mirrors first; the hash makes any source safe.
-MINT_SOURCES="https://ftp.fau.de/mint/packages https://mirror.netcologne.de/linuxmint/packages http://packages.linuxmint.com"
-install_mint_pkg() {
-    deb="$1"
-    sha="$2"
-    name="${deb%%_*}"
-    for src in $MINT_SOURCES; do
-        rm -f "/tmp/$deb"
-        $CURL -o "/tmp/$deb" "$src/pool/main/m/$name/$deb" || continue
-        if echo "$sha  /tmp/$deb" | sha256sum -c --status; then
-            $APT install "/tmp/$deb" || echo "warning: $name could not be installed"
-            rm -f "/tmp/$deb"
-            return 0
-        fi
-        echo "warning: $deb from $src does not match its checksum"
-    done
-    rm -f "/tmp/$deb"
-    echo "warning: $name not installed (no verified download)"
-}
+# Linux Mint's own tools and themes, from LMDE 7 ("gigi", which is built on
+# Debian 13 like this machine). Mint publishes no arm64 packages, so only its
+# architecture independent ones (_all.deb) can be installed; Cinnamon, Nemo
+# and the rest stay Debian's. Mint's repository is added to apt with its
+# amd64 package lists, which hold the _all packages too; amd64 itself is
+# known to dpkg only for that, and every amd64 package is pinned to -1, so
+# none is ever installed. Debian's own sources stay arm64 only.
+#
+# Mint's _all packages built along with binary ones (muffin-common,
+# cinnamon-l10n, ...) belong to its Cinnamon 6.6, not to Debian's: from the
+# components other than main, only the packages listed in MINT_EXTRA may be
+# installed. main holds Mint's own tools, all of them _all.
+#
+# The repository's key comes from linuxmint-keyring, pinned by its SHA-256;
+# apt checks everything else. packages.linuxmint.com is Mint's default
+# source; apt's signature check makes HTTP safe for it, as for Debian's.
+MINT_REPO=http://packages.linuxmint.com
+MINT_SUITE=gigi
+MINT_KEYRING_DEB=pool/main/l/linuxmint-keyring/linuxmint-keyring_2022.06.21_all.deb
+MINT_KEYRING_SHA=b71be690c543112ea7b65f43e9bbce9a3f17dd5cc784074858f0824154942a99
+MINT_KEYRING_SOURCES="https://ftp.fau.de/mint/packages https://mirror.netcologne.de/linuxmint/packages $MINT_REPO"
+# Outside main: LMDE's base-files and adduser (which make the machine say
+# it is LMDE 7) and two dependencies of Mint's tools.
+MINT_EXTRA="base-files adduser python3-defer app-install-data"
+# What LMDE's desktop brings that works in a machine. Left out: the boot and
+# login parts (GRUB and Plymouth themes, slick-greeter, live-installer),
+# Timeshift and the driver manager, and mint-artwork, which pulls 380 MB of
+# cursors.
+MINT_PKGS="linuxmint-keyring mint-common mint-info-cinnamon mint-mirrors
+    mint-upgrade-info mint-translations mintsystem python3-xapp python3-defer
+    xapp-symbolic-icons aptkit mint-themes mint-x-icons mint-y-icons
+    mintupdate mintinstall app-install-data mintwelcome captain mintreport
+    mintlocale iso-flag-png folder-color-switcher sticky webapp-manager bulky"
 
-step "Installing Mint themes"
-install_mint_pkg mint-x-icons_1.8.2_all.deb 17d59eb6d50f928fef65fdeb97f6bef51a0698ba3b69b726999c9f28b4f26269
-install_mint_pkg mint-y-icons_1.9.9_all.deb 8d7b4d7609ebe1119f6b55dd7eecbf30a8c8a4c5f06b42814d82a67de75c0298
-install_mint_pkg mint-themes_2.4.9_all.deb 2b7a1195e7817e23ea7e01da3373296c04579ac746102b4573daaa027effd00e
+step "Adding Linux Mint's packages"
+if ! dpkg-query -W -f '${db:Status-Status}' linuxmint-keyring 2>/dev/null | grep -q installed; then
+    for src in $MINT_KEYRING_SOURCES; do
+        rm -f /tmp/linuxmint-keyring.deb
+        $CURL -o /tmp/linuxmint-keyring.deb "$src/$MINT_KEYRING_DEB" || continue
+        if echo "$MINT_KEYRING_SHA  /tmp/linuxmint-keyring.deb" | sha256sum -c --status; then
+            dpkg -i /tmp/linuxmint-keyring.deb
+            break
+        fi
+        echo "warning: linuxmint-keyring from $src does not match its checksum"
+    done
+    rm -f /tmp/linuxmint-keyring.deb
+fi
+if dpkg-query -W -f '${db:Status-Status}' linuxmint-keyring 2>/dev/null | grep -q installed; then
+    dpkg --add-architecture amd64
+    # Debian's sources: arm64 only, in both formats.
+    for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
+        [ -f "$f" ] && sed -i 's/^\(deb\(-src\)\?\) \(http\|https\|file\|cdrom\)/\1 [arch=arm64] \3/' "$f"
+    done
+    for f in /etc/apt/sources.list.d/*.sources; do
+        [ -f "$f" ] && ! grep -q '^Architectures:' "$f" && sed -i '/^Types:/a Architectures: arm64' "$f"
+    done
+    echo "deb [arch=amd64] $MINT_REPO $MINT_SUITE main upstream import backport" \
+        > /etc/apt/sources.list.d/official-package-repositories.list
+    # apt takes the first record that names a package (patterns like ?not
+    # are not read here): MINT_EXTRA first, then everything else outside
+    # main. The last record only sets what Mint's tools look for, the "Mint
+    # layer" at 700, as on LMDE.
+    {
+        printf 'Package: *:amd64\nPin: release *\nPin-Priority: -1\n\n'
+        printf 'Package: %s\nPin: release o=linuxmint\nPin-Priority: 700\n\n' "$(echo $MINT_EXTRA)"
+        for comp in upstream import backport; do
+            printf 'Package: /.*/\nPin: release o=linuxmint,c=%s\nPin-Priority: -1\n\n' "$comp"
+        done
+        printf 'Package: *\nPin: release o=linuxmint,c=upstream\nPin-Priority: 700\n'
+    } > /etc/apt/preferences.d/virtola-mint.pref
+    apt-get $NET update
+    # shellcheck disable=SC2086 # one word per package
+    $APT install $MINT_PKGS $MINT_EXTRA || echo "warning: Linux Mint's packages could not be installed"
+else
+    echo "warning: Linux Mint's packages not installed (no verified keyring)"
+fi
 
 step "Configuring the desktop"
 USER_HOME="$(getent passwd "$USER_NAME" | cut -d: -f6)"
