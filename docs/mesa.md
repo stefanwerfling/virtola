@@ -45,6 +45,7 @@ its own release; keep both at the same release (`MESA=` in
 | `kgsl-display.patch` | +4 | With libdrm, Turnip offers `VK_KHR_display`, which its KGSL backend refused outright; now it finds no displays | not reported |
 | `wsi-wait-gpu.patch` | +29 | Kernels before 6.0 cannot attach a render fence to a dma-buf, and Turnip on KGSL has no other implicit sync: the X server could read a frame the GPU was still drawing. WSI now waits for the GPU (in the present thread) | not reported; 26.1 still waits only on the software path |
 | `gmem-store.patch` | +17 | Debian's Zink drops depth between the parts of a split render pass, which left stale tiles in Firefox; what a render pass drew in GMEM is now stored | not reported |
+| `ubwc-flag-hint.patch` | +6 | `TP_UBWC_FLAG_HINT` is a GPU-wide register that Android's own driver also writes; Turnip cleared it on the a740, so after another GPU client ran, copies of UBWC images read zeros (WebGL `readPixels`, about every 30 s). It is now set as Android's driver 0676.79 on the S23 does; also adds the `break` after it that main already has | report drafted: `docs/upstream/mesa-turnip-a740-ubwc-flag-hint.md` |
 
 ### Zink and Kopper (`native/mesa`, on 26.1.6)
 
@@ -78,10 +79,12 @@ Checked on the S23 (Adreno 740, Linux 5.15): the GPU probe, `glxgears`
 VA-API, and a WebGL page that allocates and frees 4 MiB per frame and
 reads back a pixel (60 FPS).
 
-That page reads back zeros in about one of a few thousand frames, in
-bursts. It does so with 25.2.8 as well, and with 26.1.6 without
-`bo-reuse.patch`, so it lies in the parts both share (Zink, Firefox);
-not tracked down yet.
+That page read back zeros in about one of a few thousand frames, in
+bursts, with 25.2.8 as well. The cause was Turnip clearing
+`TP_UBWC_FLAG_HINT` while Android's driver sets it
+(`ubwc-flag-hint.patch`). The right value depends on the phone's own
+Adreno driver: it is known only for the S23 with driver 0676.79. On
+another a740 phone, run the check in step 3 for some minutes.
 
 ## When a version changes
 
@@ -97,6 +100,8 @@ not tracked down yet.
      (Zink, Kopper, the X server's GPU copy);
    - a WebGL page in Firefox (`bo-reuse`, `zink-readback-deadlock`,
      `gmem-store`), no stale tiles while scrolling;
+   - a page that clears and reads back a pixel every frame for some
+     minutes (`ubwc-flag-hint`): no read of 0,0,0,0;
    - a video in Firefox with VA-API (DRI3 buffers from the decoder);
    - a window moved quickly over others (`wsi-sw-damage`,
      `wsi-wait-gpu`: no torn or half-drawn frames);

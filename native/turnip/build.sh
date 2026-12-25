@@ -4,9 +4,9 @@
 # does. Debian's Turnip only knows the Linux kernel's msm driver, which
 # phones do not have. With Mesa's Zink (already in Debian) on top, OpenGL in
 # the machine runs on the GPU directly instead of through the virgl server.
-# Five changes to Mesa, wsi-sw-damage.patch, bo-reuse.patch,
-# kgsl-display.patch, wsi-wait-gpu.patch and gmem-store.patch: see there and
-# below.
+# Six changes to Mesa, wsi-sw-damage.patch, bo-reuse.patch,
+# kgsl-display.patch, wsi-wait-gpu.patch, gmem-store.patch and
+# ubwc-flag-hint.patch: see there and below.
 #
 # Installs into the guest files the app copies into every machine:
 #   usr/local/lib/virtola/libvulkan_virtola_turnip.so
@@ -176,6 +176,11 @@ patch -d "$SRC" -p1 < "$OLDPWD/wsi-wait-gpu.patch"
 # straight to memory does: Debian's Zink drops depth between the parts of a
 # split render pass, which left stale tiles in Firefox.
 patch -d "$SRC" -p1 < "$OLDPWD/gmem-store.patch"
+# Set the UBWC flag hint on the a740 as Android's driver does: the register
+# is shared by all GPU clients, and with Turnip clearing it, copies of
+# compressed images now and then read zeros. Also adds Mesa main's missing
+# break after it.
+patch -d "$SRC" -p1 < "$OLDPWD/ubwc-flag-hint.patch"
 
 FLAGS="'--target=aarch64-linux-gnu', '--sysroot=$SYSROOT'"
 cat > debian-arm64.ini <<INI
