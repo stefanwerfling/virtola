@@ -106,7 +106,7 @@ MINT_EXTRA="base-files adduser python3-defer app-install-data"
 # What LMDE's desktop brings that works in a machine. Left out: the boot and
 # login parts (GRUB and Plymouth themes, slick-greeter, live-installer),
 # Timeshift and the driver manager, and mint-artwork, which pulls 380 MB of
-# cursors. Flatpak, which the Software Manager recommends, is left out:
+# cursors (its logos and backgrounds are copied below). Flatpak, which the Software Manager recommends, is left out:
 # its apps cannot run in a machine (bubblewrap fails in proot), and the
 # Software Manager works without it, with Debian's packages only.
 # packagekit is Debian's: the Software Manager (mint-common)
@@ -160,6 +160,27 @@ if dpkg-query -W -f '${db:Status-Status}' linuxmint-keyring 2>/dev/null | grep -
     # A trailing - keeps a package out (apt skips it as a recommendation).
     # shellcheck disable=SC2086,SC2046 # one word per package
     $APT install $MINT_PKGS $MINT_EXTRA $(for p in $MINT_LEFT_OUT; do echo "$p-"; done) || echo "warning: Linux Mint's packages could not be installed"
+    # Mint's logos (the menu's and the Welcome Screen's) and backgrounds,
+    # copied from mint-artwork without installing it: it depends on 380 MB
+    # of cursors, and its gsettings overrides would replace the machine's
+    # theme. apt checks the download like any package.
+    rm -rf /tmp/mint-artwork /tmp/mint-artwork_*.deb
+    if (cd /tmp && apt-get $NET download mint-artwork) &&
+        dpkg-deb -x /tmp/mint-artwork_*.deb /tmp/mint-artwork; then
+        art=/tmp/mint-artwork/usr/share
+        mkdir -p /usr/share/icons/hicolor/scalable/apps /usr/share/backgrounds \
+            /usr/share/cinnamon-background-properties \
+            /usr/share/cinnamon/applets/menu@cinnamon.org
+        cp "$art"/icons/hicolor/scalable/apps/linuxmint-logo* /usr/share/icons/hicolor/scalable/apps/
+        cp -r "$art/backgrounds/linuxmint" /usr/share/backgrounds/
+        cp "$art/cinnamon-background-properties/linuxmint.xml" /usr/share/cinnamon-background-properties/
+        cp "$art/cinnamon/applets/menu@cinnamon.org/settings-override.json" \
+            /usr/share/cinnamon/applets/menu@cinnamon.org/
+        gtk-update-icon-cache -q -f /usr/share/icons/hicolor || true
+    else
+        echo "warning: Linux Mint's logos could not be added"
+    fi
+    rm -rf /tmp/mint-artwork /tmp/mint-artwork_*.deb
 else
     echo "warning: Linux Mint's packages not installed (no verified keyring)"
 fi
