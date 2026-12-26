@@ -1,6 +1,7 @@
 #!/bin/sh
 # Runs all tests that need no phone, as CI does (.github/workflows/ci.yml).
-# Needs flutter, dbus-daemon, python3-gi and a C compiler.
+# Needs flutter, dbus-daemon, python3-gi, a C compiler and, for proot,
+# curl, unzip and libtalloc.
 set -e
 cd "$(dirname "$0")/.."
 echo "== Flutter"
@@ -12,4 +13,6 @@ echo "== Guest scripts"
 python3 -W error::ResourceWarning -m unittest discover -s tests/guest
 echo "== Native helpers"
 tests/native/run.sh
+echo "== proot (ownership patches)"
+tests/proot/run.sh
 echo "All tests passed."

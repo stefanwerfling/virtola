@@ -66,16 +66,19 @@ jobs:
           retention-days: 7
 
   guest:
-    name: Guest (bridges, native helpers)
+    name: Guest (bridges, native helpers, proot)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install dbus, PyGObject and a C compiler
+      - name: Install dbus, PyGObject, a C compiler and libtalloc
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            dbus-daemon python3-gi gir1.2-glib-2.0 gir1.2-gdkpixbuf-2.0 gcc
+            dbus-daemon python3-gi gir1.2-glib-2.0 gir1.2-gdkpixbuf-2.0 gcc \
+            make patch unzip curl libtalloc2
       - name: Guest scripts
         run: python3 -W error::ResourceWarning -m unittest discover -v -s tests/guest
       - name: Native helpers
         run: tests/native/run.sh
+      - name: proot built for the host, ownership patches
+        run: tests/proot/run.sh

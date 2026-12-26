@@ -1,8 +1,9 @@
 #!/bin/sh
 # Builds proot, which runs every machine, from Termux's sources: the same
-# version (5.1.107.105) the app shipped as Termux's prebuilt binary, with three
-# changes. proot stops a machine's process for each syscall it may have to
-# translate, and each stop costs tens of microseconds:
+# version (5.1.107.105) the app shipped as Termux's prebuilt binary, with six
+# changes. The first three are about speed: proot stops a machine's process
+# for each syscall it may have to translate, and each stop costs tens of
+# microseconds. The last three are about who owns what.
 # - seccomp-ioctl.patch: it only handles a few terminal and network ioctl(2)
 #   requests, but GPU drivers issue thousands per second (Turnip, through
 #   /dev/kgsl-3d0). The seccomp filter now looks at the request and lets all
@@ -28,6 +29,26 @@
 #   programs name every thread they start with PR_SET_NAME (Firefox a few
 #   per second while it plays a video). The filter looks at the option, like
 #   at ioctl requests.
+# - stat-owner-fsuid.patch: proot shows the files of the app's Android user
+#   (all of them) as owned by whoever looks: by its saved uid. A root daemon
+#   that switches its euid to a user to check what the user handed it saw
+#   root instead: aptkit (Linux Mint's Update Manager and Software Manager)
+#   refused the user's terminal and debconf socket, and nothing installed.
+#   Now it is the uid files are accessed as (fsuid, which follows euid);
+#   setuid programs get fsuid 0 on execve as on Linux, so that sudo still
+#   finds /etc/sudoers owned by root.
+# - proc-status.patch: /proc/PID/status showed the app's Android uid and gid
+#   for every process. polkit and aptkit take the user of who calls them from
+#   there, so they saw an unknown user. Opening the file of a process of the
+#   same proot now opens a copy with the ids it pretends to have.
+# - groups.patch: proot didn't emulate supplementary groups: every process
+#   had the app's Android ones, and setgroups(2) did nothing. The user was
+#   never really in group sudo, so polkit, which gets a D-Bus caller's
+#   groups from the bus (SO_PEERGROUPS), refused it. setgroups(2) and
+#   getgroups(2) now keep a list per process (once it calls setgroups(2),
+#   as su, runuser and daemons do through initgroups(3); until then the
+#   host's groups as before), and SO_PEERGROUPS and /proc/PID/status
+#   report it.
 #
 # Installs into the app's native libraries (Android only runs app files from
 # there, named lib*.so):
@@ -65,6 +86,9 @@ rm -rf "$SRC" "$WORK/include" "$WORK/lib"
 patch -d "$SRC" -p1 < seccomp-ioctl.patch
 patch -d "$SRC" -p1 < socket-fd-range.patch
 patch -d "$SRC" -p1 < seccomp-prctl.patch
+patch -d "$SRC" -p1 < stat-owner-fsuid.patch
+patch -d "$SRC" -p1 < proc-status.patch
+patch -d "$SRC" -p1 < groups.patch
 
 # Only talloc's header is needed; proot links against the shipped library.
 mkdir -p "$WORK/include" "$WORK/lib"

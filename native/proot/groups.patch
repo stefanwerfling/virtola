@@ -1,0 +1,362 @@
+diff -ruN a/src/extension/fake_id0/config.h b/src/extension/fake_id0/config.h
+--- a/src/extension/fake_id0/config.h	2026-12-10 02:43:50.000000000 +0100
++++ b/src/extension/fake_id0/config.h	2026-12-26 01:23:59.833364562 +0100
+@@ -17,6 +17,12 @@
+ 
+ 	mode_t umask;
+ 
++	/* The supplementary groups the process pretends to have, set with
++	 * setgroups(2), if has_groups; until then, those of the host.  */
++	bool has_groups;
++	size_t ngroups;
++	gid_t *groups;
++
+ 	/* Whether the process effectively holds CAP_SETUID/CAP_SETGID under
+ 	 * proot's fake-root model.  Initialized to true when proot was
+ 	 * launched as fake root (uid == 0).  Cleared when a setuid-family
+diff -ruN a/src/extension/fake_id0/fake_id0.c b/src/extension/fake_id0/fake_id0.c
+--- a/src/extension/fake_id0/fake_id0.c	2026-12-26 01:23:59.822364554 +0100
++++ b/src/extension/fake_id0/fake_id0.c	2026-12-26 01:23:59.834364562 +0100
+@@ -36,6 +36,7 @@
+ #include <linux/auxvec.h>/* AT_,  */
+ #include <sys/socket.h>  /* cmsghdr, */
+ #include <linux/net.h>   /* SYS_SOCKET, SYS_GETSOCKOPT, */
++#include <linux/limits.h>/* NGROUPS_MAX, */
+ 
+ #include "extension/extension.h"
+ #include "syscall/syscall.h"
+@@ -634,6 +635,79 @@
+ 	return 0;
+ }
+ 
++#ifndef USERLAND
++/**
++ * Emulate setgroups(2) for @tracee, with the arguments in its @version
++ * registers.  The host's groups are the app's Android ones, which the
++ * machine knows nothing about; a process that calls setgroups(2) as
++ * root, as su, runuser and every daemon that drops to its user do
++ * through initgroups(3), gets the groups it asked for instead.  This
++ * returns 0 or -errno.
++ */
++static int emulate_setgroups(Tracee *tracee, Config *config, RegVersion version)
++{
++	word_t size = peek_reg(tracee, version, SYSARG_1);
++	word_t list = peek_reg(tracee, version, SYSARG_2);
++	gid_t *groups = NULL;
++
++	/* setgroups(2) needs CAP_SETGID.  */
++	if (config->euid != 0 && !config->caps_active)
++		return -EPERM;
++	if (size > NGROUPS_MAX)
++		return -EINVAL;
++
++	if (size != 0) {
++		groups = talloc_array(config, gid_t, size);
++		if (groups == NULL)
++			return -ENOMEM;
++		if (read_data(tracee, groups, list, size * sizeof(gid_t)) < 0) {
++			TALLOC_FREE(groups);
++			return -EFAULT;
++		}
++	}
++
++	TALLOC_FREE(config->groups);
++	config->groups = groups;
++	config->ngroups = size;
++	config->has_groups = true;
++	return 0;
++}
++
++/**
++ * Emulate setgroups(2) and getgroups(2) for @tracee, whose syscall
++ * @sysnum was voided at the enter stage when it is to be emulated.
++ * Android's seccomp filter usually stops setgroups(2) before that, see
++ * the SIGSYS_OCC event.
++ */
++static int handle_groups_exit_end(Tracee *tracee, Config *config, Sysnum sysnum)
++{
++	word_t size = peek_reg(tracee, ORIGINAL, SYSARG_1);
++	word_t list = peek_reg(tracee, ORIGINAL, SYSARG_2);
++
++	if (sysnum == PR_getgroups) {
++		/* The host's groups, see handle_sysenter_end().  */
++		if (!config->has_groups)
++			return 0;
++
++		if ((int) size < 0 || (size != 0 && size < config->ngroups)) {
++			poke_reg(tracee, SYSARG_RESULT, (word_t) -EINVAL);
++			return 0;
++		}
++		if (size != 0 && config->ngroups != 0
++		    && write_data(tracee, list, config->groups,
++				  config->ngroups * sizeof(gid_t)) < 0) {
++			poke_reg(tracee, SYSARG_RESULT, (word_t) -EFAULT);
++			return 0;
++		}
++		poke_reg(tracee, SYSARG_RESULT, config->ngroups);
++		return 0;
++	}
++
++	poke_reg(tracee, SYSARG_RESULT, (word_t) emulate_setgroups(tracee, config, ORIGINAL));
++	return 0;
++}
++#endif
++
+ static int handle_getresuid_exit_end(Tracee *tracee, Config *config, Sysnum sysnum) {
+ 	POKE_MEM_ID(sysnum, SYSARG_1, ruid);
+ 	POKE_MEM_ID(sysnum, SYSARG_2, euid);
+@@ -977,9 +1051,24 @@
+ 			return request_sysexit(tracee);
+ 		return 0;
+ 
++#ifndef USERLAND
++	/* Emulated at the exit stage, see handle_groups_exit_end().  */
++	case PR_setgroups:
++		if (!is_32on64_mode(tracee))
++			set_sysnum(tracee, PR_void);
++		return 0;
++
++	case PR_getgroups:
++		if (!is_32on64_mode(tracee) && config->has_groups)
++			set_sysnum(tracee, PR_void);
++		return 0;
++#endif
++
++#ifdef USERLAND
+ 	case PR_setgroups:
+-	case PR_setgroups32:
+ 	case PR_getgroups:
++#endif
++	case PR_setgroups32:
+ 	case PR_getgroups32:
+ 		/* TODO */
+ #ifdef USERLAND
+@@ -1156,10 +1245,19 @@
+ 		return 0;
+ #endif
+ 
++#ifndef USERLAND
++	case PR_setgroups:
++	case PR_getgroups:
++		if (!is_32on64_mode(tracee))
++			return handle_groups_exit_end(tracee, config, sysnum);
++		if (sysnum == PR_getgroups)
++			return 0;
++		return handle_perm_err_exit_end(tracee, config, false);
++#endif
++
+ 	case PR_setdomainname:
+ 	case PR_sethostname:
+ #ifndef USERLAND
+-	case PR_setgroups:
+ 	case PR_setgroups32:
+ #endif
+ 	case PR_mknod:
+@@ -1434,6 +1532,9 @@
+ 		config->fsgid = gid;
+ 		config->caps_active = (uid == 0);
+ 		config->keep_caps = false;
++		config->has_groups = false;
++		config->ngroups = 0;
++		config->groups = NULL;
+ 			/* Set the umask to the typical linux value. */
+ 			config->umask = 022;
+ #ifdef USERLAND
+@@ -1466,6 +1567,16 @@
+ 			return -1;
+ 
+ 		memcpy(extension->config, parent->config, sizeof(Config));
++
++		/* The groups too, not the parent's array.  */
++		if (((Config *) parent->config)->groups != NULL) {
++			Config *config = extension->config;
++
++			config->groups = talloc_memdup(config, config->groups,
++						       config->ngroups * sizeof(gid_t));
++			if (config->groups == NULL)
++				return -1;
++		}
+ #ifdef USERLAND
+ 		/* This one belongs to the parent's current syscall.  */
+ 		((Config *) extension->config)->pending_path = NULL;
+@@ -1578,6 +1689,18 @@
+ 				return status;
+ 			break;
+ 
++#ifndef USERLAND
++		/* Otherwise PRoot pretends it succeeded and changes
++		 * nothing.  */
++		case PR_setgroups:
++			if (is_32on64_mode(tracee))
++				return 0;
++			status = emulate_setgroups(tracee, config, CURRENT);
++			if (status < 0)
++				return status;
++			break;
++#endif
++
+ 		default:
+ 			return 0;
+ 		}
+diff -ruN a/src/extension/fake_id0/getsockopt.c b/src/extension/fake_id0/getsockopt.c
+--- a/src/extension/fake_id0/getsockopt.c	2026-12-10 02:43:50.000000000 +0100
++++ b/src/extension/fake_id0/getsockopt.c	2026-12-26 01:23:59.835364563 +0100
+@@ -1,7 +1,14 @@
+ #include <sys/socket.h>  /* SOL_SOCKET,SO_PEERCRED */
+-#include <unistd.h>      /* getuid(2) */
++#include <sys/syscall.h> /* __NR_pidfd_open, __NR_pidfd_getfd, */
++#include <unistd.h>      /* getuid(2), syscall(2), close(2), */
++#include <stdio.h>       /* fopen(3), fgets(3), sscanf(3), snprintf(3), */
++#include <errno.h>       /* E*, */
+ #include <linux/net.h>   /* SYS_GETSOCKOPT, */
+ 
++#ifndef SO_PEERGROUPS
++#define SO_PEERGROUPS 59
++#endif
++
+ #include "tracee/reg.h"
+ #include "tracee/mem.h"
+ #include "extension/extension.h"
+@@ -27,9 +34,10 @@
+ 
+ /**
+  * Tell whether the current syscall of @tracee is getsockopt(2), made
+- * directly or through socketcall(2), that asks for the credentials of
+- * the peer of a socket.  If so, the address where they are reported is
+- * put in @optval, unless it is NULL.
++ * directly or through socketcall(2), that asks for the credentials or
++ * the supplementary groups of the peer of a socket.  If so, the
++ * address where they are reported is put in @optval, unless it is
++ * NULL.
+  */
+ bool is_peercred_getsockopt(const Tracee *tracee, word_t *optval)
+ {
+@@ -39,7 +47,8 @@
+ 	if (!get_socket_syscall_args(tracee, PR_getsockopt, SYS_GETSOCKOPT, args, 4))
+ 		return false;
+ 
+-	if (args[1] != SOL_SOCKET || args[2] != SO_PEERCRED)
++	if (args[1] != SOL_SOCKET
++	    || (args[2] != SO_PEERCRED && args[2] != SO_PEERGROUPS))
+ 		return false;
+ 
+ 	if (optval != NULL)
+@@ -48,8 +57,100 @@
+ 	return true;
+ }
+ 
++/**
++ * Return the process at the other end of the socket @fd of @tracee,
++ * as the kernel recorded it, or 0 if that can't be found out.
++ */
++static pid_t get_peer_pid(const Tracee *tracee, int fd)
++{
++	struct ucred cred;
++	socklen_t size = sizeof(cred);
++	pid_t pid = tracee->pid;
++	char path[64];
++	char line[64];
++	FILE *status;
++	int pidfd;
++	int copy;
++
++	/* pidfd_open(2) wants a process, and this may be one of its
++	 * threads, which share its descriptors.  */
++	pidfd = syscall(__NR_pidfd_open, pid, 0);
++	if (pidfd < 0) {
++		snprintf(path, sizeof(path), "/proc/%d/status", pid);
++		status = fopen(path, "r");
++		if (status == NULL)
++			return 0;
++		while (fgets(line, sizeof(line), status) != NULL) {
++			if (sscanf(line, "Tgid: %d", &pid) == 1)
++				break;
++		}
++		fclose(status);
++		pidfd = syscall(__NR_pidfd_open, pid, 0);
++		if (pidfd < 0)
++			return 0;
++	}
++
++	copy = syscall(__NR_pidfd_getfd, pidfd, fd, 0);
++	close(pidfd);
++	if (copy < 0)
++		return 0;
++
++	pid = 0;
++	if (getsockopt(copy, SOL_SOCKET, SO_PEERCRED, &cred, &size) == 0)
++		pid = cred.pid;
++	close(copy);
++	return pid;
++}
++
++/**
++ * Report the supplementary groups the peer of a socket pretends to
++ * have, if it is a process of this PRoot that set them, as answer to
++ * the getsockopt(2) of @tracee with the arguments @args.  D-Bus hands
++ * them to polkit, which checks them against its rules.
++ */
++static void handle_peergroups_exit_end(Tracee *tracee, const word_t args[5])
++{
++	word_t result = peek_reg(tracee, CURRENT, SYSARG_RESULT);
++	socklen_t size;
++	socklen_t needed;
++	Config *peer_config;
++	pid_t peer;
++
++	/* ERANGE: the host's groups didn't fit, the pretended ones may.  */
++	if ((int) result != 0 && (int) result != -ERANGE)
++		return;
++
++	peer = get_peer_pid(tracee, (int) args[0]);
++	peer_config = peer != 0 ? get_fake_id_for_pid(peer) : NULL;
++	if (peer_config == NULL || !peer_config->has_groups)
++		return;
++
++	if (read_data(tracee, &size, args[4], sizeof(size)) < 0)
++		return;
++
++	needed = peer_config->ngroups * sizeof(gid_t);
++	if (size < needed) {
++		poke_reg(tracee, SYSARG_RESULT, (word_t) -ERANGE);
++	}
++	else {
++		if (needed != 0
++		    && write_data(tracee, args[3], peer_config->groups, needed) < 0)
++			return;
++		poke_reg(tracee, SYSARG_RESULT, 0);
++	}
++	(void) write_data(tracee, args[4], &needed, sizeof(needed));
++}
++
+ int handle_getsockopt_exit_end(Tracee *tracee) {
+ 	word_t cred_addr;
++	/* sockfd, level, optname, optval, optlen.  */
++	word_t args[5];
++
++	if (get_socket_syscall_args(tracee, PR_getsockopt, SYS_GETSOCKOPT, args, 5)
++	    && args[1] == SOL_SOCKET && args[2] == SO_PEERGROUPS) {
++		handle_peergroups_exit_end(tracee, args);
++		return 0;
++	}
+ 
+ 	if (peek_reg(tracee, CURRENT, SYSARG_RESULT) == 0
+ 	    && is_peercred_getsockopt(tracee, &cred_addr)) {
+diff -ruN a/src/extension/fake_id0/proc_status.c b/src/extension/fake_id0/proc_status.c
+--- a/src/extension/fake_id0/proc_status.c	2026-12-26 01:23:59.822364554 +0100
++++ b/src/extension/fake_id0/proc_status.c	2026-12-26 01:23:59.836364563 +0100
+@@ -102,6 +102,14 @@
+ 		else if (strncmp(line, "Gid:", 4) == 0)
+ 			fprintf(fake, "Gid:\t%u\t%u\t%u\t%u\n", config->rgid,
+ 				config->egid, config->sgid, config->fsgid);
++		else if (strncmp(line, "Groups:", 7) == 0 && config->has_groups) {
++			size_t i;
++
++			fputs("Groups:", fake);
++			for (i = 0; i < config->ngroups; i++)
++				fprintf(fake, "%s%u", i == 0 ? "\t" : " ", config->groups[i]);
++			fputs(i == 0 ? "\t\n" : " \n", fake);
++		}
+ 		else
+ 			fputs(line, fake);
+ 	}

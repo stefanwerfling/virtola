@@ -19,10 +19,17 @@ Sources: https://github.com/termux/proot, https://github.com/termux/termux-packa
 ## Modification
 
 proot (source: https://github.com/termux/proot/archive/v5.1.107.105.zip, the
-same archive Termux packages) carries one change,
-`native/proot/seccomp-ioctl.patch`: its seccomp filter stops a machine's
-process only for the ioctl(2) requests proot handles, instead of for every
-ioctl. GPU drivers issue thousands per second.
+same archive Termux packages) carries six changes, the patches in
+`native/proot/` (`build.sh` describes each):
+
+- `seccomp-ioctl.patch`, `socket-fd-range.patch`, `seccomp-prctl.patch`:
+  its seccomp filter stops a machine's process only for the ioctl(2)
+  requests, socket messages and prctl(2) options proot handles, instead of
+  for all of them. GPU drivers issue thousands of ioctls per second.
+- `stat-owner-fsuid.patch`, `proc-status.patch`, `groups.patch`: file
+  owners follow the uid a process accesses files as, /proc/PID/status shows
+  the ids a process pretends to have, and supplementary groups are
+  emulated, so that root daemons (polkit, aptkit) see who calls them.
 
 `libproot.so`: the `DT_NEEDED` entry `libtalloc.so.2` is byte-patched to
 `libtalloc.so` (null padded), because the APK only packages files named
