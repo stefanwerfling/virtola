@@ -123,13 +123,17 @@ class _MachineEditPageState extends State<MachineEditPage> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final container = _backend == MachineBackend.container;
+    final hint = theme.textTheme.bodySmall?.copyWith(
+      color: theme.colorScheme.onSurfaceVariant,
+    );
     return Scaffold(
       appBar: AppBar(
-        title: Text(_isNew ? 'New machine' : 'Edit machine'),
+        title: Text(_isNew ? 'New machine' : 'Settings'),
         actions: [
           FilledButton.icon(
             onPressed: _save,
-            icon: const Icon(Icons.check),
+            icon: const Icon(Icons.check_rounded),
             label: const Text('Save'),
           ),
           const SizedBox(width: 12),
@@ -143,206 +147,241 @@ class _MachineEditPageState extends State<MachineEditPage> {
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 720),
               child: ListView(
-                padding: const EdgeInsets.all(16),
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
                 children: [
-                  TextFormField(
-                    controller: _name,
-                    autofocus: _isNew,
-                    decoration: const InputDecoration(
-                      labelText: 'Name',
-                      border: OutlineInputBorder(),
-                    ),
-                    validator: (v) => (v == null || v.trim().isEmpty)
-                        ? 'Please enter a name'
-                        : null,
-                  ),
-                  const SizedBox(height: 24),
-                  Text('Type', style: theme.textTheme.titleMedium),
-                  const SizedBox(height: 8),
-                  SegmentedButton<MachineBackend>(
-                    segments: [
-                      for (final b in MachineBackend.values)
-                        ButtonSegment(value: b, label: Text(b.label)),
-                    ],
-                    selected: {_backend},
-                    onSelectionChanged: _isNew
-                        ? (s) => setState(() => _backend = s.first)
-                        : null,
-                  ),
-                  const SizedBox(height: 8),
-                  Text(_backend.description, style: theme.textTheme.bodySmall),
-                  if (!_isNew)
-                    Text(
-                      'The type cannot be changed after creation.',
-                      style: theme.textTheme.bodySmall,
-                    ),
-                  const SizedBox(height: 24),
-                  _SliderTile(
-                    label: 'CPU cores',
-                    valueText: '$_cpu of $_maxCpu',
-                    value: _cpu.toDouble(),
-                    min: 1,
-                    max: _maxCpu.toDouble(),
-                    divisions: _maxCpu > 1 ? _maxCpu - 1 : null,
-                    onChanged: (v) => setState(() => _cpu = v.round()),
-                    hint: _cpu < _maxCpu
-                        ? 'Runs on the $_cpu fastest cores.'
-                        : null,
-                  ),
-                  _SliderTile(
-                    label: 'Memory',
-                    valueText: '${(_ramMb / 1024).toStringAsFixed(1)} GB',
-                    value: _ramMb.toDouble(),
-                    min: 1024,
-                    max: _maxRamMb.toDouble(),
-                    divisions: _maxRamMb > 1024
-                        ? (_maxRamMb - 1024) ~/ 512
-                        : null,
-                    onChanged: (v) => setState(() => _ramMb = v.round()),
-                    hint: _backend == MachineBackend.container
-                        ? 'Container mode: not enforced; Virtola warns when '
-                            'the machine uses more.'
-                        : null,
-                  ),
-                  _SliderTile(
-                    label: 'Disk space',
-                    valueText: '$_diskGb GB',
-                    value: _diskGb.toDouble(),
-                    min: _minDiskGb.toDouble(),
-                    max: _maxDiskGb.toDouble(),
-                    divisions: _maxDiskGb - _minDiskGb,
-                    onChanged: (v) => setState(() => _diskGb = v.round()),
-                    hint:
-                        'Free on device: ${widget.host.freeStorageGb} GB'
-                        '${_isNew ? '' : ' - shrinking is not possible'}'
-                        ' - Virtola warns when the machine grows past it',
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    'Screen edge margin',
-                    style: theme.textTheme.titleMedium,
-                  ),
-                  const SizedBox(height: 8),
-                  SegmentedButton<ScreenMargin>(
-                    showSelectedIcon: false,
-                    segments: [
-                      for (final m in ScreenMargin.values)
-                        ButtonSegment(value: m, label: Text(m.label)),
-                    ],
-                    selected: {_screenMargin},
-                    onSelectionChanged: (s) =>
-                        setState(() => _screenMargin = s.first),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    'Space kept free around the desktop, so the panel is not '
-                    'hidden under rounded screen corners. Auto follows the '
-                    "screen's corners. Takes effect on the next start.",
-                    style: theme.textTheme.bodySmall,
-                  ),
-                  if (_backend == MachineBackend.container) ...[
-                    const SizedBox(height: 16),
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('Share phone storage'),
-                      subtitle: const Text(
-                        "The phone's files appear in Linux at /mnt/android "
-                        '("Android" in the file manager). Needs "All files '
-                        'access" for Virtola.',
-                      ),
-                      value: _shareStorage,
-                      onChanged: (v) => setState(() => _shareStorage = v),
-                    ),
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('Use the GPU'),
-                      subtitle: const Text(
-                        "OpenGL runs on the phone's graphics chip: smoother "
-                        'windows and 3D, less CPU load. Turn off if a program '
-                        'draws wrongly; it then runs on the CPU. Takes effect '
-                        'on the next start.',
-                      ),
-                      value: _useGpu,
-                      onChanged: (v) => setState(() => _useGpu = v),
-                    ),
-                    const SizedBox(height: 8),
-                    DropdownButtonFormField<String?>(
-                      initialValue: _language,
-                      isExpanded: true,
-                      decoration: const InputDecoration(
-                        labelText: 'Language',
-                        helperText:
-                            'Language and formats of Linux. Changes take '
-                            'effect on the next start.',
-                        helperMaxLines: 2,
-                      ),
-                      items: [
-                        DropdownMenuItem(
-                          value: null,
-                          child: Text('Phone language ($_phoneLocale)'),
+                  _Section(
+                    title: 'Machine',
+                    children: [
+                      TextFormField(
+                        controller: _name,
+                        autofocus: _isNew,
+                        decoration: const InputDecoration(
+                          labelText: 'Name',
+                          prefixIcon: Icon(Icons.badge_outlined),
                         ),
-                        for (final (locale, name) in machineLanguages)
-                          DropdownMenuItem(value: locale, child: Text(name)),
-                        // A language set elsewhere, e.g. in an imported machine.
-                        if (_language != null &&
-                            machineLanguages.every((l) => l.$1 != _language))
-                          DropdownMenuItem(
-                            value: _language,
-                            child: Text(_language!),
+                        validator: (v) => (v == null || v.trim().isEmpty)
+                            ? 'Please enter a name'
+                            : null,
+                      ),
+                      const SizedBox(height: 20),
+                      SizedBox(
+                        width: double.infinity,
+                        child: SegmentedButton<MachineBackend>(
+                          segments: [
+                            for (final b in MachineBackend.values)
+                              ButtonSegment(value: b, label: Text(b.label)),
+                          ],
+                          selected: {_backend},
+                          onSelectionChanged: _isNew
+                              ? (s) => setState(() => _backend = s.first)
+                              : null,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        _isNew
+                            ? _backend.description
+                            : '${_backend.description} '
+                                  'The type cannot be changed after creation.',
+                        style: hint,
+                      ),
+                    ],
+                  ),
+                  _Section(
+                    title: 'Resources',
+                    children: [
+                      _SliderTile(
+                        icon: Icons.developer_board_outlined,
+                        label: 'CPU cores',
+                        valueText: '$_cpu of $_maxCpu',
+                        value: _cpu.toDouble(),
+                        min: 1,
+                        max: _maxCpu.toDouble(),
+                        divisions: _maxCpu > 1 ? _maxCpu - 1 : null,
+                        onChanged: (v) => setState(() => _cpu = v.round()),
+                        hint: _cpu < _maxCpu
+                            ? 'Runs on the $_cpu fastest cores.'
+                            : null,
+                      ),
+                      _SliderTile(
+                        icon: Icons.memory_rounded,
+                        label: 'Memory',
+                        valueText: '${(_ramMb / 1024).toStringAsFixed(1)} GB',
+                        value: _ramMb.toDouble(),
+                        min: 1024,
+                        max: _maxRamMb.toDouble(),
+                        divisions: _maxRamMb > 1024
+                            ? (_maxRamMb - 1024) ~/ 512
+                            : null,
+                        onChanged: (v) => setState(() => _ramMb = v.round()),
+                        hint: container
+                            ? 'Container mode: not enforced; Virtola warns '
+                                  'when the machine uses more.'
+                            : null,
+                      ),
+                      _SliderTile(
+                        icon: Icons.storage_rounded,
+                        label: 'Disk space',
+                        valueText: '$_diskGb GB',
+                        value: _diskGb.toDouble(),
+                        min: _minDiskGb.toDouble(),
+                        max: _maxDiskGb.toDouble(),
+                        divisions: _maxDiskGb - _minDiskGb,
+                        onChanged: (v) => setState(() => _diskGb = v.round()),
+                        hint:
+                            'Free on device: ${widget.host.freeStorageGb} GB'
+                            '${_isNew ? '' : ' - shrinking is not possible'}'
+                            ' - Virtola warns when the machine grows past it',
+                      ),
+                    ],
+                  ),
+                  _Section(
+                    title: 'Display',
+                    children: [
+                      Text(
+                        'Screen edge margin',
+                        style: theme.textTheme.titleSmall,
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (final m in ScreenMargin.values)
+                            ChoiceChip(
+                              label: Text(m.label),
+                              selected: _screenMargin == m,
+                              onSelected: (_) =>
+                                  setState(() => _screenMargin = m),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        'Space kept free around the desktop, so the panel is '
+                        'not hidden under rounded screen corners. Auto follows '
+                        "the screen's corners. Takes effect on the next start.",
+                        style: hint,
+                      ),
+                      if (container) ...[
+                        const SizedBox(height: 8),
+                        _Switch(
+                          icon: Icons.view_in_ar_outlined,
+                          title: 'Use the GPU',
+                          subtitle:
+                              "OpenGL runs on the phone's graphics chip: "
+                              'smoother windows and 3D, less CPU load. Turn '
+                              'off if a program draws wrongly; it then runs on '
+                              'the CPU. Takes effect on the next start.',
+                          value: _useGpu,
+                          onChanged: (v) => setState(() => _useGpu = v),
+                        ),
+                      ],
+                    ],
+                  ),
+                  if (container)
+                    _Section(
+                      title: 'Phone and language',
+                      children: [
+                        _Switch(
+                          icon: Icons.folder_shared_outlined,
+                          title: 'Share phone storage',
+                          subtitle:
+                              "The phone's files appear in Linux at "
+                              '/mnt/android ("Android" in the file manager). '
+                              'Needs "All files access" for Virtola.',
+                          value: _shareStorage,
+                          onChanged: (v) => setState(() => _shareStorage = v),
+                        ),
+                        const SizedBox(height: 12),
+                        DropdownButtonFormField<String?>(
+                          initialValue: _language,
+                          isExpanded: true,
+                          decoration: const InputDecoration(
+                            labelText: 'Language',
+                            prefixIcon: Icon(Icons.translate_rounded),
+                            helperText:
+                                'Language and formats of Linux. Changes take '
+                                'effect on the next start.',
+                            helperMaxLines: 2,
+                          ),
+                          items: [
+                            DropdownMenuItem(
+                              value: null,
+                              child: Text('Phone language ($_phoneLocale)'),
+                            ),
+                            for (final (locale, name) in machineLanguages)
+                              DropdownMenuItem(
+                                value: locale,
+                                child: Text(name),
+                              ),
+                            // A language set elsewhere, e.g. in an imported
+                            // machine.
+                            if (_language != null &&
+                                machineLanguages.every(
+                                  (l) => l.$1 != _language,
+                                ))
+                              DropdownMenuItem(
+                                value: _language,
+                                child: Text(_language!),
+                              ),
+                          ],
+                          onChanged: (v) => setState(() => _language = v),
+                        ),
+                      ],
+                    ),
+                  if (container)
+                    _Section(
+                      title: 'Security',
+                      children: [
+                        _Switch(
+                          icon: Icons.lock_outline_rounded,
+                          title: 'Lock',
+                          subtitle: widget.deviceSecure
+                              ? 'Ask for fingerprint, face or the screen lock '
+                                    'before starting, opening, changing or '
+                                    'deleting the machine, and when coming '
+                                    'back to its desktop after a minute away.'
+                              : 'Set a screen lock in the Android settings '
+                                    'first.',
+                          value: _locked || _encrypted,
+                          onChanged: !widget.deviceSecure || _encrypted
+                              ? null
+                              : (v) => setState(() => _locked = v),
+                        ),
+                        _Switch(
+                          icon: Icons.enhanced_encryption_outlined,
+                          title: 'Encrypt home folder',
+                          subtitle: widget.installed
+                              ? 'Files in /home and /root are encrypted while '
+                                    'the machine is stopped, with a password '
+                                    'you choose (and fingerprint or screen '
+                                    'lock). Starting and stopping take longer.'
+                              : 'Can be turned on once the machine is set up.',
+                          value: _encrypted,
+                          onChanged: widget.installed
+                              ? (v) => setState(() => _encrypted = v)
+                              : null,
+                        ),
+                        if ((widget.machine?.encrypted ?? false) &&
+                            _encrypted &&
+                            widget.onChangePassword != null)
+                          ListTile(
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 4,
+                            ),
+                            leading: const Icon(Icons.password_rounded),
+                            title: const Text('Change password'),
+                            subtitle: const Text(
+                              'Also turns fingerprint and screen lock '
+                              'unlocking on again, e.g. after changing the '
+                              'screen lock or importing the machine.',
+                            ),
+                            trailing: const Icon(Icons.chevron_right_rounded),
+                            onTap: () => widget.onChangePassword!(context),
                           ),
                       ],
-                      onChanged: (v) => setState(() => _language = v),
                     ),
-                    const SizedBox(height: 16),
-                    Text('Security', style: theme.textTheme.titleMedium),
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('Lock'),
-                      subtitle: Text(
-                        widget.deviceSecure
-                            ? 'Ask for fingerprint, face or the screen lock '
-                                  'before starting, opening, changing or '
-                                  'deleting the machine, and when coming back '
-                                  'to its desktop after a minute away.'
-                            : 'Set a screen lock in the Android settings '
-                                  'first.',
-                      ),
-                      value: _locked || _encrypted,
-                      onChanged: !widget.deviceSecure || _encrypted
-                          ? null
-                          : (v) => setState(() => _locked = v),
-                    ),
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('Encrypt home folder'),
-                      subtitle: Text(
-                        widget.installed
-                            ? 'Files in /home and /root are encrypted while '
-                                  'the machine is stopped, with a password '
-                                  'you choose (and fingerprint or screen lock). '
-                                  'Starting and stopping take longer.'
-                            : 'Can be turned on once the machine is set up.',
-                      ),
-                      value: _encrypted,
-                      onChanged: widget.installed
-                          ? (v) => setState(() => _encrypted = v)
-                          : null,
-                    ),
-                    if ((widget.machine?.encrypted ?? false) &&
-                        _encrypted &&
-                        widget.onChangePassword != null)
-                      ListTile(
-                        contentPadding: EdgeInsets.zero,
-                        leading: const Icon(Icons.password),
-                        title: const Text('Change password'),
-                        subtitle: const Text(
-                          'Also turns fingerprint and screen lock unlocking '
-                          'on again, e.g. after changing the screen lock or '
-                          'importing the machine.',
-                        ),
-                        onTap: () => widget.onChangePassword!(context),
-                      ),
-                  ],
                 ],
               ),
             ),
@@ -353,8 +392,74 @@ class _MachineEditPageState extends State<MachineEditPage> {
   }
 }
 
+/// A titled group of settings, in a card.
+class _Section extends StatelessWidget {
+  const _Section({required this.title, required this.children});
+
+  final String title;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(top: 20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(left: 16, bottom: 8),
+            child: Text(
+              title,
+              style: theme.textTheme.titleSmall?.copyWith(
+                color: theme.colorScheme.primary,
+              ),
+            ),
+          ),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: children,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _Switch extends StatelessWidget {
+  const _Switch({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.value,
+    required this.onChanged,
+  });
+
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final bool value;
+  final ValueChanged<bool>? onChanged;
+
+  @override
+  Widget build(BuildContext context) => SwitchListTile(
+    contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+    secondary: Icon(icon),
+    title: Text(title),
+    subtitle: Text(subtitle),
+    value: value,
+    onChanged: onChanged,
+  );
+}
+
 class _SliderTile extends StatelessWidget {
   const _SliderTile({
+    required this.icon,
     required this.label,
     required this.valueText,
     required this.value,
@@ -365,6 +470,7 @@ class _SliderTile extends StatelessWidget {
     this.hint,
   });
 
+  final IconData icon;
   final String label;
   final String valueText;
   final double value;
@@ -384,8 +490,25 @@ class _SliderTile extends StatelessWidget {
         children: [
           Row(
             children: [
-              Expanded(child: Text(label, style: theme.textTheme.titleMedium)),
-              Text(valueText, style: theme.textTheme.titleMedium),
+              Icon(icon, size: 20, color: theme.colorScheme.onSurfaceVariant),
+              const SizedBox(width: 12),
+              Expanded(child: Text(label, style: theme.textTheme.titleSmall)),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 4,
+                ),
+                decoration: BoxDecoration(
+                  color: theme.colorScheme.secondaryContainer,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  valueText,
+                  style: theme.textTheme.labelLarge?.copyWith(
+                    color: theme.colorScheme.onSecondaryContainer,
+                  ),
+                ),
+              ),
             ],
           ),
           Slider(
@@ -395,7 +518,13 @@ class _SliderTile extends StatelessWidget {
             divisions: divisions,
             onChanged: max > min ? onChanged : null,
           ),
-          if (hint != null) Text(hint!, style: theme.textTheme.bodySmall),
+          if (hint != null)
+            Text(
+              hint!,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
         ],
       ),
     );

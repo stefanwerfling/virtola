@@ -4,6 +4,7 @@ import 'pages/machine_list_page.dart';
 import 'services/host_platform.dart';
 import 'services/machine_controller.dart';
 import 'services/machine_repository.dart';
+import 'theme.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -21,15 +22,11 @@ class VirtolaApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // Green, inspired by the Mint look.
-    const seed = Color(0xFF35A854);
     return MaterialApp(
       title: 'Virtola',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(colorScheme: .fromSeed(seedColor: seed)),
-      darkTheme: ThemeData(
-        colorScheme: .fromSeed(seedColor: seed, brightness: Brightness.dark),
-      ),
+      theme: virtolaTheme(Brightness.light),
+      darkTheme: virtolaTheme(Brightness.dark),
       home: MachineListPage(controller: controller),
     );
   }

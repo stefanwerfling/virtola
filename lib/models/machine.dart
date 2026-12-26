@@ -11,6 +11,11 @@ enum MachineBackend {
     MachineBackend.vm => 'Virtual machine (slow)',
   };
 
+  String get shortLabel => switch (this) {
+    MachineBackend.container => 'Container',
+    MachineBackend.vm => 'Virtual machine',
+  };
+
   String get description => switch (this) {
     MachineBackend.container =>
       'Near-native speed. RAM and disk limits are shown and monitored, '

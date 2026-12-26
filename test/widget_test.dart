@@ -379,6 +379,78 @@ void main() {
     controller.dispose();
   });
 
+  testWidgets('A machine\'s page shows it and can delete it', (tester) async {
+    tester.view.physicalSize = const Size(1600, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final m = sample.copyWith(backend: MachineBackend.container);
+    final host = _FakeHost()..installed = {m.id};
+    final repo = _MemoryRepository();
+    await repo.saveAll([m]);
+    final controller = MachineController(repository: repo, host: host);
+    await controller.load();
+    await tester.pumpWidget(VirtolaApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Mint'));
+    await tester.pumpAndSettle();
+    expect(find.text('Configuration'), findsOneWidget);
+    expect(find.text('4 cores'), findsOneWidget);
+    expect(find.text('Phone language'), findsOneWidget);
+
+    // The page is one box: everything is built, but not all on screen.
+    await tester.ensureVisible(find.text('Delete'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Delete'));
+    await tester.pumpAndSettle();
+    expect(find.text('Delete "Mint"?'), findsOneWidget);
+    await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+    await tester.pumpAndSettle();
+
+    expect(controller.machines, isEmpty);
+    expect(find.textContaining('No machines yet'), findsOneWidget);
+    controller.dispose();
+  });
+
+  testWidgets('Pages fit a narrow phone', (tester) async {
+    tester.view.physicalSize = const Size(320, 640);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final m = sample.copyWith(
+      backend: MachineBackend.container,
+      name: 'A machine with a rather long name for a phone',
+    );
+    final host = _FakeHost()..installed = {m.id};
+    final repo = _MemoryRepository();
+    await repo.saveAll([m]);
+    final controller = MachineController(repository: repo, host: host);
+    await controller.load();
+    await tester.pumpWidget(VirtolaApp(controller: controller));
+    host.status.add(StatusEvent(m.id, running: true));
+    host.stats.add((
+      m.id,
+      const MachineStats(memoryMb: 1024, processes: 40, cpuPercent: 30),
+    ));
+    host.disk.add((m.id, 2048));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+
+    await tester.tap(find.text(m.name));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('Usage'), findsOneWidget);
+
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('New machine'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('Resources'), findsOneWidget);
+    controller.dispose();
+  });
+
   test('VM machines are not set up automatically', () async {
     final host = _FakeHost();
     final controller = MachineController(
