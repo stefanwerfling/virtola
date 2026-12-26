@@ -200,8 +200,11 @@ fi
 
 step "Configuring the desktop"
 USER_HOME="$(getent passwd "$USER_NAME" | cut -d: -f6)"
-mkdir -p "$USER_HOME/.config/autostart"
 # gsettings needs a running session, so the theme is applied on first login.
+# Only once: provisioning runs again when the setup version changes and must
+# not undo what the user has chosen since. The script stays after its run.
+if [ ! -e "$USER_HOME/.config/virtola-first-run.sh" ]; then
+mkdir -p "$USER_HOME/.config/autostart"
 cat > "$USER_HOME/.config/virtola-first-run.sh" <<'EOF'
 #!/bin/sh
 if command -v gsettings >/dev/null; then
@@ -226,6 +229,7 @@ Exec=$USER_HOME/.config/virtola-first-run.sh
 X-GNOME-Autostart-enabled=true
 EOF
 chown -R "$USER_NAME:$USER_NAME" "$USER_HOME/.config"
+fi
 
 step "Installing the desktop boot script"
 mkdir -p /usr/local/lib/virtola
