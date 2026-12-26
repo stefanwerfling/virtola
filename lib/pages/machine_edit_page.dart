@@ -164,27 +164,34 @@ class _MachineEditPageState extends State<MachineEditPage> {
                             : null,
                       ),
                       const SizedBox(height: 20),
-                      SizedBox(
-                        width: double.infinity,
-                        child: SegmentedButton<MachineBackend>(
-                          segments: [
-                            for (final b in MachineBackend.values)
-                              ButtonSegment(value: b, label: Text(b.label)),
-                          ],
-                          selected: {_backend},
-                          onSelectionChanged: _isNew
-                              ? (s) => setState(() => _backend = s.first)
-                              : null,
+                      if (_isNew) ...[
+                        SizedBox(
+                          width: double.infinity,
+                          child: SegmentedButton<MachineBackend>(
+                            segments: [
+                              for (final b in MachineBackend.values)
+                                ButtonSegment(value: b, label: Text(b.label)),
+                            ],
+                            selected: {_backend},
+                            onSelectionChanged: (s) =>
+                                setState(() => _backend = s.first),
+                          ),
                         ),
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        _isNew
-                            ? _backend.description
-                            : '${_backend.description} '
-                                  'The type cannot be changed after creation.',
-                        style: hint,
-                      ),
+                        const SizedBox(height: 8),
+                        Text(_backend.description, style: hint),
+                      ] else
+                        // Fixed after creation: shown, not offered.
+                        ListTile(
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 4,
+                          ),
+                          leading: const Icon(Icons.inventory_2_outlined),
+                          title: Text(_backend.label),
+                          subtitle: Text(
+                            '${_backend.description} '
+                            'The type cannot be changed after creation.',
+                          ),
+                        ),
                     ],
                   ),
                   _Section(

@@ -59,158 +59,172 @@ class MachineDetailPage extends StatelessWidget {
           onTap: v.canOpen ? () => actions.open(context, m) : null,
         );
 
+        final barActions = [
+          IconButton(
+            tooltip: 'Settings',
+            onPressed: v.canEdit ? () => actions.edit(context, m) : null,
+            icon: const Icon(Icons.tune_rounded),
+          ),
+          const SizedBox(width: 8),
+        ];
+        final tall = MediaQuery.sizeOf(context).height >= 560;
         return Scaffold(
-          body: CustomScrollView(
-            slivers: [
-              SliverAppBar.medium(
-                title: Text(m.name),
-                actions: [
-                  IconButton(
-                    tooltip: 'Settings',
-                    onPressed: v.canEdit
-                        ? () => actions.edit(context, m)
-                        : null,
-                    icon: const Icon(Icons.tune_rounded),
+          body: SafeArea(
+            top: false,
+            bottom: false,
+            child: CustomScrollView(
+              slivers: [
+                if (tall)
+                  SliverAppBar.medium(title: Text(m.name), actions: barActions)
+                else
+                  SliverAppBar(
+                    pinned: true,
+                    title: Text(m.name),
+                    actions: barActions,
                   ),
-                  const SizedBox(width: 8),
-                ],
-              ),
-              SliverSafeArea(
-                top: false,
-                sliver: SliverPadding(
-                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
-                  sliver: SliverToBoxAdapter(
-                    child: Center(
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 880),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            LayoutBuilder(
-                              builder: (context, c) => c.maxWidth < 640
-                                  ? Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.stretch,
-                                      children: [
-                                        preview,
-                                        const SizedBox(height: 16),
-                                        status,
-                                      ],
-                                    )
-                                  : Row(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Expanded(flex: 3, child: preview),
-                                        const SizedBox(width: 24),
-                                        Expanded(flex: 2, child: status),
-                                      ],
-                                    ),
-                            ),
-                            if (meters.isNotEmpty)
-                              _Section(
-                                title: 'Usage',
-                                child: Padding(
-                                  padding: const EdgeInsets.all(20),
-                                  child: LayoutBuilder(
-                                    builder: (context, c) {
-                                      // Two columns, four on wide screens.
-                                      final columns = c.maxWidth < 600 ? 2 : 4;
-                                      final width =
-                                          (c.maxWidth - 24 * (columns - 1)) /
-                                          columns;
-                                      return Wrap(
-                                        spacing: 24,
-                                        runSpacing: 20,
+                SliverSafeArea(
+                  top: false,
+                  sliver: SliverPadding(
+                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
+                    sliver: SliverToBoxAdapter(
+                      child: Center(
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 880),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              LayoutBuilder(
+                                builder: (context, c) => c.maxWidth < 640
+                                    ? Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.stretch,
                                         children: [
-                                          for (final meter in usageMeters(
-                                            v,
-                                            width: width,
-                                          ))
-                                            meter,
+                                          preview,
+                                          const SizedBox(height: 16),
+                                          status,
                                         ],
-                                      );
-                                    },
+                                      )
+                                    : Row(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Expanded(flex: 3, child: preview),
+                                          const SizedBox(width: 24),
+                                          Expanded(flex: 2, child: status),
+                                        ],
+                                      ),
+                              ),
+                              if (meters.isNotEmpty)
+                                _Section(
+                                  title: 'Usage',
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(20),
+                                    child: LayoutBuilder(
+                                      builder: (context, c) {
+                                        // Two columns, four on wide screens.
+                                        final columns = c.maxWidth < 600
+                                            ? 2
+                                            : 4;
+                                        final width =
+                                            (c.maxWidth - 24 * (columns - 1)) /
+                                            columns;
+                                        return Wrap(
+                                          spacing: 24,
+                                          runSpacing: 20,
+                                          children: [
+                                            for (final meter in usageMeters(
+                                              v,
+                                              width: width,
+                                            ))
+                                              meter,
+                                          ],
+                                        );
+                                      },
+                                    ),
                                   ),
                                 ),
-                              ),
-                            if (v.installing || v.installFailed || v.installed)
+                              if (v.installing ||
+                                  v.installFailed ||
+                                  v.installed)
+                                _Section(
+                                  title: 'Setup',
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(12),
+                                    child: SetupLog(
+                                      load: () => controller.setupLog(m),
+                                      live: v.installing,
+                                      initiallyOpen: v.installFailed,
+                                    ),
+                                  ),
+                                ),
                               _Section(
-                                title: 'Setup',
-                                child: Padding(
-                                  padding: const EdgeInsets.all(12),
-                                  child: SetupLog(
-                                    load: () => controller.setupLog(m),
-                                    live: v.installing,
-                                    initiallyOpen: v.installFailed,
-                                  ),
+                                title: 'Configuration',
+                                child: _Configuration(m),
+                              ),
+                              _Section(
+                                title: 'Manage',
+                                child: Column(
+                                  children: [
+                                    ListTile(
+                                      leading: const Icon(Icons.tune_rounded),
+                                      title: const Text('Settings'),
+                                      subtitle: Text(
+                                        v.canEdit
+                                            ? 'Resources, display, language, security'
+                                            : 'Stop the machine to change them',
+                                      ),
+                                      enabled: v.canEdit,
+                                      onTap: () => actions.edit(context, m),
+                                    ),
+                                    ListTile(
+                                      leading: const Icon(
+                                        Icons.archive_outlined,
+                                      ),
+                                      title: const Text('Export to a file'),
+                                      subtitle: const Text(
+                                        'A copy to keep or to move to another phone',
+                                      ),
+                                      enabled: v.canExport,
+                                      onTap: () => actions.export(context, m),
+                                    ),
+                                    ListTile(
+                                      leading: Icon(
+                                        Icons.delete_outline_rounded,
+                                        color: v.canEdit
+                                            ? theme.colorScheme.error
+                                            : null,
+                                      ),
+                                      title: Text(
+                                        'Delete',
+                                        style: v.canEdit
+                                            ? TextStyle(
+                                                color: theme.colorScheme.error,
+                                              )
+                                            : null,
+                                      ),
+                                      subtitle: const Text(
+                                        'Removes the machine and all its files',
+                                      ),
+                                      enabled: v.canEdit,
+                                      onTap: () async {
+                                        if (await actions.delete(context, m) &&
+                                            context.mounted) {
+                                          Navigator.of(context).pop();
+                                        }
+                                      },
+                                    ),
+                                  ],
                                 ),
                               ),
-                            _Section(
-                              title: 'Configuration',
-                              child: _Configuration(m),
-                            ),
-                            _Section(
-                              title: 'Manage',
-                              child: Column(
-                                children: [
-                                  ListTile(
-                                    leading: const Icon(Icons.tune_rounded),
-                                    title: const Text('Settings'),
-                                    subtitle: Text(
-                                      v.canEdit
-                                          ? 'Resources, display, language, security'
-                                          : 'Stop the machine to change them',
-                                    ),
-                                    enabled: v.canEdit,
-                                    onTap: () => actions.edit(context, m),
-                                  ),
-                                  ListTile(
-                                    leading: const Icon(Icons.archive_outlined),
-                                    title: const Text('Export to a file'),
-                                    subtitle: const Text(
-                                      'A copy to keep or to move to another phone',
-                                    ),
-                                    enabled: v.canExport,
-                                    onTap: () => actions.export(context, m),
-                                  ),
-                                  ListTile(
-                                    leading: Icon(
-                                      Icons.delete_outline_rounded,
-                                      color: v.canEdit
-                                          ? theme.colorScheme.error
-                                          : null,
-                                    ),
-                                    title: Text(
-                                      'Delete',
-                                      style: v.canEdit
-                                          ? TextStyle(
-                                              color: theme.colorScheme.error,
-                                            )
-                                          : null,
-                                    ),
-                                    subtitle: const Text(
-                                      'Removes the machine and all its files',
-                                    ),
-                                    enabled: v.canEdit,
-                                    onTap: () async {
-                                      if (await actions.delete(context, m) &&
-                                          context.mounted) {
-                                        Navigator.of(context).pop();
-                                      }
-                                    },
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ],
+                            ],
+                          ),
                         ),
                       ),
                     ),
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         );
       },

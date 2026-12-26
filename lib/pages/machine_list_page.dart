@@ -38,75 +38,93 @@ class MachineListPage extends StatelessWidget {
           listenable: controller,
           builder: (context, _) {
             final machines = controller.machines;
-            return CustomScrollView(
-              slivers: [
-                SliverAppBar.large(
-                  title: const Text('Virtola'),
-                  actions: [
-                    IconButton(
-                      tooltip: 'Import machine',
-                      onPressed: () => _actions.importMachine(context),
-                      icon: const Icon(Icons.file_open_outlined),
+            final actions = [
+              IconButton(
+                tooltip: 'Import machine',
+                onPressed: () => _actions.importMachine(context),
+                icon: const Icon(Icons.file_open_outlined),
+              ),
+              const SizedBox(width: 8),
+            ];
+            // The large title only where there is height to spare, not on
+            // a phone in landscape.
+            final tall = MediaQuery.sizeOf(context).height >= 560;
+            // Keep the title clear of the display cutout in landscape.
+            return SafeArea(
+              top: false,
+              bottom: false,
+              child: CustomScrollView(
+                slivers: [
+                  if (tall)
+                    SliverAppBar.large(
+                      title: const Text('Virtola'),
+                      actions: actions,
+                    )
+                  else
+                    SliverAppBar(
+                      pinned: true,
+                      title: const Text('Virtola'),
+                      actions: actions,
                     ),
-                    const SizedBox(width: 8),
-                  ],
-                ),
-                if (!controller.loaded)
-                  const SliverFillRemaining(
-                    child: Center(child: CircularProgressIndicator()),
-                  )
-                else if (machines.isEmpty)
-                  SliverFillRemaining(
-                    hasScrollBody: false,
-                    child: _EmptyState(
-                      onCreate: () => _actions.edit(context),
-                      onImport: () => _actions.importMachine(context),
-                    ),
-                  )
-                else
-                  // Android 15 draws edge to edge: keep the cards clear of
-                  // the navigation bar (at the side in landscape) and the
-                  // display cutout.
-                  SliverSafeArea(
-                    top: false,
-                    sliver: SliverPadding(
-                      padding: const EdgeInsets.fromLTRB(16, 8, 16, 112),
-                      sliver: SliverLayoutBuilder(
-                        builder: (context, constraints) {
-                          // One column on phones, more on tablets and DeX.
-                          final columns = (constraints.crossAxisExtent / 440)
-                              .floor()
-                              .clamp(1, 3);
-                          final rows = [
-                            for (var i = 0; i < machines.length; i += columns)
-                              machines.sublist(
-                                i,
-                                (i + columns).clamp(0, machines.length),
-                              ),
-                          ];
-                          return SliverList.separated(
-                            itemCount: rows.length,
-                            separatorBuilder: (_, _) =>
-                                const SizedBox(height: 16),
-                            itemBuilder: (context, r) => Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                for (var c = 0; c < columns; c++) ...[
-                                  if (c > 0) const SizedBox(width: 16),
-                                  Expanded(
-                                    child: c < rows[r].length
-                                        ? _card(context, rows[r][c])
-                                        : const SizedBox.shrink(),
-                                  ),
+                  if (!controller.loaded)
+                    const SliverFillRemaining(
+                      child: Center(child: CircularProgressIndicator()),
+                    )
+                  else if (machines.isEmpty)
+                    SliverFillRemaining(
+                      hasScrollBody: false,
+                      child: _EmptyState(
+                        onCreate: () => _actions.edit(context),
+                        onImport: () => _actions.importMachine(context),
+                      ),
+                    )
+                  else
+                    // Android 15 draws edge to edge: keep the cards clear of
+                    // the navigation bar (at the side in landscape) and the
+                    // display cutout.
+                    SliverSafeArea(
+                      top: false,
+                      sliver: SliverPadding(
+                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 112),
+                        sliver: SliverLayoutBuilder(
+                          builder: (context, constraints) {
+                            // One column on phones, two in landscape, up to
+                            // three on tablets and DeX.
+                            final width = constraints.crossAxisExtent;
+                            final columns = width < 600
+                                ? 1
+                                : (width / 400).floor().clamp(2, 3);
+                            final rows = [
+                              for (var i = 0; i < machines.length; i += columns)
+                                machines.sublist(
+                                  i,
+                                  (i + columns).clamp(0, machines.length),
+                                ),
+                            ];
+                            return SliverList.separated(
+                              itemCount: rows.length,
+                              separatorBuilder: (_, _) =>
+                                  const SizedBox(height: 16),
+                              itemBuilder: (context, r) => Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  for (var c = 0; c < columns; c++) ...[
+                                    if (c > 0) const SizedBox(width: 16),
+                                    Expanded(
+                                      child: c < rows[r].length
+                                          ? _card(context, rows[r][c])
+                                          : const SizedBox.shrink(),
+                                    ),
+                                  ],
                                 ],
-                              ],
-                            ),
-                          );
-                        },
+                              ),
+                            );
+                          },
+                        ),
                       ),
                     ),
-                  ),
-              ],
+                ],
+              ),
             );
           },
         ),
