@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:virtola/main.dart';
+import 'package:virtola/widgets/machine_widgets.dart';
 import 'package:virtola/models/machine.dart';
 import 'package:virtola/services/host_platform.dart';
 import 'package:virtola/services/machine_controller.dart';
@@ -449,6 +450,19 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(find.text('Resources'), findsOneWidget);
     controller.dispose();
+  });
+
+  test('A JPEG\'s size is read from its frame header', () {
+    final jpeg = Uint8List.fromList([
+      0xFF, 0xD8, // start of image
+      0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, // APP0, skipped
+      0xFF, 0xC4, 0x00, 0x04, 0x00, 0x00, // DHT, not a frame
+      0xFF, 0xC0, 0x00, 0x11, 0x08, // SOF0, 8 bit
+      0x04, 0x38, 0x09, 0x0C, // 1080 x 2316
+      0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    expect(jpegSize(jpeg), const Size(2316, 1080));
+    expect(jpegSize(Uint8List.fromList([0xFF, 0xD8, 0x00])), isNull);
   });
 
   test('VM machines are not set up automatically', () async {

@@ -162,8 +162,8 @@ class StatusPill extends StatelessWidget {
   }
 }
 
-/// The machine's desktop as last seen, in a 16:9 frame; a tinted
-/// placeholder before there is one. Dimmed when the machine is not running.
+/// The machine's desktop as last seen, in a frame of its shape; a tinted
+/// 16:9 placeholder before there is one. Dimmed when the machine is not running.
 class MachinePreview extends StatelessWidget {
   const MachinePreview(
     this.view, {
@@ -218,10 +218,16 @@ class MachinePreview extends StatelessWidget {
         child: live ? image : Opacity(opacity: 0.45, child: image),
       );
     }
+    // The whole desktop, whatever the screen's shape: a phone's is about
+    // 2:1, DeX's 16:9.
+    final size = jpeg == null ? null : jpegSize(jpeg);
+    final aspect = size == null
+        ? 16 / 9
+        : (size.width / size.height).clamp(4 / 3, 2.4).toDouble();
     final framed = ClipRRect(
       borderRadius: borderRadius,
       child: AspectRatio(
-        aspectRatio: 16 / 9,
+        aspectRatio: aspect,
         child: Stack(
           fit: StackFit.expand,
           children: [
@@ -568,4 +574,28 @@ class _SetupLogState extends State<SetupLog> {
       ],
     );
   }
+}
+
+/// Width and height from a JPEG's frame header; null if there is none.
+Size? jpegSize(Uint8List b) {
+  var i = 2;
+  while (i + 9 < b.length) {
+    if (b[i] != 0xFF) return null;
+    final marker = b[i + 1];
+    final length = (b[i + 2] << 8) | b[i + 3];
+    // Start of frame, except DHT (C4), JPG (C8) and DAC (CC).
+    if (marker >= 0xC0 &&
+        marker <= 0xCF &&
+        marker != 0xC4 &&
+        marker != 0xC8 &&
+        marker != 0xCC) {
+      final height = (b[i + 5] << 8) | b[i + 6];
+      final width = (b[i + 7] << 8) | b[i + 8];
+      return width > 0 && height > 0
+          ? Size(width.toDouble(), height.toDouble())
+          : null;
+    }
+    i += 2 + length;
+  }
+  return null;
 }
