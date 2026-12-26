@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds proot, which runs every machine, from Termux's sources: the same
 # version (5.1.107.105) the app shipped as Termux's prebuilt binary, with
-# seven changes. The first three and the last one are about speed: proot stops
+# eight changes. The first three and the last two are about speed: proot stops
 # a machine's process for each syscall it may have to translate, and each stop
 # costs tens of microseconds. The others are about who owns what.
 # - seccomp-ioctl.patch: it only handles a few terminal and network ioctl(2)
@@ -59,6 +59,14 @@
 #   one stop instead of two. Paths under /proc are left to the kernel.
 #   PROOT_NO_STAT_AT_ENTER=1 turns it off, to compare. fstat(2) of a hard
 #   link that --link2symlink fakes now reports its links as stat(2) does.
+# - spin-wait.patch: between two stops proot slept in waitpid(2), so the
+#   kernel had to wake it up for each, often on a CPU that had gone idle,
+#   and then wake the process again: that cost more than the stop itself.
+#   While stops come within 200 us of each other, proot now polls for the
+#   next one instead, and sleeps once one doesn't. The Software Manager's
+#   cache took 36-38 instead of 84-85 s (S23, with stat-at-enter.patch),
+#   with 55 instead of 90 s of CPU; a process that stops now and then costs
+#   no more CPU than before. PROOT_SPIN_US sets the time, 0 turns it off.
 #
 # Installs into the app's native libraries (Android only runs app files from
 # there, named lib*.so):
@@ -100,6 +108,7 @@ patch -d "$SRC" -p1 < stat-owner-fsuid.patch
 patch -d "$SRC" -p1 < proc-status.patch
 patch -d "$SRC" -p1 < groups.patch
 patch -d "$SRC" -p1 < stat-at-enter.patch
+patch -d "$SRC" -p1 < spin-wait.patch
 
 # Only talloc's header is needed; proot links against the shipped library.
 mkdir -p "$WORK/include" "$WORK/lib"
