@@ -45,6 +45,12 @@ run at close to native speed.
 - No Flatpak: bubblewrap, which runs every Flatpak app, fails in a proot
   machine, so Flatpak is not installed and the Software Manager offers
   Debian's packages only.
+- Mint's own apps built for a processor (Xed, Xreader, Xviewer, Pix,
+  Warpinator, Hypnotix) are missing: Mint builds them for amd64 only.
+  Debian's counterparts (gedit, Evince, Eye of GNOME, gThumb) work.
+- Software Sources picks Mint's mirror only. Debian's sources stay in
+  `/etc/apt/sources.list`, limited to arm64; its "Base" mirror has no
+  effect.
 
 ## Building
 

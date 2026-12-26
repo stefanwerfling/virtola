@@ -101,8 +101,10 @@ MINT_KEYRING_DEB=pool/main/l/linuxmint-keyring/linuxmint-keyring_2022.06.21_all.
 MINT_KEYRING_SHA=b71be690c543112ea7b65f43e9bbce9a3f17dd5cc784074858f0824154942a99
 MINT_KEYRING_SOURCES="https://ftp.fau.de/mint/packages https://mirror.netcologne.de/linuxmint/packages $MINT_REPO"
 # Outside main: LMDE's base-files and adduser (which make the machine say
-# it is LMDE 7) and two dependencies of Mint's tools.
-MINT_EXTRA="base-files adduser python3-defer app-install-data"
+# it is LMDE 7), Software Sources (mintsources) and dependencies of Mint's
+# tools.
+MINT_EXTRA="base-files adduser python3-defer app-install-data mintsources
+    python3-repolib"
 # What LMDE's desktop brings that works in a machine. Left out: the boot and
 # login parts (GRUB and Plymouth themes, slick-greeter, live-installer),
 # Timeshift and the driver manager, and mint-artwork, which pulls 380 MB of
@@ -142,8 +144,19 @@ if dpkg-query -W -f '${db:Status-Status}' linuxmint-keyring 2>/dev/null | grep -
     for f in /etc/apt/sources.list.d/*.sources; do
         [ -f "$f" ] && ! grep -q '^Architectures:' "$f" && sed -i '/^Types:/a Architectures: arm64' "$f"
     done
-    echo "deb [arch=amd64] $MINT_REPO $MINT_SUITE main upstream import backport" \
+    # The line as Software Sources writes it, which finds the mirror as the
+    # line's second word: without [arch=amd64]. apt notes that the
+    # repository has no arm64 packages and reads the amd64 lists.
+    echo "deb $MINT_REPO $MINT_SUITE main upstream import backport" \
         > /etc/apt/sources.list.d/official-package-repositories.list
+    # Software Sources writes that file from this template, which on LMDE
+    # holds Debian's sources too, without [arch=arm64]: apt would read
+    # Debian's amd64 lists as well, and every source twice. Debian's
+    # sources stay in sources.list, so the template keeps Mint's line only.
+    template=/usr/share/mintsources/$MINT_SUITE/official-package-repositories.list
+    dpkg-divert --package virtola --rename --divert "$template.lmde" --add "$template"
+    mkdir -p "$(dirname "$template")"
+    echo 'deb $mirror $codename main upstream import backport $optionalcomponents' > "$template"
     # apt takes the first record that names a package (patterns like ?not
     # are not read here): MINT_EXTRA first, then everything else outside
     # main. The last record only sets what Mint's tools look for, the "Mint
