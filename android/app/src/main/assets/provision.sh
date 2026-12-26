@@ -106,12 +106,15 @@ MINT_EXTRA="base-files adduser python3-defer app-install-data"
 # What LMDE's desktop brings that works in a machine. Left out: the boot and
 # login parts (GRUB and Plymouth themes, slick-greeter, live-installer),
 # Timeshift and the driver manager, and mint-artwork, which pulls 380 MB of
-# cursors.
+# cursors. packagekit is Debian's: the Software Manager (mint-common)
+# works out what an install changes through the PackageKit daemon, but only
+# depends on its library; LMDE ships the daemon anyway.
 MINT_PKGS="linuxmint-keyring mint-common mint-info-cinnamon mint-mirrors
     mint-upgrade-info mint-translations mintsystem python3-xapp python3-defer
     xapp-symbolic-icons aptkit mint-themes mint-x-icons mint-y-icons
     mintupdate mintinstall app-install-data mintwelcome captain mintreport
-    mintlocale iso-flag-png folder-color-switcher sticky webapp-manager bulky"
+    mintlocale iso-flag-png folder-color-switcher sticky webapp-manager bulky
+    packagekit"
 
 step "Adding Linux Mint's packages"
 if ! dpkg-query -W -f '${db:Status-Status}' linuxmint-keyring 2>/dev/null | grep -q installed; then

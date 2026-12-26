@@ -42,10 +42,10 @@ run at close to native speed.
 
 ## Known limitations
 
-- Linux Mint's Update Manager lists updates, but cannot install them yet,
-  nor can the Software Manager: both get root through aptkit and polkit,
-  which do not work in a proot machine so far. Use `sudo apt` in a
-  terminal instead.
+- Flatpak apps don't work yet: the Software Manager lists Flathub, but
+  bubblewrap, which runs every Flatpak app, fails in a proot machine.
+  Linux Mint's Update Manager and the Software Manager's Debian packages
+  work.
 
 ## Building
 

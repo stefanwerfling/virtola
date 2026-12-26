@@ -1,0 +1,10 @@
+// Virtola: machines have no logind, so polkit finds no session and no agent
+// can ask for a password (the user has none anyway). Members of group sudo
+// may already do anything with sudo without one (/etc/sudoers.d); this gives
+// them the same through polkit: Linux Mint's Update Manager and Software
+// Manager (aptkit), pkexec and the like.
+polkit.addRule(function(action, subject) {
+    if (subject.isInGroup("sudo")) {
+        return polkit.Result.YES;
+    }
+});
