@@ -19,7 +19,7 @@ Sources: https://github.com/termux/proot, https://github.com/termux/termux-packa
 ## Modification
 
 proot (source: https://github.com/termux/proot/archive/v5.1.107.105.zip, the
-same archive Termux packages) carries eight changes, the patches in
+same archive Termux packages) carries nine changes, the patches in
 `native/proot/` (`build.sh` describes each):
 
 - `seccomp-ioctl.patch`, `socket-fd-range.patch`, `seccomp-prctl.patch`:
@@ -36,6 +36,8 @@ same archive Termux packages) carries eight changes, the patches in
 - `spin-wait.patch`: while a machine's processes stop in quick succession,
   proot polls for the next stop for up to 200 us instead of sleeping in
   waitpid(2), which saves a wake-up across CPUs per stop.
+- `keep-caps.patch`: under fake root proot emulates prctl(PR_SET_KEEPCAPS),
+  which Android refuses to apps; setpriv(1) needs it.
 
 `libproot.so`: the `DT_NEEDED` entry `libtalloc.so.2` is byte-patched to
 `libtalloc.so` (null padded), because the APK only packages files named

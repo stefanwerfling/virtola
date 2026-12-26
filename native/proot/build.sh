@@ -1,9 +1,10 @@
 #!/bin/sh
 # Builds proot, which runs every machine, from Termux's sources: the same
 # version (5.1.107.105) the app shipped as Termux's prebuilt binary, with
-# eight changes. The first three and the last two are about speed: proot stops
-# a machine's process for each syscall it may have to translate, and each stop
-# costs tens of microseconds. The others are about who owns what.
+# nine changes. The first three, stat-at-enter.patch and spin-wait.patch are
+# about speed: proot stops a machine's process for each syscall it may have to
+# translate, and each stop costs tens of microseconds. The others are about who
+# owns what and who may do what.
 # - seccomp-ioctl.patch: it only handles a few terminal and network ioctl(2)
 #   requests, but GPU drivers issue thousands per second (Turnip, through
 #   /dev/kgsl-3d0). The seccomp filter now looks at the request and lets all
@@ -67,6 +68,12 @@
 #   cache took 36-38 instead of 84-85 s (S23, with stat-at-enter.patch),
 #   with 55 instead of 90 s of CPU; a process that stops now and then costs
 #   no more CPU than before. PROOT_SPIN_US sets the time, 0 turns it off.
+# - keep-caps.patch: Android locks the keep-capabilities flag of app
+#   processes, so prctl(PR_SET_KEEPCAPS) failed with EPERM. setpriv(1)
+#   needs it to drop to a user, and man-db's trigger runs mandb that way:
+#   "setpriv: keep process capabilities failed" at every install. Under
+#   fake root proot now keeps the flag itself, as it keeps the fake
+#   capabilities that depend on it.
 #
 # Installs into the app's native libraries (Android only runs app files from
 # there, named lib*.so):
@@ -109,6 +116,7 @@ patch -d "$SRC" -p1 < proc-status.patch
 patch -d "$SRC" -p1 < groups.patch
 patch -d "$SRC" -p1 < stat-at-enter.patch
 patch -d "$SRC" -p1 < spin-wait.patch
+patch -d "$SRC" -p1 < keep-caps.patch
 
 # Only talloc's header is needed; proot links against the shipped library.
 mkdir -p "$WORK/include" "$WORK/lib"

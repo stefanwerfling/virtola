@@ -112,6 +112,26 @@ class Ownership(unittest.TestCase):
             return "allowed"
         self.assertEqual(in_child(try_it), "EPERM")
 
+    def test_keep_caps(self):
+        # Android refuses PR_SET_KEEPCAPS to apps, proot emulates it
+        # (keep-caps.patch); man-db's trigger drops to its user
+        # with setpriv, which needs it.
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        PR_GET_KEEPCAPS, PR_SET_KEEPCAPS = 7, 8
+
+        def keep():
+            set_result = libc.prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0)
+            get_result = libc.prctl(PR_GET_KEEPCAPS, 0, 0, 0, 0)
+            invalid = libc.prctl(PR_SET_KEEPCAPS, 2, 0, 0, 0)
+            return set_result, get_result, invalid, ctypes.get_errno()
+        self.assertEqual(in_child(keep), (0, 1, -1, 22))  # EINVAL
+        if shutil.which("setpriv"):
+            out = subprocess.run(["setpriv", "--reuid", "1000", "--regid", "1000",
+                                  "--clear-groups", "--", "id", "-u"],
+                                 capture_output=True, text=True)
+            self.assertEqual((out.returncode, out.stdout.strip()), (0, "1000"), out.stderr)
+
     def test_setuid_program_runs_as_root(self):
         prog = os.path.join(self.dir, "suid-python")
         shutil.copy(sys.executable, prog)
