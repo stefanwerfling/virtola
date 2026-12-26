@@ -106,7 +106,10 @@ MINT_EXTRA="base-files adduser python3-defer app-install-data"
 # What LMDE's desktop brings that works in a machine. Left out: the boot and
 # login parts (GRUB and Plymouth themes, slick-greeter, live-installer),
 # Timeshift and the driver manager, and mint-artwork, which pulls 380 MB of
-# cursors. packagekit is Debian's: the Software Manager (mint-common)
+# cursors. Flatpak, which the Software Manager recommends, is left out:
+# its apps cannot run in a machine (bubblewrap fails in proot), and the
+# Software Manager works without it, with Debian's packages only.
+# packagekit is Debian's: the Software Manager (mint-common)
 # works out what an install changes through the PackageKit daemon, but only
 # depends on its library; LMDE ships the daemon anyway.
 MINT_PKGS="linuxmint-keyring mint-common mint-info-cinnamon mint-mirrors
@@ -115,6 +118,7 @@ MINT_PKGS="linuxmint-keyring mint-common mint-info-cinnamon mint-mirrors
     mintupdate mintinstall app-install-data mintwelcome captain mintreport
     mintlocale iso-flag-png folder-color-switcher sticky webapp-manager bulky
     packagekit"
+MINT_LEFT_OUT="flatpak gir1.2-flatpak-1.0"
 
 step "Adding Linux Mint's packages"
 if ! dpkg-query -W -f '${db:Status-Status}' linuxmint-keyring 2>/dev/null | grep -q installed; then
@@ -153,8 +157,9 @@ if dpkg-query -W -f '${db:Status-Status}' linuxmint-keyring 2>/dev/null | grep -
         printf 'Package: *\nPin: release o=linuxmint,c=upstream\nPin-Priority: 700\n'
     } > /etc/apt/preferences.d/virtola-mint.pref
     apt-get $NET update
-    # shellcheck disable=SC2086 # one word per package
-    $APT install $MINT_PKGS $MINT_EXTRA || echo "warning: Linux Mint's packages could not be installed"
+    # A trailing - keeps a package out (apt skips it as a recommendation).
+    # shellcheck disable=SC2086,SC2046 # one word per package
+    $APT install $MINT_PKGS $MINT_EXTRA $(for p in $MINT_LEFT_OUT; do echo "$p-"; done) || echo "warning: Linux Mint's packages could not be installed"
 else
     echo "warning: Linux Mint's packages not installed (no verified keyring)"
 fi

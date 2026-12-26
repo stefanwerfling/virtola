@@ -42,10 +42,9 @@ run at close to native speed.
 
 ## Known limitations
 
-- Flatpak apps don't work yet: the Software Manager lists Flathub, but
-  bubblewrap, which runs every Flatpak app, fails in a proot machine.
-  Linux Mint's Update Manager and the Software Manager's Debian packages
-  work.
+- No Flatpak: bubblewrap, which runs every Flatpak app, fails in a proot
+  machine, so Flatpak is not installed and the Software Manager offers
+  Debian's packages only.
 
 ## Building
 
