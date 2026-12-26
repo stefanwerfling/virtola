@@ -11,7 +11,8 @@ PATCHES=$PWD/../../native/proot
 eval "$(grep -E '^(PROOT|PROOT_SHA|TALLOC|TALLOC_SHA)=' "$PATCHES/build.sh")"
 
 out=$(mktemp -d)
-trap 'rm -rf "$out"' EXIT
+# The tests leave a directory closed to its owner.
+trap 'chmod -R u+rwx "$out"; rm -rf "$out"' EXIT
 WORK=${WORK:-$out}
 
 fetch() { # <url> <file> <sha256>
@@ -40,7 +41,20 @@ CPPFLAGS="-I$out/include -DARG_MAX=131072 -DVERSION=\\\"$PROOT\\\"" \
 LDFLAGS="-L$out/lib" \
 make -s -C "$SRC/src" -j"$(nproc)" proot loader/loader HAS_LOADER_32BIT= GIT=false >/dev/null
 
+# As the app runs it, roughly.
+in_proot() {
+    PROOT_LOADER=$SRC/src/loader/loader PROOT_TMP_DIR=$out \
+        "$SRC/src/proot" -0 --link2symlink -r / -b /proc -b /dev -b "$out" "$@"
+}
+
 mkdir files
-PROOT_LOADER=$SRC/src/loader/loader PROOT_TMP_DIR=$out \
-    "$SRC/src/proot" -0 -r / -b /proc -b /dev -b "$out" \
-    python3 -I "$TESTS/checks.py" "$out/files"
+in_proot python3 -I "$TESTS/checks.py" "$out/files"
+
+# stat(2) and the like, made by proot and by the kernel.
+mkdir stat dumps
+cases="python3 -I $TESTS/stat_cases.py"
+in_proot $cases setup "$out/stat"
+in_proot $cases dump "$out/stat" > dumps/proot.json
+PROOT_NO_STAT_AT_ENTER=1 in_proot $cases dump "$out/stat" > dumps/kernel.json
+in_proot $cases check "$out/stat"
+python3 -I "$TESTS/stat_cases.py" compare dumps/proot.json dumps/kernel.json

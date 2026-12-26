@@ -1,9 +1,9 @@
 #!/bin/sh
 # Builds proot, which runs every machine, from Termux's sources: the same
-# version (5.1.107.105) the app shipped as Termux's prebuilt binary, with six
-# changes. The first three are about speed: proot stops a machine's process
-# for each syscall it may have to translate, and each stop costs tens of
-# microseconds. The last three are about who owns what.
+# version (5.1.107.105) the app shipped as Termux's prebuilt binary, with
+# seven changes. The first three and the last one are about speed: proot stops
+# a machine's process for each syscall it may have to translate, and each stop
+# costs tens of microseconds. The others are about who owns what.
 # - seccomp-ioctl.patch: it only handles a few terminal and network ioctl(2)
 #   requests, but GPU drivers issue thousands per second (Turnip, through
 #   /dev/kgsl-3d0). The seccomp filter now looks at the request and lets all
@@ -49,6 +49,16 @@
 #   as su, runuser and daemons do through initgroups(3); until then the
 #   host's groups as before), and SO_PEERGROUPS and /proc/PID/status
 #   report it.
+# - stat-at-enter.patch: fake root (the owner) and --link2symlink (the
+#   number of links) adjusted what stat(2) reports at the syscall's exit,
+#   a second stop per call. Programs make many: Linux Mint's Software
+#   Manager some 750000 while it builds its cache, which took 82 s. proot
+#   now makes newfstatat(2), fstat(2) and statx(2) itself when it stops the
+#   process at the syscall's entry, on the path it has just translated,
+#   adjusts the result, writes it to the process and skips the syscall:
+#   one stop instead of two. Paths under /proc are left to the kernel.
+#   PROOT_NO_STAT_AT_ENTER=1 turns it off, to compare. fstat(2) of a hard
+#   link that --link2symlink fakes now reports its links as stat(2) does.
 #
 # Installs into the app's native libraries (Android only runs app files from
 # there, named lib*.so):
@@ -89,6 +99,7 @@ patch -d "$SRC" -p1 < seccomp-prctl.patch
 patch -d "$SRC" -p1 < stat-owner-fsuid.patch
 patch -d "$SRC" -p1 < proc-status.patch
 patch -d "$SRC" -p1 < groups.patch
+patch -d "$SRC" -p1 < stat-at-enter.patch
 
 # Only talloc's header is needed; proot links against the shipped library.
 mkdir -p "$WORK/include" "$WORK/lib"
