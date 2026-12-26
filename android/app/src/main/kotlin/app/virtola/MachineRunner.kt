@@ -194,7 +194,7 @@ class MachineRunner(
                 // seconds the first time a language is used).
                 "/bin/sh $SETTINGS_SCRIPT; exec /bin/sh $BOOT_SCRIPT",
                 log,
-                binds = (if (shareStorage) sharedStorageBinds(id) else emptyList()) + services.flatMap { it.binds },
+                binds = sharedStorageBinds(id, shareStorage) + services.flatMap { it.binds },
                 wrap = limits::wrap,
                 env = mapOf(
                     "VIRTOLA_DISPLAY" to session.display.toString(),
@@ -345,17 +345,20 @@ class MachineRunner(
     fun stopAll() = runningIds().forEach { stop(it) }
 
     /**
-     * Binds the phone's shared storage to [SHARED_STORAGE_GUEST] and adds a
-     * "~/Android" link and file manager bookmark for the desktop user. Empty
-     * without "All files access": the folder would be unreadable.
+     * Binds the phone's shared storage to [SHARED_STORAGE_GUEST], with a
+     * "~/Android" link for the desktop user, and lists it in /etc/fstab so
+     * that file managers show it as a drive. Empty without "All files
+     * access": the folder would be unreadable.
      */
-    private fun sharedStorageBinds(id: String): List<ContainerRuntime.Bind> {
+    private fun sharedStorageBinds(id: String, share: Boolean): List<ContainerRuntime.Bind> {
         val storage = android.os.Environment.getExternalStorageDirectory()
         val allowed = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R ||
             android.os.Environment.isExternalStorageManager()
-        if (!allowed || !storage.canRead()) return emptyList()
-
+        val shared = share && allowed && storage.canRead()
         val rootfs = runtime.rootfsDir(id)
+        runCatching { showSharedStorageDrive(rootfs, if (shared) storage.path else null) }
+        if (!shared) return emptyList()
+
         File(rootfs, SHARED_STORAGE_GUEST.removePrefix("/")).mkdirs()
         val home = File(rootfs, "home/${MachineInstaller.DESKTOP_USER}")
         if (home.isDirectory) {
@@ -365,16 +368,35 @@ class MachineRunner(
                 if (!link.exists() && !java.nio.file.Files.isSymbolicLink(link.toPath())) {
                     Os.symlink(SHARED_STORAGE_GUEST, link.path)
                 }
+                // Earlier versions added a bookmark, which the drive replaces.
                 val bookmarks = File(home, ".config/gtk-3.0/bookmarks")
-                val entry = "file://$SHARED_STORAGE_GUEST Android"
-                bookmarks.parentFile?.mkdirs()
-                val lines = if (bookmarks.exists()) bookmarks.readLines() else emptyList()
-                if (lines.none { it.startsWith("file://$SHARED_STORAGE_GUEST") }) {
-                    bookmarks.writeText((lines + entry).joinToString("\n", postfix = "\n"))
+                if (bookmarks.exists()) {
+                    val lines = bookmarks.readLines()
+                    val kept = lines.filter { it != "file://$SHARED_STORAGE_GUEST Android" }
+                    if (kept.size != lines.size) {
+                        bookmarks.writeText(kept.joinToString("\n", postfix = if (kept.isEmpty()) "" else "\n"))
+                    }
                 }
             }
         }
         return listOf(ContainerRuntime.Bind(storage.path, SHARED_STORAGE_GUEST))
+    }
+
+    /**
+     * Adds or removes the /etc/fstab line that makes GIO (Nemo, the panel)
+     * show the shared storage, bound from [source], as a drive named
+     * "Android"; null removes it. Nothing mounts from it: proot binds the
+     * folder. GIO ignores lines with the option "bind", hence type "none"
+     * without it.
+     */
+    private fun showSharedStorageDrive(rootfs: File, source: String?) {
+        val fstab = File(rootfs, "etc/fstab")
+        if (!fstab.parentFile!!.isDirectory) return
+        val lines = if (fstab.exists()) fstab.readLines() else emptyList()
+        val kept = lines.filter { it.trim().split(Regex("\\s+")).getOrNull(1) != SHARED_STORAGE_GUEST }
+        val line = "$source $SHARED_STORAGE_GUEST none x-gvfs-show,x-gvfs-name=Android 0 0"
+        val wanted = if (source != null) kept + line else kept
+        if (wanted != lines) fstab.writeText(wanted.joinToString("\n", postfix = "\n"))
     }
 
     /** proot and all guest processes of a running machine, or empty. */
