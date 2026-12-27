@@ -47,6 +47,11 @@ object SystemInfo {
     @Volatile
     private var prepared: File? = null
 
+    /** The GPU's name and PCI device ID (adreno()); null without an Adreno. */
+    private val gpu: Pair<String, Int>? by lazy {
+        runCatching { File("/sys/class/kgsl/kgsl-3d0/gpu_model").readText().trim() }.getOrNull()?.let { adreno(it) }
+    }
+
     /** Where the files are, made on first use. */
     private fun dir(context: Context): File {
         prepared?.let { return it }
@@ -76,6 +81,52 @@ object SystemInfo {
             bind(File(dir, "cpuinfo"), "/proc/cpuinfo"),
             bind(File(dir, "partitions"), "/proc/partitions"),
         )
+    }
+
+    /**
+     * What [machineId] needs to see of its own: its PCI ID list with the
+     * GPU's name, which libpci (lspci) reads from pci.ids.gz before
+     * pci.ids. No package owns that file, so the machine's own pci.ids
+     * stays as Debian ships it; the copy follows it at the next start.
+     */
+    fun machineBinds(context: Context, machineId: String, rootfs: File): List<ContainerRuntime.Bind> {
+        val (name, device) = gpu ?: return emptyList()
+        val source = File(rootfs, "usr/share/misc/pci.ids")
+        // A pci.ids.gz of the machine's own is left alone (and used).
+        if (!source.isFile || File(rootfs, "usr/share/misc/pci.ids.gz").exists()) return emptyList()
+        val copy = File(context.filesDir, "machines/$machineId/system/pci.ids")
+        return runCatching {
+            synchronized(this) {
+                val line = "\t%04x  %s".format(device, name)
+                val key = File(copy.path + ".key")
+                val wanted = "${source.length()} ${source.lastModified()} $line"
+                if (!copy.isFile || runCatching { key.readText() }.getOrNull() != wanted) {
+                    copy.parentFile?.mkdirs()
+                    val temporary = File(copy.path + ".tmp")
+                    temporary.writeText(pciIds(source.readText(), QUALCOMM_PCI, line))
+                    if (!temporary.renameTo(copy)) throw java.io.IOException("cannot replace ${copy.path}")
+                    key.writeText(wanted)
+                }
+            }
+            listOf(ContainerRuntime.Bind(copy.path, "/usr/share/misc/pci.ids.gz"))
+        }.onFailure { Log.w(TAG, "Cannot write the PCI ID list of $machineId", it) }.getOrDefault(emptyList())
+    }
+
+    /**
+     * pci.ids [text] with device [line] first under [vendor]; the vendor
+     * line is added if missing.
+     */
+    internal fun pciIds(text: String, vendor: Int, line: String): String {
+        val lines = text.lines().toMutableList()
+        val prefix = "%04x  ".format(vendor)
+        val at = lines.indexOfFirst { it.startsWith(prefix) }
+        if (at >= 0) {
+            lines.add(at + 1, line)
+        } else {
+            if (lines.lastOrNull() == "") lines.removeAt(lines.size - 1)
+            lines += listOf("%04x  Qualcomm Inc".format(vendor), line, "")
+        }
+        return lines.joinToString("\n")
     }
 
     private fun write(context: Context, dir: File) {
@@ -133,8 +184,7 @@ object SystemInfo {
      * without KGSL show no GPU.
      */
     private fun gpu(tree: Tree) {
-        val model = runCatching { File("/sys/class/kgsl/kgsl-3d0/gpu_model").readText().trim() }.getOrNull()
-        val gpu = model?.let { adreno(it) }
+        val gpu = gpu
         if (gpu == null) {
             tree.remove("bus/pci/devices/$GPU_SLOT")
             tree.remove("class/drm/card0")

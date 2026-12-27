@@ -31,4 +31,18 @@ class SystemInfoTest {
         // Subsystem: the same IDs.
         assertArrayEquals(byteArrayOf(0x43, 0x51, 0x40, 0x07), bytes(0x2c, 0x30))
     }
+
+    @Test
+    fun pciIdsNameTheGpu() {
+        val ids = "# comment\n5143  Qualcomm Inc\n5145  Ensoniq (Old)\n\t3031  Concert AudioPCI\n"
+        assertEquals(
+            "# comment\n5143  Qualcomm Inc\n\t0740  Adreno 740v2\n5145  Ensoniq (Old)\n\t3031  Concert AudioPCI\n",
+            SystemInfo.pciIds(ids, 0x5143, "\t0740  Adreno 740v2"),
+        )
+        // Without the vendor (an older list), both lines are added.
+        assertEquals(
+            "5145  Ensoniq (Old)\n5143  Qualcomm Inc\n\t0740  Adreno 740v2\n",
+            SystemInfo.pciIds("5145  Ensoniq (Old)\n", 0x5143, "\t0740  Adreno 740v2"),
+        )
+    }
 }

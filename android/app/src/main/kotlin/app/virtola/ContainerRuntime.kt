@@ -111,7 +111,8 @@ class ContainerRuntime(private val context: Context) {
         val extraBinds = binds.flatMap { listOf("-b", "${it.host}:${it.guest}") }
         // What the phone is, where Linux tools look for it (Android hides
         // it); also a PCI bus, without which libpci ends the program.
-        val systemBinds = SystemInfo.binds(context).flatMap { listOf("-b", "${it.host}:${it.guest}") }
+        val systemBinds = (SystemInfo.binds(context) + SystemInfo.machineBinds(context, machineId, rootfsDir(machineId)))
+            .flatMap { listOf("-b", "${it.host}:${it.guest}") }
         return listOf(
             proot.path,
             "--kill-on-exit",
