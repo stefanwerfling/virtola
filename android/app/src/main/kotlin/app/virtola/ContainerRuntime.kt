@@ -26,9 +26,6 @@ class ContainerRuntime(private val context: Context) {
      */
     fun shmDir(machineId: String) = File(context.filesDir, "machines/$machineId/shm")
 
-    /** A PCI bus without devices, shown to machines as /sys/bus/pci. */
-    private val pciDir get() = File(context.filesDir, "pci")
-
     /**
      * Extracts a .tar.xz root filesystem. XZ is decoded here and streamed into
      * tar; proot fakes root so ownership and hardlinks work.
@@ -112,6 +109,9 @@ class ContainerRuntime(private val context: Context) {
     ): List<String> {
         MachineInstaller.validateId(machineId)
         val extraBinds = binds.flatMap { listOf("-b", "${it.host}:${it.guest}") }
+        // What the phone is, where Linux tools look for it (Android hides
+        // it); also a PCI bus, without which libpci ends the program.
+        val systemBinds = SystemInfo.binds(context).flatMap { listOf("-b", "${it.host}:${it.guest}") }
         return listOf(
             proot.path,
             "--kill-on-exit",
@@ -128,18 +128,14 @@ class ContainerRuntime(private val context: Context) {
             // USB devices shared from Android (see UsbBridge).
             "-b", "${UsbBridge.sysDir(context, machineId).apply { mkdirs() }.path}:${UsbBridge.GUEST_SYS}",
             "-b", "${UsbBridge.devDir(context, machineId).apply { mkdirs() }.path}:${UsbBridge.GUEST_DEV}",
-            // Android denies apps the PCI bus, and libpci then ends the
-            // program; Firefox's graphics probe would fail and turn off all
-            // acceleration. An empty device list means "no PCI devices".
-            "-b", "${File(pciDir, "devices").apply { mkdirs() }.parent}:/sys/bus/pci",
-        ) + extraBinds + listOf(
+        ) + systemBinds + extraBinds + listOf(
             "-w", "/root",
             "/usr/bin/env", "-i",
             "HOME=/root",
             "LANG=C.UTF-8",
             "TERM=xterm-256color",
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        ) + env.map { (k, v) -> "$k=$v" } + listOf("/bin/sh", "-c", command) + args
+        ) + (SystemInfo.ENV + env).map { (k, v) -> "$k=$v" } + listOf("/bin/sh", "-c", command) + args
     }
 
     private fun prootEnvironment(): Map<String, String> {

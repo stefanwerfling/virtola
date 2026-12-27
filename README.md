@@ -29,6 +29,12 @@ run at close to native speed.
 - Lock a machine with fingerprint, face or the screen lock; encrypt its home
   folders with a password
 - Export a machine to a single file and import it on another phone
+- System information tools (Mint's System Information, `inxi`, `lspci`,
+  `lsblk`) see the phone: maker and model, its bootloader as BIOS, the SoC,
+  the Adreno GPU as a PCI display controller, and its storage as one disk.
+  Android hides this from apps, so Virtola makes these files from what
+  Android does tell (`/sys/class/dmi/id`, `/sys/bus/pci`, `/sys/block`,
+  `/proc/cpuinfo`); no serial numbers or other IDs.
 
 ## Requirements
 
