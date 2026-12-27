@@ -114,6 +114,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
                     toggleMoveMode()
                 },
                 DesktopToolbar.Action(R.drawable.ic_desktop_fit, "Fit to screen") { fitToScreen() },
+                DesktopToolbar.Action(R.drawable.ic_desktop_machines, "Machines") { showMachines() },
             ),
         )
         locked = intent.getBooleanExtra(EXTRA_LOCKED, false)
@@ -151,6 +152,20 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     private var locked = false
     private lateinit var shield: android.view.View
     private var awaySince = 0L
+
+    /**
+     * Back to the machine list; the machine keeps running. Also when the
+     * desktop was opened from the notification, without the list below it.
+     */
+    private fun showMachines() {
+        startActivity(
+            android.content.Intent(this, MainActivity::class.java).addFlags(
+                android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP,
+            ),
+        )
+        finish()
+    }
 
     override fun onStop() {
         if (locked) awaySince = android.os.SystemClock.elapsedRealtime()
