@@ -62,6 +62,14 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     private var monitors: Monitors? = null
     /** The phone's part of the X screen (output 0); the whole screen with one monitor. */
     @Volatile private var src = Rect()
+    /** Displays came or went: the desktop goes onto new ones (on the UI thread). */
+    private val onDisplays: () -> Unit = { showExternal() }
+
+    /** The desktop on each connected display, while this shows it unlocked. */
+    private fun showExternal() {
+        if (running && !shielded) ExternalDesktopActivity.showAll(this, machineId)
+    }
+
     private val onLayout: (Map<Int, Rect>) -> Unit = { layout ->
         layout[0]?.let { r ->
             if (r != src) {
@@ -114,6 +122,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         src = Rect(0, 0, session.width, session.height)
         monitors = runner.monitors(machineId)?.also {
             it.layoutListeners += onLayout
+            it.displayListeners += onDisplays
             onLayout(it.layout)
         }
 
@@ -216,7 +225,12 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         shield.visibility = android.view.View.VISIBLE
         releaseAllInput()
         UserAuth.authenticate(this, "Unlock the machine", null) { ok ->
-            if (ok) shield.visibility = android.view.View.GONE else finish()
+            if (ok) {
+                shield.visibility = android.view.View.GONE
+                showExternal()
+            } else {
+                finish()
+            }
         }
     }
 
@@ -293,6 +307,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         NotificationBridge.visibleMachine = machineId
         if (MachineServices.foregroundTypes(this) != 0) ContainerService.allowDevices(this)
         running = true
+        showExternal()
         shownAt = android.os.SystemClock.uptimeMillis()
         val previous = renderThread
         Thread { awaitEnd(previous); renderLoop() }.apply { name = "desktop-render" }.also {
@@ -359,6 +374,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     override fun onDestroy() {
         xServer?.screenListeners?.remove(onScreen)
         monitors?.layoutListeners?.remove(onLayout)
+        monitors?.displayListeners?.remove(onDisplays)
         x?.close()
         x = null
         super.onDestroy()
@@ -800,10 +816,10 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         val (code, needShift) = client.keycodeFor(keysym) ?: return
         val modifiers = extraKeys.modifiers.mapNotNull { client.keycodeFor(it)?.first }
         modifiers.forEach { client.key(it, true) }
-        syncShift(client, needShift)
+        keys.syncShift(client, needShift)
         client.key(code, true)
         client.key(code, false)
-        syncShift(client, false)
+        keys.syncShift(client, false)
         modifiers.reversed().forEach { client.key(it, false) }
         extraKeys.clearModifiers()
     }
@@ -1018,9 +1034,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
 
     // --- Keyboard ----------------------------------------------------------
 
-    /** Android keycodes currently held down -> X keycode sent for them. */
-    private val heldKeys = HashMap<Int, Int>()
-    private var xShift = false
+    private val keys = KeyForwarder()
 
     override fun dispatchKeyEvent(e: KeyEvent): Boolean {
         // A mouse right click arrives as BACK; it is handled as a button.
@@ -1031,56 +1045,15 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         if (e.keyCode in VOLUME_KEYS) return super.dispatchKeyEvent(e)
         if (shielded) return true
         val client = x ?: return true
-        val down = e.action == KeyEvent.ACTION_DOWN
-        if (e.action == KeyEvent.ACTION_MULTIPLE) return true
-
-        // Modifiers and special keys go through as keys.
-        val special = Keysyms.special(e.keyCode)
-        if (special != null) {
-            if (special == 0) return true // deliberately ignored (AltGr, Caps Lock)
-            val (code, _) = client.keycodeFor(special) ?: return true
-            if (down) {
-                if (e.keyCode !in Keysyms.MODIFIERS) syncShift(client, e.isShiftPressed)
-                heldKeys[e.keyCode] = code
-                client.key(code, true)
-                if (special == Keysyms.SHIFT_L || special == Keysyms.SHIFT_R) xShift = true
-            } else {
-                heldKeys.remove(e.keyCode)
-                client.key(code, false)
-                if (special == Keysyms.SHIFT_L || special == Keysyms.SHIFT_R) xShift = false
-            }
-            return true
-        }
-
-        // Printable: send the character Android produced for the user's
-        // layout; Shift is set to whatever the X keymap needs for it.
-        if (!down) return true
-        val meta = e.metaState and (KeyEvent.META_CTRL_MASK or KeyEvent.META_ALT_LEFT_ON or
-            KeyEvent.META_META_MASK).inv()
-        val unicode = e.getUnicodeChar(meta)
-        if (unicode == 0 || unicode and KeyCharacterMapCombining != 0) return true
-        val (code, needShift) = client.keycodeFor(Keysyms.fromUnicode(unicode)) ?: return true
-        syncShift(client, needShift)
-        client.key(code, true)
-        client.key(code, false)
-        syncShift(client, e.isShiftPressed)
+        keys.forward(client, e)
         return true
-    }
-
-    private fun syncShift(client: X11Client, wanted: Boolean) {
-        if (xShift == wanted) return
-        val (code, _) = client.keycodeFor(Keysyms.SHIFT_L) ?: return
-        client.key(code, wanted)
-        xShift = wanted
     }
 
     /** Avoids keys or buttons stuck down in X when the activity loses focus. */
     private fun releaseAllInput() {
         val client = x ?: return
         Thread {
-            heldKeys.values.forEach { client.key(it, false) }
-            heldKeys.clear()
-            if (xShift) syncShift(client, false)
+            keys.release(client)
             for ((mask, b) in BUTTONS) if (buttons and mask != 0) client.button(b, false)
             buttons = 0
             if (touchDown) client.button(1, false)
@@ -1089,7 +1062,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     }
 
     companion object {
-        private val VOLUME_KEYS = setOf(
+        val VOLUME_KEYS = setOf(
             KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN, KeyEvent.KEYCODE_VOLUME_MUTE,
         )
 
@@ -1119,12 +1092,11 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         private const val RELOCK_AFTER_MS = 60_000L
         private const val REQUEST_DEVICE = 1
         private const val TAG = "VirtolaDesktop"
-        private const val KeyCharacterMapCombining = 0x80000000.toInt()
         private const val MAX_ZOOM = 5f
         /** Finger travel for one scroll wheel step. */
         private const val SCROLL_STEP_DP = 24
 
-        private val BUTTONS = listOf(
+        val BUTTONS = listOf(
             MotionEvent.BUTTON_PRIMARY to 1,
             MotionEvent.BUTTON_TERTIARY to 2,
             MotionEvent.BUTTON_SECONDARY to 3,

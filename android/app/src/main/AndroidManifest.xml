@@ -76,6 +76,15 @@
             android:resizeableActivity="true"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|screenLayout|density|uiMode|navigation"
             android:windowSoftInputMode="stateAlwaysHidden" />
+        <!-- A machine's desktop on a display connected to the phone (Monitors). -->
+        <activity
+            android:name=".ExternalDesktopActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
+            android:resizeableActivity="true"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|screenLayout|density|uiMode|navigation"
+            android:windowSoftInputMode="stateAlwaysHidden" />
         <!-- Android's share menu: save files or text in a machine. -->
         <activity
             android:name=".ShareActivity"
