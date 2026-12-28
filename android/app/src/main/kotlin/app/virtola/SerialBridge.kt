@@ -8,10 +8,7 @@ import com.hoho.android.usbserial.driver.CdcAcmSerialDriver
 import com.hoho.android.usbserial.driver.UsbSerialDriver
 import com.hoho.android.usbserial.driver.UsbSerialPort
 import com.hoho.android.usbserial.driver.UsbSerialProber
-import java.io.File
 import java.io.IOException
-import java.io.OutputStream
-import java.util.concurrent.TimeUnit
 
 /**
  * Lends USB serial adapters plugged into the phone to machines, as
@@ -19,10 +16,9 @@ import java.util.concurrent.TimeUnit
  * (CH34x, CP210x, FTDI, PL2303 adapters).
  *
  * Android has no drivers for these that apps can use, so usb-serial-for-android
- * drives the adapter here. Each port of a machine is a pseudo-terminal made
- * by libvirtola-serial.so (native/serial) before the machine starts and bound
- * to the port's name; it passes data both ways and tells when a program
- * opens the port or changes the baud rate. While a program has the port
+ * drives the adapter here. Each port of a machine is a [PtyPort], made before
+ * the machine starts and bound to the port's name; it passes data both ways
+ * and tells when a program opens the port or changes the baud rate. While a program has the port
  * open, DTR and RTS are raised, as Linux does (this resets Arduino boards).
  *
  * Known limits: 8 data bits without parity only (Linux pseudo-terminals
@@ -35,7 +31,6 @@ object SerialBridge : MachineServiceType {
     override fun open(machine: MachineServiceContext): MachineService = start(machine.context, machine.id)
 
     private const val TAG = "VirtolaSerial"
-    private const val HELPER = "libvirtola-serial.so"
     private const val READ_TIMEOUT_MS = 200
     private const val WRITE_TIMEOUT_MS = 2000
 
@@ -44,8 +39,8 @@ object SerialBridge : MachineServiceType {
     private class Line(val baud: Int, val stopBits: Int)
 
     /** One port of a machine and, while one is attached, its adapter. */
-    private class Slot(val machineId: String, val kind: Kind, val name: String, val helper: Process) {
-        val toMachine: OutputStream = helper.outputStream
+    private class Slot(val machineId: String, val kind: Kind, val name: String) {
+        lateinit var pty: PtyPort
         @Volatile var isOpen = false
         @Volatile var line = Line(9600, 1)
         @Volatile var port: UsbSerialPort? = null
@@ -65,51 +60,32 @@ object SerialBridge : MachineServiceType {
 
     /** Makes the ports of a machine, to bind before it starts. */
     fun start(context: Context, machineId: String): Ports {
-        val helper = File(context.applicationInfo.nativeLibraryDir, HELPER)
         val made = Kind.entries.mapNotNull { kind ->
             val name = "${kind.prefix}0"
-            runCatching { startSlot(helper, machineId, kind, name) }
+            runCatching { startSlot(context, machineId, kind, name) }
                 .onFailure { Log.w(TAG, "No $name for $machineId", it) }
                 .getOrNull()
         }
-        synchronized(lock) { slots += made.map { it.second } }
-        val binds = made.map { (pty, slot) -> ContainerRuntime.Bind(pty, "/dev/${slot.name}") }
-        return Ports(binds) { made.forEach { stopSlot(it.second) } }
+        synchronized(lock) { slots += made }
+        val binds = made.map { slot -> ContainerRuntime.Bind(slot.pty.path, "/dev/${slot.name}") }
+        return Ports(binds) { made.forEach { stopSlot(it) } }
     }
 
-    private fun startSlot(helper: File, machineId: String, kind: Kind, name: String): Pair<String, Slot> {
-        val process = ProcessBuilder(helper.path).start()
-        val events = process.errorStream.bufferedReader()
-        // The first line names the pseudo-terminal.
-        val first = runCatching { events.readLine() }.getOrNull().orEmpty()
-        if (!first.startsWith("PTY /dev/pts/")) {
-            process.destroy()
-            throw IOException("helper said: $first")
+    private fun startSlot(context: Context, machineId: String, kind: Kind, name: String): Slot {
+        val slot = Slot(machineId, kind, name)
+        slot.pty = PtyPort(context, "$name-$machineId", { onEvent(slot, it) }) { buf, n ->
+            val port = slot.port ?: return@PtyPort
+            runCatching { port.write(buf.copyOf(n), WRITE_TIMEOUT_MS) }
+                .onFailure { Log.w(TAG, "Write to $name failed", it) }
         }
-        val slot = Slot(machineId, kind, name, process)
-        Thread {
-            runCatching { events.forEachLine { onEvent(slot, it) } }
-        }.apply { this.name = "serial-$name-$machineId"; isDaemon = true }.start()
-        Thread {
-            val buf = ByteArray(16384)
-            val input = process.inputStream
-            while (true) {
-                val n = runCatching { input.read(buf) }.getOrDefault(-1)
-                if (n < 0) break
-                val port = slot.port ?: continue
-                runCatching { port.write(buf.copyOf(n), WRITE_TIMEOUT_MS) }
-                    .onFailure { Log.w(TAG, "Write to $name failed", it) }
-            }
-        }.apply { this.name = "serial-$name-out"; isDaemon = true }.start()
-        return first.removePrefix("PTY ") to slot
+        slot.pty.start()
+        return slot
     }
 
     private fun stopSlot(slot: Slot) {
         synchronized(lock) { slots.remove(slot) }
         release(slot)
-        runCatching { slot.toMachine.close() }
-        slot.helper.destroy()
-        if (!slot.helper.waitFor(1, TimeUnit.SECONDS)) slot.helper.destroyForcibly()
+        slot.pty.close()
     }
 
     private fun onEvent(slot: Slot, event: String) {
@@ -182,7 +158,7 @@ object SerialBridge : MachineServiceType {
                 } catch (e: IOException) {
                     break
                 }
-                if (n > 0) runCatching { slot.toMachine.write(buf, 0, n); slot.toMachine.flush() }
+                if (n > 0) slot.pty.write(buf, n)
             }
         }.apply { name = "serial-${slot.name}-in"; isDaemon = true }.start()
         Log.i(TAG, "${device.deviceName} (${device.productName}) is /dev/${slot.name} of ${slot.machineId}")

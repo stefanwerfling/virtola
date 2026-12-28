@@ -28,6 +28,14 @@ descriptor of the services Virtola sent, values are hex):
      "type": "request", "id": 10}  ("command": without response)
     {"op": "gatt_notify", "address": "...", "handle": 3, "on": true, "id": 11}
 
+and for the serial ports (/dev/rfcomm<port>; channel 0: the device's
+Serial Port service):
+
+    {"op": "rfcomm_bind", "port": 0, "address": "...", "channel": 1, "id": 12}
+    {"op": "rfcomm_release", "port": 0, "id": 13}
+    {"op": "rfcomm_sync", "ports": {"0": {"address": "...", "channel": 0}}}
+        (all bindings, after connecting)
+
 Virtola says what there is ("ev"):
 
     {"ev": "adapter", "present": true, "powered": true, "name": "Galaxy S23",
@@ -48,8 +56,12 @@ Virtola says what there is ("ev"):
         (connected over GATT; "services": null once disconnected)
     {"ev": "value", "address": "...", "handle": 2, "value": "64"}
         (a notification or indication)
+    {"ev": "rfcomm", "port": 0, "state": "connected"}
+        (or "idle", "connecting", "failed")
 
-"connect" connects an LE device over GATT; Virtola answers once its
+The serial ports are bound through app.virtola.Rfcomm1 on /org/bluez,
+which the machine's rfcomm command (/usr/local/bin/rfcomm) uses. "connect"
+connects an LE device over GATT; Virtola answers once its
 services are sent. A device event names only what changed, besides its
 address. Pairing is confirmed on the phone (Android's own dialog), so
 agents are taken but not asked. What is only the machine's (the adapter's
@@ -104,6 +116,14 @@ XML = """
       <arg name="options" type="a{sv}" direction="in"/>
     </method>
     <method name="UnregisterProfile"><arg name="profile" type="o" direction="in"/></method>
+  </interface>
+  <interface name="app.virtola.Rfcomm1">
+    <method name="Bind">
+      <arg name="port" type="u" direction="in"/><arg name="address" type="s" direction="in"/>
+      <arg name="channel" type="y" direction="in"/>
+    </method>
+    <method name="Release"><arg name="port" type="u" direction="in"/></method>
+    <method name="List"><arg name="ports" type="a(usys)" direction="out"/></method>
   </interface>
   <interface name="org.bluez.Adapter1">
     <method name="StartDiscovery"/>
@@ -216,6 +236,7 @@ I_AGENTS, I_PROFILES, I_ADAPTER, I_MEDIA, I_DEVICE = (
     "org.bluez.Device1")
 I_SERVICE, I_CHARACTERISTIC, I_DESCRIPTOR = (
     "org.bluez.GattService1", "org.bluez.GattCharacteristic1", "org.bluez.GattDescriptor1")
+I_RFCOMM = "app.virtola.Rfcomm1"
 ERROR = "org.bluez.Error."
 # Characteristic properties (Bluetooth Core, Vol 3, Part G, 3.3.1.1), as BlueZ names them.
 FLAGS = [(0x01, "broadcast"), (0x02, "read"), (0x04, "write-without-response"), (0x08, "write"),
@@ -234,6 +255,7 @@ buffered = b""
 waiting = {}  # id -> (invocation, on_success)
 next_id = 1
 seekers = {}  # owner -> watch id, programs that started discovery
+ports = {}  # rfcomm port -> {"address", "channel", "state"}
 saved = {"alias": None, "devices": {}}
 
 
@@ -794,14 +816,17 @@ def on_value(message):
 
 
 class Root(Exported):
-    """/org/bluez: agents and profiles."""
+    """/org/bluez: agents, profiles and serial ports."""
 
     def __init__(self):
-        super().__init__(ROOT, [I_AGENTS, I_PROFILES])
+        super().__init__(ROOT, [I_AGENTS, I_PROFILES, I_RFCOMM])
 
     def call(self, connection, sender, path, interface, method, params, invocation):
         global default_agent
         args = params.unpack()
+        if interface == I_RFCOMM:
+            self.rfcomm(method, args, invocation)
+            return
         key = (sender, args[0])
         if method == "RegisterAgent":
             if key in agents:
@@ -829,6 +854,39 @@ class Root(Exported):
                 error(invocation, "DoesNotExist", "Does Not Exist")
                 return
         invocation.return_value(None)
+
+
+    def rfcomm(self, method, args, invocation):
+        if method == "List":
+            invocation.return_value(GLib.Variant("(a(usys))", ([
+                (port, p["address"], p["channel"], p["state"]) for port, p in sorted(ports.items())],)))
+            return
+        port = args[0]
+        if method == "Bind":
+            address, channel = args[1].upper(), args[2]
+            if port in ports:
+                error(invocation, "AlreadyExists", "Address already in use")
+                return
+            if len(address) != 17:
+                error(invocation, "InvalidArguments", "Not a Bluetooth address")
+                return
+
+            def bound(reply):
+                ports[port] = {"address": address, "channel": channel, "state": "idle"}
+            request({"op": "rfcomm_bind", "port": port, "address": address, "channel": channel}, invocation, bound)
+        elif method == "Release":
+            if port not in ports:
+                error(invocation, "DoesNotExist", "No such device")
+                return
+            def released(reply):
+                ports.pop(port, None)
+            request({"op": "rfcomm_release", "port": port}, invocation, released)
+
+
+def on_rfcomm(message):
+    port = ports.get(message.get("port"))
+    if port is not None and isinstance(message.get("state"), str):
+        port["state"] = message["state"]
 
 
 def get_managed_objects(connection, sender, path, interface, method, params, invocation):
@@ -979,6 +1037,8 @@ def on_event(message):
         on_services(message)
     elif ev == "value":
         on_value(message)
+    elif ev == "rfcomm":
+        on_rfcomm(message)
 
 
 def connect():
@@ -992,6 +1052,8 @@ def connect():
     app, buffered = s, b""
     GLib.io_add_watch(s.fileno(), GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, on_app)
     send({"op": "hello"})
+    send({"op": "rfcomm_sync", "ports": {str(port): {"address": p["address"], "channel": p["channel"]}
+                                         for port, p in ports.items()}})
     if seekers:
         want_discovery()
     return True

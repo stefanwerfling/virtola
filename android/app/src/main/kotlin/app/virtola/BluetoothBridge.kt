@@ -99,6 +99,9 @@ object BluetoothBridge : MachineServiceType {
     override fun open(machine: MachineServiceContext): MachineService = object : MachineService {
         private val part = machine.report.part(id)
         private var server: Closeable? = null
+        private val serial = BluetoothSerial(machine.context, machine.id, part)
+
+        override val binds get() = serial.binds
 
         override fun started() {
             val adapter = adapter(machine.context)
@@ -109,16 +112,17 @@ object BluetoothBridge : MachineServiceType {
                 measured.put("enabled", adapter?.isEnabled ?: false)
                 measured.put("permission", allowed(machine.context))
                 listOf("connections", "discoveries", "found", "pairs", "pairs_failed", "refused", "gatt",
-                    "gatt_failed").forEach {
+                    "gatt_failed", "rfcomm", "rfcomm_failed").forEach {
                     runtime.put(it, 0)
                 }
             }
-            server = runCatching { serve(machine.context, machine.id, File(machine.rootfs, SOCKET), part) }
+            server = runCatching { serve(machine.context, machine.id, File(machine.rootfs, SOCKET), part, serial) }
                 .onFailure { Log.w(TAG, "No Bluetooth for ${machine.id}", it) }.getOrNull()
         }
 
         override fun close() {
             server?.close()
+            serial.close()
         }
     }
 
@@ -136,7 +140,13 @@ object BluetoothBridge : MachineServiceType {
         MachineServices.hasPermission(context, Manifest.permission.ACCESS_FINE_LOCATION)
     }
 
-    private fun serve(context: Context, machineId: String, file: File, part: HardwareReport.Part): Closeable {
+    private fun serve(
+        context: Context,
+        machineId: String,
+        file: File,
+        part: HardwareReport.Part,
+        serial: BluetoothSerial,
+    ): Closeable {
         file.delete()
         val listener = LocalSocket(LocalSocket.SOCKET_STREAM)
         listener.bind(LocalSocketAddress(file.path, LocalSocketAddress.Namespace.FILESYSTEM))
@@ -146,7 +156,7 @@ object BluetoothBridge : MachineServiceType {
         Thread {
             while (open.get()) {
                 val client = runCatching { server.accept() }.getOrNull() ?: break
-                val session = Session(context.applicationContext, client, part)
+                val session = Session(context.applicationContext, client, part, serial)
                 sessions += session
                 Thread {
                     runCatching { session.run() }.onFailure { Log.d(TAG, "Bluetooth client ended: ${it.message}") }
@@ -325,7 +335,11 @@ object BluetoothBridge : MachineServiceType {
         private val context: Context,
         private val client: LocalSocket,
         private val part: HardwareReport.Part,
+        private val serial: BluetoothSerial,
     ) : Closeable {
+        private val portState: (Int, String) -> Unit = { port, state ->
+            send(JSONObject().put("ev", "rfcomm").put("port", port).put("state", state))
+        }
         private val out = client.outputStream
         private val closed = AtomicBoolean(false)
         /** Pair requests waiting for Android: address -> request id. */
@@ -335,6 +349,7 @@ object BluetoothBridge : MachineServiceType {
 
         fun run() {
             Phone.add(context, this)
+            serial.listeners += portState
             part.change { count(this, "connections") }
             val input = client.inputStream.buffered()
             val line = StringBuilder()
@@ -359,6 +374,7 @@ object BluetoothBridge : MachineServiceType {
         override fun close() {
             if (!closed.compareAndSet(false, true)) return
             Phone.remove(context, this)
+            serial.listeners -= portState
             gatts.values.forEach { it.close() }
             runCatching { client.close() }
         }
@@ -449,6 +465,39 @@ object BluetoothBridge : MachineServiceType {
                     if (device == null || overGatt(device)) return reply(request)
                     openSettings()
                     reply(request, "NotSupported", "Disconnect it in the phone's Bluetooth settings")
+                }
+                "rfcomm_bind" -> {
+                    val port = serial.port(request.optInt("port", -1))
+                        ?: return reply(request, "DoesNotExist", "No such port")
+                    if (!permitted()) return reply(request, "NotPermitted", "Virtola may not use Bluetooth")
+                    val address = request.optString("address").uppercase()
+                    if (!BluetoothAdapter.checkBluetoothAddress(address)) {
+                        return reply(request, "InvalidArguments", "Not a Bluetooth address")
+                    }
+                    port.bind(BluetoothSerial.Binding(address, request.optInt("channel")))
+                    reply(request)
+                }
+                "rfcomm_release" -> {
+                    val port = serial.port(request.optInt("port", -1))
+                        ?: return reply(request, "DoesNotExist", "No such port")
+                    port.bind(null)
+                    reply(request)
+                }
+                "rfcomm_sync" -> {
+                    // The machine's bindings, after it (re)connected: all others go.
+                    val bound = request.optJSONObject("ports") ?: JSONObject()
+                    for (port in serial.ports) {
+                        val b = bound.optJSONObject(port.number.toString())
+                        val address = b?.optString("address")?.uppercase()
+                        val wanted = if (address != null && BluetoothAdapter.checkBluetoothAddress(address) && allowed(context)) {
+                            BluetoothSerial.Binding(address, b.optInt("channel"))
+                        } else {
+                            null
+                        }
+                        val current = port.binding
+                        if (wanted?.address != current?.address || wanted?.channel != current?.channel) port.bind(wanted)
+                        portState(port.number, port.state)
+                    }
                 }
                 "gatt_read", "gatt_write", "gatt_notify" -> {
                     val gatt = gatts[request.optString("address").uppercase()]

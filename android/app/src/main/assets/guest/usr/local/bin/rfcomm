@@ -1,0 +1,171 @@
+#!/usr/bin/python3
+"""rfcomm for Virtola: Bluetooth serial ports through the phone.
+
+BlueZ's rfcomm binds /dev/rfcomm<n> in the kernel, which the machine has
+no Bluetooth in. Virtola makes /dev/rfcomm0 and /dev/rfcomm1 itself and
+connects them with Android's Bluetooth; this binds them, through Virtola's
+BlueZ stand-in (bluetooth-bridge.py), with BlueZ's rfcomm's commands:
+
+    rfcomm [show [dev]]               the bound ports
+    rfcomm bind <dev> <bdaddr> [ch]   connect when a program opens the port
+    rfcomm release <dev>|all
+    rfcomm connect <dev> <bdaddr> [ch]  connect now, until Ctrl-C
+
+Without a channel, the device's Serial Port service is used (as Android
+finds it), not channel 1.
+"""
+
+import os
+import signal
+import sys
+import time
+
+import gi
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+NAME = "org.bluez"
+ROOT = "/org/bluez"
+RFCOMM = "app.virtola.Rfcomm1"
+# Elsewhere only for the tests (tests/guest).
+DEV = os.environ.get("VIRTOLA_RFCOMM_DEV", "/dev")
+CONNECT_SECONDS = float(os.environ.get("VIRTOLA_RFCOMM_TIMEOUT", "40"))
+STATES = {"idle": "clean", "connecting": "connecting", "connected": "connected", "failed": "closed"}
+
+USAGE = """rfcomm - RFCOMM configuration utility (Virtola: through the phone's Bluetooth)
+Usage:
+\trfcomm [options] <command> <dev>
+
+Commands:
+\tbind <dev> <bdaddr> [channel]\tBind device
+\trelease <dev>|all\t\tRelease device
+\tshow [dev]\t\t\tShow device
+\tconnect <dev> <bdaddr> [channel]\tConnect device
+
+Without a channel, the device's Serial Port service is used.
+"""
+
+
+def fail(message):
+    print("rfcomm: " + message, file=sys.stderr)
+    sys.exit(1)
+
+
+def device_number(name):
+    name = name.rsplit("/", 1)[-1]
+    if name.startswith("rfcomm"):
+        name = name[len("rfcomm"):]
+    if not name.isdigit():
+        fail("Can't find device %s" % name)
+    return int(name)
+
+
+def call(bus, method, args=None, reply=None):
+    try:
+        return bus.call_sync(NAME, ROOT, RFCOMM, method, args, GLib.VariantType(reply) if reply else None,
+                             Gio.DBusCallFlags.NONE, 60000, None).unpack()
+    except GLib.Error as e:
+        # "GDBus.Error:org.bluez.Error.X: message": the message, as BlueZ's rfcomm says it.
+        fail(e.message.split(": ", 1)[1] if e.message.startswith("GDBus.Error:") else e.message)
+
+
+def bound(bus):
+    return {port: (address, channel, state) for port, address, channel, state in
+            call(bus, "List", reply="(a(usys))")[0]}
+
+
+def show(bus, only=None):
+    for port, (address, channel, state) in sorted(bound(bus).items()):
+        if only is None or port == only:
+            print("rfcomm%d: %s channel %s %s" % (port, address, channel or "spp", STATES.get(state, state)))
+
+
+def bind(bus, port, address, channel):
+    if not os.path.exists(os.path.join(DEV, "rfcomm%d" % port)):
+        fail("Can't create device: No such device (Virtola has rfcomm0 and rfcomm1)")
+    call(bus, "Bind", GLib.Variant("(usy)", (port, address, channel)))
+
+
+def release(bus, port):
+    call(bus, "Release", GLib.Variant("(u)", (port,)))
+
+
+def connect(bus, port, address, channel):
+    bind(bus, port, address, channel)
+    stop = []
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda *a: stop.append(True))
+    # Holding the port open is what connects it.
+    fd = os.open(os.path.join(DEV, "rfcomm%d" % port), os.O_RDWR | os.O_NOCTTY)
+    try:
+        end = time.monotonic() + CONNECT_SECONDS
+        state = "connecting"
+        while not stop and time.monotonic() < end:
+            state = bound(bus).get(port, (None, None, "idle"))[2]
+            if state in ("connected", "failed"):
+                break
+            time.sleep(0.2)
+        if state != "connected":
+            fail("Can't connect RFCOMM socket: %s" % ("Connection refused" if state == "failed" else "Timed out"))
+        print("Connected /dev/rfcomm%d to %s on channel %s" % (port, address, channel or "spp"))
+        print("Press CTRL-C for hangup")
+        sys.stdout.flush()
+        while not stop and bound(bus).get(port, (None, None, "failed"))[2] == "connected":
+            time.sleep(0.5)
+        print("Disconnected")
+    finally:
+        os.close(fd)
+        try:
+            bus.call_sync(NAME, ROOT, RFCOMM, "Release", GLib.Variant("(u)", (port,)), None,
+                          Gio.DBusCallFlags.NONE, 10000, None)
+        except GLib.Error:
+            pass
+
+
+def main(argv):
+    args = []
+    skip = False
+    for i, arg in enumerate(argv):
+        if skip:
+            skip = False
+        elif arg in ("-i", "--device"):
+            skip = True  # The phone has one adapter.
+        elif arg in ("-a", "--all", "-r", "--raw", "-A", "--auth", "-E", "--encrypt", "-S", "--secure",
+                     "-M", "--master"):
+            pass
+        elif arg in ("-h", "--help"):
+            print(USAGE)
+            return
+        else:
+            args.append(arg)
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    except GLib.Error as e:
+        fail(e.message)
+    command = args[0] if args else "show"
+    rest = args[1:]
+    if command == "show":
+        show(bus, device_number(rest[0]) if rest else None)
+    elif command in ("bind", "connect") and len(rest) >= 2:
+        channel = 0
+        if len(rest) > 2:
+            if not rest[2].isdigit() or not 1 <= int(rest[2]) <= 30:
+                fail("Invalid channel %s" % rest[2])
+            channel = int(rest[2])
+        (bind if command == "bind" else connect)(bus, device_number(rest[0]), rest[1].upper(), channel)
+    elif command == "release" and rest:
+        if rest[0] == "all":
+            for port in bound(bus):
+                release(bus, port)
+        else:
+            release(bus, device_number(rest[0]))
+    elif command in ("listen", "watch"):
+        fail("%s is not supported: Android lets apps take serial connections only for a service" % command)
+    else:
+        print(USAGE)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

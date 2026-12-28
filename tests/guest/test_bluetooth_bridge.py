@@ -2,9 +2,11 @@
 
 import json
 import os
+import subprocess
+import sys
 import unittest
 
-from harness import Gio, GLib, ScriptTest, owner, settle, spin
+from harness import ROOT, Gio, GLib, ScriptTest, owner, settle, spin
 
 NAME = "org.bluez"
 ADAPTER = "/org/bluez/hci0"
@@ -12,6 +14,8 @@ HEADSET = "AA:BB:CC:DD:EE:01"
 HEADSET_PATH = ADAPTER + "/dev_AA_BB_CC_DD_EE_01"
 SENSOR = "C0:FF:EE:00:00:02"
 SENSOR_PATH = ADAPTER + "/dev_C0_FF_EE_00_00_02"
+
+RFCOMM = os.path.join(ROOT, "android/app/src/main/assets/guest/usr/local/bin/rfcomm")
 
 PHONE = {"ev": "adapter", "present": True, "powered": True, "name": "Galaxy S23",
          "address": "02:00:00:00:00:00", "discovering": False, "discoverable": False, "allowed": True}
@@ -433,6 +437,113 @@ class BluetoothBridge(ScriptTest):
         self.assertEqual(bytes(device["ManufacturerData"][117]), b"\x01\x02")
         self.assertEqual(bytes(device["ServiceData"]["0000feaa-0000-1000-8000-00805f9b34fb"]), b"\x10")
         self.assertEqual(device["Alias"], "C0-FF-EE-00-00-02")
+
+    # --- Serial ports ------------------------------------------------------
+
+    def rfcomm_call(self, method, args=None):
+        return self.program.call("/org/bluez", "app.virtola.Rfcomm1", method, args)
+
+    def test_serial_port_binding(self):
+        self.with_adapter()
+        done = self.program.call_later("/org/bluez", "app.virtola.Rfcomm1", "Bind",
+                                       GLib.Variant("(usy)", (0, HEADSET.lower(), 1)))
+        self.reply(self.virtola.wait("rfcomm_bind", port=0, address=HEADSET, channel=1))
+        done()
+        self.assertEqual(self.rfcomm_call("List")[0], [(0, HEADSET, 1, "idle")])
+        with self.assertRaises(GLib.Error) as twice:
+            self.rfcomm_call("Bind", GLib.Variant("(usy)", (0, HEADSET, 1)))
+        self.assertIn("AlreadyExists", twice.exception.message)
+        # Virtola tells how the connection goes.
+        self.virtola.send({"ev": "rfcomm", "port": 0, "state": "connected"})
+        spin(lambda: self.rfcomm_call("List")[0] == [(0, HEADSET, 1, "connected")])
+        done = self.program.call_later("/org/bluez", "app.virtola.Rfcomm1", "Release", GLib.Variant("(u)", (0,)))
+        self.reply(self.virtola.wait("rfcomm_release", port=0))
+        done()
+        self.assertEqual(self.rfcomm_call("List")[0], [])
+        with self.assertRaises(GLib.Error):
+            self.rfcomm_call("Release", GLib.Variant("(u)", (0,)))
+
+    def test_serial_port_the_phone_refuses(self):
+        self.with_adapter()
+        done = self.program.call_later("/org/bluez", "app.virtola.Rfcomm1", "Bind",
+                                       GLib.Variant("(usy)", (5, HEADSET, 0)))
+        self.reply(self.virtola.wait("rfcomm_bind", port=5), error="org.bluez.Error.DoesNotExist",
+                   message="No such port")
+        with self.assertRaises(GLib.Error):
+            done()
+        self.assertEqual(self.rfcomm_call("List")[0], [])
+
+    def test_serial_ports_are_bound_again_after_virtola_comes_back(self):
+        self.with_adapter()
+        self.assertEqual(self.virtola.wait("rfcomm_sync")["ports"], {})
+        done = self.program.call_later("/org/bluez", "app.virtola.Rfcomm1", "Bind",
+                                       GLib.Variant("(usy)", (1, HEADSET, 0)))
+        self.reply(self.virtola.wait("rfcomm_bind"))
+        done()
+        self.virtola.client.close()
+        self.virtola.client = None
+        self.virtola.wait("hello")
+        self.assertEqual(self.virtola.wait("rfcomm_sync")["ports"], {"1": {"address": HEADSET, "channel": 0}})
+
+    def rfcomm(self, *args):
+        """Runs the machine's rfcomm command; returns the process (running)."""
+        devices = os.path.join(self.tmp.name, "dev")
+        os.makedirs(devices, exist_ok=True)
+        for n in (0, 1):
+            open(os.path.join(devices, "rfcomm%d" % n), "a").close()
+        p = subprocess.Popen([sys.executable, RFCOMM, *args], text=True, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, env=dict(os.environ, DBUS_SYSTEM_BUS_ADDRESS=self.bus.address,
+                                                              VIRTOLA_RFCOMM_DEV=devices,
+                                                              VIRTOLA_RFCOMM_TIMEOUT="3"))
+        self.addCleanup(lambda: (p.poll() is None and p.kill(), p.wait(), p.stdout.close(), p.stderr.close()))
+        return p
+
+    def finish(self, p):
+        spin(lambda: p.poll() is not None, 10)
+        return p.returncode, p.stdout.read(), p.stderr.read()
+
+    def test_rfcomm_command(self):
+        self.with_adapter()
+        p = self.rfcomm("bind", "/dev/rfcomm0", HEADSET.lower())
+        self.reply(self.virtola.wait("rfcomm_bind", port=0, address=HEADSET, channel=0))
+        self.assertEqual(self.finish(p)[0], 0)
+        p = self.rfcomm()
+        self.assertEqual(self.finish(p), (0, "rfcomm0: %s channel spp clean\n" % HEADSET, ""))
+        p = self.rfcomm("bind", "rfcomm0", HEADSET)
+        code, _, error = self.finish(p)
+        self.assertEqual((code, error), (1, "rfcomm: Address already in use\n"))
+        p = self.rfcomm("bind", "7", HEADSET)
+        self.assertIn("No such device", self.finish(p)[2])
+        p = self.rfcomm("release", "all")
+        self.reply(self.virtola.wait("rfcomm_release", port=0))
+        self.assertEqual(self.finish(p)[0], 0)
+
+    def test_rfcomm_connect(self):
+        self.with_adapter()
+        p = self.rfcomm("connect", "1", HEADSET, "3")
+        self.reply(self.virtola.wait("rfcomm_bind", port=1, channel=3))
+        self.virtola.send({"ev": "rfcomm", "port": 1, "state": "connecting"})
+        settle(0.5)
+        self.virtola.send({"ev": "rfcomm", "port": 1, "state": "connected"})
+        spin(lambda: self.rfcomm_call("List")[0] == [(1, HEADSET, 3, "connected")])
+        settle(0.5)
+        self.assertIsNone(p.poll())
+        # The device hangs up: it ends, and the port is released.
+        self.virtola.send({"ev": "rfcomm", "port": 1, "state": "failed"})
+        self.reply(self.virtola.wait("rfcomm_release", port=1))
+        code, out, _ = self.finish(p)
+        self.assertEqual(code, 0)
+        self.assertEqual(out, "Connected /dev/rfcomm1 to %s on channel 3\nPress CTRL-C for hangup\nDisconnected\n"
+                         % HEADSET)
+
+    def test_rfcomm_connect_refused(self):
+        self.with_adapter()
+        p = self.rfcomm("connect", "0", HEADSET)
+        self.reply(self.virtola.wait("rfcomm_bind", port=0))
+        self.virtola.send({"ev": "rfcomm", "port": 0, "state": "failed"})
+        self.reply(self.virtola.wait("rfcomm_release", port=0))
+        code, _, error = self.finish(p)
+        self.assertEqual((code, error), (1, "rfcomm: Can't connect RFCOMM socket: Connection refused\n"))
 
 
 if __name__ == "__main__":
