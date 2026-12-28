@@ -7,8 +7,8 @@ import android.view.KeyEvent
  * keys, printable keys as the character Android made of them for the
  * user's layout. Keeps track of what is held down, for [release].
  *
- * Use from one thread (the UI thread, or the one calling [release]
- * afterwards).
+ * Only on the UI thread, where key events arrive: what is held is the
+ * order of the calls, so they must not overtake each other.
  */
 class KeyForwarder {
     /** Android keycodes currently held down -> X keycode sent for them. */
@@ -61,9 +61,13 @@ class KeyForwarder {
 
     /** Lets go of every key still held down in X. */
     fun release(client: X11Client) {
-        heldKeys.values.forEach { client.key(it, false) }
+        val held = heldKeys.values.toList()
+        val shift = xShift
+        // Forgotten even if X cannot be told: a new connection starts with none held.
         heldKeys.clear()
-        if (xShift) syncShift(client, false)
+        xShift = false
+        held.forEach { client.key(it, false) }
+        if (shift) client.keycodeFor(Keysyms.SHIFT_L)?.let { (code, _) -> client.key(code, false) }
     }
 
     private companion object {

@@ -320,6 +320,26 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         super.onStop()
     }
 
+    /** The top focus back (DeX took it): the desktop may then show on connected displays. */
+    override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
+        super.onTopResumedActivityChanged(isTopResumedActivity)
+        if (isTopResumedActivity) showExternal()
+    }
+
+    /**
+     * Takes the top focus back from DeX on a display just connected, as
+     * Android shows the desktop there only while this has it: brought to
+     * the front again, where it already is.
+     */
+    private fun takeFocusBack() {
+        Log.i(TAG, "$machineId: taking the focus back to show on a connected display")
+        startActivity(
+            android.content.Intent(this, DesktopActivity::class.java)
+                .putExtra(EXTRA_MACHINE, machineId)
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP or android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT),
+        )
+    }
+
     /** From the notification while showing: another machine shows anew. */
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
@@ -419,6 +439,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         NotificationBridge.visibleMachine = machineId
         if (MachineServices.foregroundTypes(this) != 0) ContainerService.allowDevices(this)
         running = true
+        Virtola.runner(this).externalScreens(machineId)?.onRefused = ::takeFocusBack
         showExternal()
         shownAt = android.os.SystemClock.uptimeMillis()
         val previous = renderThread
@@ -471,6 +492,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun onPause() {
+        Virtola.runner(this).externalScreens(machineId)?.let { if (it.onRefused == ::takeFocusBack) it.onRefused = null }
         clipboard.removePrimaryClipChangedListener(clipListener)
         MachineServices.askFor = null
         if (NotificationBridge.visibleMachine == machineId) NotificationBridge.visibleMachine = null
@@ -1163,16 +1185,20 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         return true
     }
 
-    /** Avoids keys or buttons stuck down in X when the activity loses focus. */
+    /**
+     * Avoids keys or buttons stuck down in X when the activity loses focus.
+     * On the UI thread, in order with the key and touch events.
+     */
     private fun releaseAllInput() {
         val client = x ?: return
-        Thread {
+        // A connection already gone has nothing held.
+        runCatching {
             keys.release(client)
             for ((mask, b) in BUTTONS) if (buttons and mask != 0) client.button(b, false)
-            buttons = 0
             if (touchDown) client.button(1, false)
-            touchDown = false
-        }.start()
+        }
+        buttons = 0
+        touchDown = false
     }
 
     companion object {

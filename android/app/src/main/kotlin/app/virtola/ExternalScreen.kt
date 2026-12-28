@@ -298,13 +298,15 @@ class ExternalScreen(
         return true
     }
 
+    /** On the UI thread, in order with the input events and before the connection closes. */
     private fun releaseInput() {
         val client = x ?: return
-        Thread {
+        // A connection already gone has nothing held.
+        runCatching {
             keys.release(client)
             for ((mask, b) in DesktopActivity.BUTTONS) if (buttons and mask != 0) client.button(b, false)
-            buttons = 0
-        }.start()
+        }
+        buttons = 0
     }
 
     private companion object {
@@ -328,7 +330,21 @@ class ExternalScreens(
 ) : Closeable {
     private val app = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
+    private val displays = app.getSystemService(android.hardware.display.DisplayManager::class.java)
     private val open = HashMap<Int, ExternalScreen>()
+    /** Android display id -> failed tries to show on it; forgotten when it goes. */
+    private val failures = HashMap<Int, Int>()
+    private val retry = Runnable { update() }
+    /** Displays [onRefused] was called for. */
+    private val refusedOnce = HashSet<Int>()
+
+    /**
+     * Called once per display when Android refuses the desktop's window on
+     * it: newer versions (17 on the S23) take a presentation only while the
+     * app has the top focus, which DeX takes when it starts on a new
+     * display. Set by what can take it back. On the main thread.
+     */
+    var onRefused: (() -> Unit)? = null
     private var allowed = !locked
     private var closed = false
 
@@ -344,6 +360,8 @@ class ExternalScreens(
     /** The machine was unlocked: its desktop may show on the displays. */
     fun unlocked() = main.post {
         allowed = true
+        // Shown again on the phone: displays given up on get new tries.
+        failures.clear()
         update()
     }
 
@@ -355,30 +373,49 @@ class ExternalScreens(
             if (gone) runCatching { screen.dismiss() }
             gone
         }
+        failures.keys.retainAll(wanted.values.map { it.displayId }.toSet())
+        refusedOnce.retainAll(wanted.values.map { it.displayId }.toSet())
+        var again = Long.MAX_VALUE
         for ((output, display) in wanted) {
             if (output in open) continue
+            val tries = failures[display.displayId] ?: 0
+            if (tries >= MAX_TRIES) continue
+            var made: ExternalScreen? = null
             val screen = runCatching {
-                // A window of the app's own on that display, without an activity
-                // (Android 11 and later).
-                val windowContext = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    app.createDisplayContext(display)
-                        .createWindowContext(TYPE_PRESENTATION, null)
-                } else {
-                    app
-                }
-                ExternalScreen(windowContext, display, id, output, monitors).also {
+                // Asked again each try: the window manager may know the display
+                // only later. Presentation makes the window context of its own
+                // (a window without an activity).
+                val current = displays.getDisplay(display.displayId) ?: throw IllegalStateException("display gone")
+                ExternalScreen(app, current, id, output, monitors).also {
+                    made = it
                     // Android closes it when its display goes.
                     it.setOnDismissListener { _ -> if (open[output] === it) open.remove(output) }
                     it.show()
                 }
-            }.onFailure { Log.w(TAG, "$id: cannot show on display ${display.displayId}", it) }.getOrNull()
-            if (screen != null) open[output] = screen
+            }.onFailure {
+                Log.w(TAG, "$id: cannot show on display ${display.displayId} (try ${tries + 1})", it)
+                made?.let { m -> runCatching { m.dismiss() } }
+                if (it is WindowManager.InvalidDisplayException && refusedOnce.add(display.displayId)) onRefused?.invoke()
+            }.getOrNull()
+            if (screen != null) {
+                open[output] = screen
+                if (tries > 0) Log.i(TAG, "$id: showing on display ${display.displayId} (try ${tries + 1})")
+                failures.remove(display.displayId)
+            } else {
+                // A dock or Miracast may announce a display before it takes
+                // windows: tried again a little later each time.
+                failures[display.displayId] = tries + 1
+                if (tries + 1 < MAX_TRIES) again = minOf(again, FIRST_RETRY_MS shl tries)
+            }
         }
+        main.removeCallbacks(retry)
+        if (again != Long.MAX_VALUE) main.postDelayed(retry, again)
     }
 
     override fun close() {
         main.post {
             closed = true
+            main.removeCallbacks(retry)
             monitors.displayListeners -= onDisplays
             open.values.forEach { runCatching { it.dismiss() } }
             open.clear()
@@ -387,7 +424,11 @@ class ExternalScreens(
 
     private companion object {
         const val TAG = "VirtolaExternal"
-        /** WindowManager.LayoutParams.TYPE_PRESENTATION, which the SDK hides; Presentation's own type. */
-        const val TYPE_PRESENTATION = 2037
+        /**
+         * Tries to show on a display: again after 0.5, 1, 2, 4, 8 and 16 s.
+         * A simulated display on the S23 took windows only at the fifth.
+         */
+        const val MAX_TRIES = 7
+        const val FIRST_RETRY_MS = 500L
     }
 }
