@@ -1,13 +1,15 @@
 package app.virtola
 
-import android.app.Activity
-import android.app.ActivityOptions
+import android.app.Presentation
 import android.content.Context
-import android.content.Intent
 import android.graphics.Rect
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import android.view.Display
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -17,21 +19,29 @@ import android.view.SurfaceView
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import java.io.Closeable
 
 /**
  * A machine's desktop on a display connected to the phone (HDMI, a USB-C
  * hub, Miracast): the part of the X screen the window manager gave that
- * display's output (see Monitors), full screen and unscaled where the
- * sizes allow. A mouse or keyboard used on that display controls the
- * machine; so does touch, on a touch monitor, as a mouse.
+ * display's output (see Monitors), drawn straight from the screen's
+ * hardware buffer. A Presentation, Android's window for second screens:
+ * it fills the display, above what the phone would show there (on Samsung
+ * phones DeX), so the display shows Cinnamon and nothing else. A mouse or
+ * keyboard used on that display controls the machine; so does touch, on a
+ * touch monitor, as a mouse.
  *
- * Started by DesktopActivity on each connected display (it unlocks locked
- * machines first); ends when its display goes or the machine stops.
+ * ExternalScreens opens and closes them.
  */
-class ExternalDesktopActivity : Activity(), SurfaceHolder.Callback {
-    private lateinit var machineId: String
-    private var output = 0
-    private var monitors: Monitors? = null
+class ExternalScreen(
+    context: Context,
+    display: Display,
+    private val machineId: String,
+    private val output: Int,
+    private val monitors: Monitors,
+) : Presentation(context, display), SurfaceHolder.Callback {
+    private val runner = Virtola.runner(context)
+    private val main = Handler(Looper.getMainLooper())
     private var xServer: XServer? = null
 
     @Volatile private var screen: HardwareScreen? = null
@@ -49,6 +59,8 @@ class ExternalDesktopActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var view: SurfaceView
     private val keys = KeyForwarder()
     private var buttons = 0
+    /** The renderer still draws into the surface; guarded by [lock]. */
+    private var surfaceInUse = false
 
     private val onScreen: (HardwareScreen) -> Unit = { s ->
         screen = s
@@ -60,92 +72,36 @@ class ExternalDesktopActivity : Activity(), SurfaceHolder.Callback {
         val r = layout[output] ?: Rect()
         if (r != src) {
             src = Rect(r)
-            runOnUiThread(::relayout)
+            main.post(::relayout)
         }
-    }
-
-    private val onDisplays: () -> Unit = {
-        if (monitors?.external?.get(output)?.displayId != display?.displayId) finish()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        machineId = intent.getStringExtra(EXTRA_MACHINE) ?: return finish()
-        output = intent.getIntExtra(EXTRA_OUTPUT, 0)
-        val runner = Virtola.runner(this)
-        val m = runner.monitors(machineId)
-        // Only on the display this output stands for.
-        if (m == null || m.external[output]?.displayId != display?.displayId) return finish()
-        monitors = m
-        shown["$machineId/$output"] = this
         xServer = runner.xServer(machineId)?.also { it.screenListeners += onScreen }
         screen = runner.screen(machineId)
-        m.layoutListeners += onLayout
-        m.displayListeners += onDisplays
-        onLayout(m.layout)
+        monitors.layoutListeners += onLayout
+        onLayout(monitors.layout)
 
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        view = SurfaceView(this).apply {
+        window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        view = SurfaceView(context).apply {
             isFocusable = true
             isFocusableInTouchMode = true
             // The X server draws its own cursor.
             pointerIcon = PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL)
-            holder.addCallback(this@ExternalDesktopActivity)
+            holder.addCallback(this@ExternalScreen)
             setOnTouchListener { _, e -> onPointer(e) }
             setOnGenericMotionListener { _, e -> onPointer(e) }
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> relayout() }
         }
         setContentView(view)
         view.requestFocus()
-        window.insetsController?.apply {
+        window?.insetsController?.apply {
             hide(WindowInsets.Type.systemBars())
             systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         }
     }
 
-    override fun onResume() {
-        super.onResume()
-        if (!fullscreenAsked) {
-            fullscreenAsked = true
-            view.post(::requestFullscreen)
-        }
-    }
-
-    private var fullscreenAsked = false
-
-    /**
-     * Connected displays may show apps in windows (a desktop of their own,
-     * as on Samsung phones): this one fills its display.
-     */
-    private fun requestFullscreen() {
-        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
-        requestFullscreenMode(
-            Activity.FULLSCREEN_MODE_REQUEST_ENTER,
-            object : android.os.OutcomeReceiver<Void, Throwable> {
-                override fun onResult(result: Void?) {
-                    Log.i(TAG, "Full screen on display output $output")
-                }
-                override fun onError(error: Throwable) {
-                    Log.i(TAG, "No full screen on display output $output: ${error.message}")
-                }
-            },
-        )
-    }
-
-    override fun onDestroy() {
-        shown.remove("$machineId/$output", this)
-        xServer?.screenListeners?.remove(onScreen)
-        monitors?.layoutListeners?.remove(onLayout)
-        monitors?.displayListeners?.remove(onDisplays)
-        running = false
-        synchronized(lock) { lock.notifyAll() }
-        renderThread?.join(SURFACE_RELEASE_MS)
-        x?.close()
-        x = null
-        super.onDestroy()
-    }
-
-    // Drawn while visible: on the connected display, that is while it is on.
     override fun onStart() {
         super.onStart()
         running = true
@@ -161,6 +117,11 @@ class ExternalDesktopActivity : Activity(), SurfaceHolder.Callback {
         running = false
         synchronized(lock) { lock.notifyAll() }
         releaseInput()
+        xServer?.screenListeners?.remove(onScreen)
+        monitors.layoutListeners.remove(onLayout)
+        renderThread?.join(SURFACE_RELEASE_MS)
+        x?.close()
+        x = null
         super.onStop()
     }
 
@@ -183,9 +144,6 @@ class ExternalDesktopActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
-    /** The renderer still draws into the surface; guarded by [lock]. */
-    private var surfaceInUse = false
-
     private fun markDirty() {
         dirty = true
         synchronized(lock) { lock.notifyAll() }
@@ -197,19 +155,18 @@ class ExternalDesktopActivity : Activity(), SurfaceHolder.Callback {
         val vw = view.width
         val vh = view.height
         val s = src
-        if (vw == 0 || vh == 0 || s.isEmpty) {
-            dst = Rect()
+        dst = if (vw == 0 || vh == 0 || s.isEmpty) {
+            Rect()
         } else {
             val scale = minOf(vw.toFloat() / s.width(), vh.toFloat() / s.height())
             val w = (s.width() * scale).toInt()
             val h = (s.height() * scale).toInt()
-            dst = Rect((vw - w) / 2, (vh - h) / 2, (vw - w) / 2 + w, (vh - h) / 2 + h)
+            Rect((vw - w) / 2, (vh - h) / 2, (vw - w) / 2 + w, (vh - h) / 2 + h)
         }
         markDirty()
     }
 
     private fun connect(): X11Client? {
-        val runner = Virtola.runner(this)
         val session = runner.session(machineId) ?: return null
         val socket = runner.xSocket(machineId, session)
         return runCatching {
@@ -217,7 +174,7 @@ class ExternalDesktopActivity : Activity(), SurfaceHolder.Callback {
                 onDamage = { left, top, w, h ->
                     if (Rect.intersects(src, Rect(left, top, left + w, top + h))) markDirty()
                 }
-                onClosed = { runOnUiThread { finish() } }
+                onClosed = { main.post(::dismiss) }
                 startEvents()
             }
         }.onFailure { Log.w(TAG, "X not ready", it) }.getOrNull()
@@ -226,11 +183,10 @@ class ExternalDesktopActivity : Activity(), SurfaceHolder.Callback {
     private fun render() {
         var gl: DesktopGl? = null
         var last = 0L
-        val runner = Virtola.runner(this)
         try {
             while (running) {
                 if (!runner.isRunning(machineId)) {
-                    runOnUiThread { finish() }
+                    main.post(::dismiss)
                     break
                 }
                 if (x == null) x = connect()
@@ -335,6 +291,7 @@ class ExternalDesktopActivity : Activity(), SurfaceHolder.Callback {
     override fun dispatchKeyEvent(e: KeyEvent): Boolean {
         // A mouse right click arrives as BACK; it is handled as a button.
         if (e.keyCode == KeyEvent.KEYCODE_BACK && e.isFromSource(InputDevice.SOURCE_MOUSE)) return true
+        // Back does not close the desktop here; it is a key of the machine's.
         if (e.keyCode in DesktopActivity.VOLUME_KEYS) return super.dispatchKeyEvent(e)
         val client = x ?: return true
         keys.forward(client, e)
@@ -350,50 +307,87 @@ class ExternalDesktopActivity : Activity(), SurfaceHolder.Callback {
         }.start()
     }
 
-    companion object {
-        private const val TAG = "VirtolaExternal"
-        private const val EXTRA_MACHINE = "machine"
-        private const val EXTRA_OUTPUT = "output"
-        private const val FRAME_MS = 16L
-        private const val SURFACE_RELEASE_MS = 1000L
+    private companion object {
+        const val TAG = "VirtolaExternal"
+        const val FRAME_MS = 16L
+        const val SURFACE_RELEASE_MS = 1000L
+    }
+}
 
-        /**
-         * Asks for a full screen window, where the display would give a
-         * floating one. Not public API (ActivityOptions.setLaunchWindowingMode,
-         * WINDOWING_MODE_FULLSCREEN): where Android refuses, the window has
-         * a full screen button of its own.
-         */
-        private fun fullscreenWindowing(options: ActivityOptions) {
-            runCatching {
-                ActivityOptions::class.java.getMethod("setLaunchWindowingMode", Int::class.javaPrimitiveType)
-                    .invoke(options, 1)
-            }.onFailure { Log.i(TAG, "No full screen windowing mode: $it") }
+/**
+ * The ExternalScreens of a running machine: one on each connected display,
+ * from when the machine is [shown] (right away, or once a locked machine
+ * was unlocked) until it stops. On the main thread.
+ */
+class ExternalScreens(
+    context: Context,
+    private val id: String,
+    private val monitors: Monitors,
+    /** A locked machine shows nothing before it is unlocked. */
+    locked: Boolean,
+) : Closeable {
+    private val app = context.applicationContext
+    private val main = Handler(Looper.getMainLooper())
+    private val open = HashMap<Int, ExternalScreen>()
+    private var allowed = !locked
+    private var closed = false
+
+    private val onDisplays: () -> Unit = { update() }
+
+    init {
+        main.post {
+            monitors.displayListeners += onDisplays
+            update()
         }
+    }
 
-        /** "<machine>/<output>" -> the activity showing it. */
-        private val shown = java.util.concurrent.ConcurrentHashMap<String, ExternalDesktopActivity>()
+    /** The machine was unlocked: its desktop may show on the displays. */
+    fun unlocked() = main.post {
+        allowed = true
+        update()
+    }
 
-        /**
-         * Shows machine [id]'s desktop on each connected display that does not
-         * show it yet. Only from a visible activity: Android does not let
-         * apps in the background open windows.
-         */
-        fun showAll(context: Context, id: String) {
-            val monitors = Virtola.runner(context).monitors(id) ?: return
-            for ((output, display) in monitors.external) {
-                if (shown["$id/$output"]?.display?.displayId == display.displayId) continue
-                val intent = Intent(context, ExternalDesktopActivity::class.java)
-                    .putExtra(EXTRA_MACHINE, id)
-                    .putExtra(EXTRA_OUTPUT, output)
-                    // A task of its own on each display.
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
-                val size = display.mode.let { Rect(0, 0, it.physicalWidth, it.physicalHeight) }
-                val options = ActivityOptions.makeBasic().setLaunchDisplayId(display.displayId)
-                    .setLaunchBounds(size)
-                fullscreenWindowing(options)
-                runCatching { context.startActivity(intent, options.toBundle()) }
-                    .onFailure { Log.w(TAG, "Cannot open the desktop on display ${display.displayId}", it) }
-            }
+    private fun update() {
+        if (closed) return
+        val wanted = if (allowed) monitors.external else emptyMap()
+        open.entries.removeAll { (output, screen) ->
+            val gone = wanted[output]?.displayId != screen.display.displayId
+            if (gone) runCatching { screen.dismiss() }
+            gone
         }
+        for ((output, display) in wanted) {
+            if (output in open) continue
+            val screen = runCatching {
+                // A window of the app's own on that display, without an activity
+                // (Android 11 and later).
+                val windowContext = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    app.createDisplayContext(display)
+                        .createWindowContext(TYPE_PRESENTATION, null)
+                } else {
+                    app
+                }
+                ExternalScreen(windowContext, display, id, output, monitors).also {
+                    // Android closes it when its display goes.
+                    it.setOnDismissListener { _ -> if (open[output] === it) open.remove(output) }
+                    it.show()
+                }
+            }.onFailure { Log.w(TAG, "$id: cannot show on display ${display.displayId}", it) }.getOrNull()
+            if (screen != null) open[output] = screen
+        }
+    }
+
+    override fun close() {
+        main.post {
+            closed = true
+            monitors.displayListeners -= onDisplays
+            open.values.forEach { runCatching { it.dismiss() } }
+            open.clear()
+        }
+    }
+
+    private companion object {
+        const val TAG = "VirtolaExternal"
+        /** WindowManager.LayoutParams.TYPE_PRESENTATION, which the SDK hides; Presentation's own type. */
+        const val TYPE_PRESENTATION = 2037
     }
 }

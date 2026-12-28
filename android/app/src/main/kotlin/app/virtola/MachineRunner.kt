@@ -37,6 +37,7 @@ class MachineRunner(
         val xServer: XServer?,
         /** The desktop's monitors; null with one fixed screen. */
         val monitors: Monitors?,
+        val externalScreens: ExternalScreens?,
         /** Locked machines leave no pictures of their screen behind. */
         val locked: Boolean,
         /** The machine's name, for the notification. */
@@ -113,6 +114,9 @@ class MachineRunner(
 
     /** The machine's monitors, if it can have several. */
     fun monitors(id: String): Monitors? = running[id]?.monitors
+
+    /** The machine's desktop on connected displays, if it can have several monitors. */
+    fun externalScreens(id: String): ExternalScreens? = running[id]?.externalScreens
 
     private fun capturePreview(id: String, s: Session): ByteArray? =
         screen(id)?.let { DesktopPreview.capture(it, machineDir(id)) }
@@ -198,6 +202,10 @@ class MachineRunner(
             val monitors = xServer?.takeIf { it.screen != null }?.let {
                 Monitors(context, id, xSocket(id, session), session.width, session.height).also { m -> opened += m }
             }
+            // The desktop on the connected displays, unlocked machines right away.
+            val externalScreens = monitors?.let {
+                ExternalScreens(context, id, it, locked || encrypted).also { s -> opened += s }
+            }
             val boot = MachineService.Boot(dri3 = xServer != null, gpu = hardware.part(GpuBridge.id).backend)
             val serviceEnv = services.fold(emptyMap<String, String>()) { env, service -> env + service.boot(boot) }
             val process = runtime.startProcess(
@@ -223,7 +231,7 @@ class MachineRunner(
             limits.report(limitsReport)
             hardware.publish()
             Running(
-                process, session, opened.toList(), xServer, monitors, locked || encrypted, machineName, limits, limitsReport,
+                process, session, opened.toList(), xServer, monitors, externalScreens, locked || encrypted, machineName, limits, limitsReport,
             ) to log
         } catch (e: Exception) {
             started?.let { p ->

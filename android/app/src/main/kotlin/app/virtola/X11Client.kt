@@ -189,6 +189,13 @@ class X11Client private constructor(
         fakeInput(MOTION, 0, x, y)
         movedAt = android.os.SystemClock.uptimeMillis()
     }
+    /** Moves the pointer by [dx], [dy] from where it is, across all monitors. */
+    fun moveBy(dx: Int, dy: Int) {
+        // XTEST: a motion with detail True is relative.
+        fakeInput(MOTION, 1, dx.coerceIn(-32768, 32767), dy.coerceIn(-32768, 32767))
+        movedAt = android.os.SystemClock.uptimeMillis()
+    }
+
     fun button(button: Int, down: Boolean) = fakeInput(if (down) BUTTON_PRESS else BUTTON_RELEASE, button)
     fun key(keycode: Int, down: Boolean) = fakeInput(if (down) KEY_PRESS else KEY_RELEASE, keycode)
 

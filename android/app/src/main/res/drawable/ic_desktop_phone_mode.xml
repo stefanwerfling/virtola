@@ -1,0 +1,12 @@
+<!-- The phone's role next to a connected display: a phone beside a monitor. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24"
+    android:tint="#FFFFFFFF">
+    <path
+        android:fillColor="@android:color/white"
+        android:fillType="evenOdd"
+        android:pathData="M9,3h14v12h-14z M11,5v8h10v-8z M14,15h4v2h2v1.5h-8v-1.5h2z M1,8h7v14h-7z M2.5,9.5v11h4v-11z" />
+</vector>

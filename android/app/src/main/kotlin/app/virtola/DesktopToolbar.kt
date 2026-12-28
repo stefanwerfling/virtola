@@ -28,6 +28,8 @@ class DesktopToolbar(
         val description: String,
         /** Whether the action is a switch that is currently on. */
         val isOn: () -> Boolean = { false },
+        /** Whether the action is offered right now. */
+        val isShown: () -> Boolean = { true },
         val run: () -> Unit,
     )
 
@@ -87,6 +89,7 @@ class DesktopToolbar(
     private fun openMenu() {
         for ((action, view) in actionViews) {
             view.background = if (action.isOn()) circle(Color.rgb(74, 128, 92)) else null
+            view.visibility = if (action.isShown()) View.VISIBLE else View.GONE
         }
         panel.visibility = View.VISIBLE
         button.alpha = 1f

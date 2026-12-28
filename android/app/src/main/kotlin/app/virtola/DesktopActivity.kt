@@ -63,11 +63,109 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     /** The phone's part of the X screen (output 0); the whole screen with one monitor. */
     @Volatile private var src = Rect()
     /** Displays came or went: the desktop goes onto new ones (on the UI thread). */
-    private val onDisplays: () -> Unit = { showExternal() }
+    private val onDisplays: () -> Unit = {
+        // Without a connected display, the phone is the monitor again.
+        if (monitors?.external.isNullOrEmpty() && phoneMode != PhoneMode.MONITOR) setPhoneMode(PhoneMode.MONITOR)
+        updateTouchpadNote()
+        showExternal()
+    }
 
-    /** The desktop on each connected display, while this shows it unlocked. */
+    // --- Phone modes (with connected displays) -------------------------------
+
+    /** What the phone's screen is while displays are connected. */
+    enum class PhoneMode { MONITOR, TOUCHPAD, DARK }
+
+    @Volatile private var phoneMode = PhoneMode.MONITOR
+    private lateinit var touchpad: Touchpad
+
+    private val touchpadPointer = object : Touchpad.Pointer {
+        override fun move(dx: Int, dy: Int) {
+            x?.moveBy(dx, dy)
+        }
+        override fun button(button: Int, down: Boolean) {
+            x?.button(button, down)
+        }
+    }
+
+    private fun choosePhoneMode() {
+        val modes = PhoneMode.values()
+        val labels = arrayOf(
+            "Monitor: part of the desktop",
+            "Touchpad and keyboard",
+            "Dark: desktop only on the connected display",
+        )
+        // The desktop's own theme is a bare one; the dialog looks like Android's.
+        android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Phone screen")
+            .setSingleChoiceItems(labels, modes.indexOf(phoneMode)) { dialog, which ->
+                dialog.dismiss()
+                setPhoneMode(modes[which])
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun setPhoneMode(wanted: PhoneMode) {
+        val m = monitors ?: return
+        val mode = if (m.external.isEmpty()) PhoneMode.MONITOR else wanted
+        val was = phoneMode
+        phoneMode = mode
+        m.phoneShown = mode == PhoneMode.MONITOR
+        touchpad.visibility = if (mode == PhoneMode.MONITOR) android.view.View.GONE else android.view.View.VISIBLE
+        touchpad.dark = mode == PhoneMode.DARK
+        toolbar.visibility = if (mode == PhoneMode.DARK) android.view.View.GONE else android.view.View.VISIBLE
+        if (mode == PhoneMode.DARK && keyboardShown) toggleKeyboard()
+        // Black at the lowest brightness: next to nothing on an OLED screen.
+        window.attributes = window.attributes.apply {
+            screenBrightness = if (mode == PhoneMode.DARK) 0f
+            else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        }
+        if (mode == PhoneMode.MONITOR) surface.releasePointerCapture() else surface.requestPointerCapture()
+        updateTouchpadNote()
+        if (was != mode) {
+            if (was == PhoneMode.MONITOR) releaseAllInput()
+            markDirty()
+        }
+    }
+
+    private fun updateTouchpadNote() {
+        val names = monitors?.external?.values?.joinToString(", ") { it.name }.orEmpty()
+        touchpad.note = if (names.isEmpty()) "" else "The desktop is on: $names"
+    }
+
+    /** A caught mouse (pointer capture): relative motion, buttons, wheel. */
+    private fun onCapturedPointer(e: MotionEvent): Boolean {
+        val client = x ?: return true
+        if (shielded) return true
+        if (e.actionMasked == MotionEvent.ACTION_SCROLL) {
+            val v = e.getAxisValue(MotionEvent.AXIS_VSCROLL)
+            val hs = e.getAxisValue(MotionEvent.AXIS_HSCROLL)
+            if (v != 0f) click(client, if (v > 0) 4 else 5)
+            if (hs != 0f) click(client, if (hs > 0) 7 else 6)
+            return true
+        }
+        val dx = e.getAxisValue(MotionEvent.AXIS_RELATIVE_X)
+        val dy = e.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)
+        if (dx != 0f || dy != 0f) client.moveBy(dx.roundToIntKeepSign(), dy.roundToIntKeepSign())
+        val state = e.buttonState
+        for ((mask, xButton) in BUTTONS) {
+            val was = buttons and mask != 0
+            val now = state and mask != 0
+            if (was != now) client.button(xButton, now)
+        }
+        buttons = state
+        return true
+    }
+
+    /** At least one pixel for any motion, so slow moves are not lost. */
+    private fun Float.roundToIntKeepSign(): Int {
+        val r = kotlin.math.round(this).toInt()
+        return if (r == 0 && this != 0f) (if (this > 0) 1 else -1) else r
+    }
+
+    /** Shown unlocked here: a locked machine's desktop may go onto connected displays too. */
     private fun showExternal() {
-        if (running && !shielded) ExternalDesktopActivity.showAll(this, machineId)
+        if (running && !shielded) Virtola.runner(this).externalScreens(machineId)?.unlocked()
     }
 
     private val onLayout: (Map<Int, Rect>) -> Unit = { layout ->
@@ -138,6 +236,11 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
             typingTarget = typing
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> relayout() }
         }
+        touchpad = Touchpad(this, touchpadPointer) { setPhoneMode(PhoneMode.TOUCHPAD) }
+            .apply { visibility = android.view.View.GONE }
+        // A mouse at the phone, caught while the phone is no monitor: it
+        // moves the pointer across all of them.
+        surface.setOnCapturedPointerListener { _, e -> onCapturedPointer(e) }
         extraKeys = ExtraKeysBar(this) { keysym -> x?.let { tapKeysym(it, keysym) } }
             .apply { visibility = android.view.View.GONE }
         toolbar = DesktopToolbar(
@@ -150,6 +253,12 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
                     toggleMoveMode()
                 },
                 DesktopToolbar.Action(R.drawable.ic_desktop_fit, "Fit to screen") { fitToScreen() },
+                DesktopToolbar.Action(
+                    R.drawable.ic_desktop_phone_mode,
+                    "Phone screen",
+                    { phoneMode != PhoneMode.MONITOR },
+                    { monitors?.external?.isNotEmpty() == true },
+                ) { choosePhoneMode() },
                 DesktopToolbar.Action(R.drawable.ic_desktop_machines, "Machines") { showMachines() },
             ),
         )
@@ -168,12 +277,15 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         }
         val root = android.widget.FrameLayout(this).apply {
             addView(surface, matchParent())
+            addView(touchpad, matchParent())
             addView(toolbar, matchParent())
             addView(extraKeys, bottomBar())
             addView(shield, matchParent())
         }
         setContentView(root)
         watchKeyboard(root)
+        // The phone stayed off the desktop since the last time: it still is.
+        if (monitors?.phoneShown == false) setPhoneMode(PhoneMode.TOUCHPAD)
         if (locked && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
             // No picture of the desktop in the recent apps screen.
             setRecentsScreenshotEnabled(false)
@@ -502,7 +614,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
                 synchronized(lock) {
                     val release = holder == null && surfaceInUse
                     // Without DAMAGE events this falls back to ~10 fps polling.
-                    if (!release && running && (holder == null || !dirty)) {
+                    if (!release && running && (holder == null || !dirty || phoneMode != PhoneMode.MONITOR)) {
                         lock.wait(if (client.reportsDamage) 1000 else 100)
                     }
                 }
@@ -515,6 +627,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
                 }
                 // Nothing changed: drawing the same picture again only costs battery.
                 if (!dirty && client.reportsDamage) continue
+                // The touchpad covers the phone: nothing of the desktop to draw.
+                if (phoneMode != PhoneMode.MONITOR) continue
 
                 // Cap at ~60 fps; damage arriving meanwhile is picked up next frame.
                 val wait = 16 - (System.currentTimeMillis() - lastFrame)
