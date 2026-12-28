@@ -39,10 +39,10 @@ class MachineListPage extends StatelessWidget {
           builder: (context, _) {
             final machines = controller.machines;
             final actions = [
-              IconButton(
-                tooltip: 'Import machine',
+              TextButton.icon(
                 onPressed: () => _actions.importMachine(context),
-                icon: const Icon(Icons.file_open_outlined),
+                icon: const Icon(Icons.download_outlined),
+                label: const Text('Import'),
               ),
               const SizedBox(width: 8),
             ];
@@ -194,7 +194,7 @@ class _EmptyState extends StatelessWidget {
               const SizedBox(height: 24),
               OutlinedButton.icon(
                 onPressed: onImport,
-                icon: const Icon(Icons.file_open_outlined),
+                icon: const Icon(Icons.download_outlined),
                 label: const Text('Import a machine'),
               ),
             ],

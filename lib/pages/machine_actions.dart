@@ -3,7 +3,9 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../models/machine.dart';
+import '../services/host_platform.dart';
 import '../services/machine_controller.dart';
+import '../widgets/machine_widgets.dart';
 import 'machine_edit_page.dart';
 
 /// What the user can do with machines, with the questions and checks that
@@ -240,10 +242,25 @@ class MachineActions {
     if (error != null) messenger.showSnackBar(SnackBar(content: Text(error)));
   }
 
+  /// Asks for an exported machine, shows what is in it, and imports it if
+  /// the user agrees.
   Future<void> importMachine(BuildContext context) async {
     final messenger = ScaffoldMessenger.of(context);
-    final error = await controller.importMachine();
-    if (error != null) messenger.showSnackBar(SnackBar(content: Text(error)));
+    final (:preview, :error) = await controller.pickImport();
+    if (error != null) {
+      messenger.showSnackBar(SnackBar(content: Text(error)));
+      return;
+    }
+    if (preview == null || !context.mounted) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (_) => ImportDialog(preview: preview, host: controller.hostInfo),
+    );
+    if (ok != true) return;
+    final failed = await controller.importMachine(preview);
+    if (failed != null) {
+      messenger.showSnackBar(SnackBar(content: Text(failed)));
+    }
   }
 
   /// Sets a new password for an encrypted home, and fingerprint / screen
@@ -583,4 +600,152 @@ class _NewPasswordDialogState extends State<_NewPasswordDialog> {
       ),
     ],
   );
+}
+
+/// What an exported machine holds, shown before it is imported.
+class ImportDialog extends StatelessWidget {
+  const ImportDialog({super.key, required this.preview, required this.host});
+
+  final ImportPreview preview;
+  final HostInfo host;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final m = preview.machine;
+    final file = preview.file;
+    final size = file.sizeBytes;
+    final free = file.freeBytes;
+    final warnings = [
+      if (m.cpuCores > host.cpuCores)
+        'Set to ${m.cpuCores} cores; this phone has ${host.cpuCores}.',
+      if (m.ramMb > host.totalRamMb)
+        'Set to ${gb(m.ramMb)} GB of memory; this phone has '
+            '${gb(host.totalRamMb)} GB.',
+      if (size != null && free != null && free < size)
+        'Not enough free space: the machine needs more than the '
+            '${_bytes(size)} of the file.',
+    ];
+    return AlertDialog(
+      scrollable: true,
+      icon: const Icon(Icons.download_outlined),
+      title: Text('Import "${m.name}"?'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _row(
+            context,
+            Icons.insert_drive_file_outlined,
+            'File',
+            [
+              file.fileName ?? 'Unknown name',
+              if (size != null) _bytes(size),
+            ].join(' · '),
+          ),
+          _row(context, Icons.memory_outlined, 'Machine', machineSpecs(m)),
+          _row(
+            context,
+            Icons.event_outlined,
+            'Created',
+            MaterialLocalizations.of(context).formatShortDate(m.createdAt),
+          ),
+          if (free != null)
+            _row(
+              context,
+              Icons.sd_storage_outlined,
+              'Free on this phone',
+              _bytes(free),
+            ),
+          if (preview.renamedFrom != null)
+            _row(
+              context,
+              Icons.drive_file_rename_outline,
+              'Name',
+              'A machine named "${preview.renamedFrom}" exists already, so '
+                  'this one is added as "${m.name}".',
+            ),
+          if (m.encrypted)
+            _row(
+              context,
+              Icons.enhanced_encryption_outlined,
+              'Encrypted',
+              'The home folders open only with their password.',
+            ),
+          if (m.locked)
+            _row(
+              context,
+              Icons.fingerprint,
+              'Locked',
+              'Asks for fingerprint, face or the screen lock before use.',
+            ),
+          for (final w in warnings)
+            _row(
+              context,
+              Icons.warning_amber_rounded,
+              null,
+              w,
+              color: theme.colorScheme.error,
+            ),
+          const SizedBox(height: 8),
+          Text(
+            'The machine is added as a new one and unpacked from the file. '
+            'The file stays as it is.',
+            style: theme.textTheme.bodySmall,
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context, false),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(context, true),
+          child: const Text('Import'),
+        ),
+      ],
+    );
+  }
+
+  Widget _row(
+    BuildContext context,
+    IconData icon,
+    String? label,
+    String text, {
+    Color? color,
+  }) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(icon, size: 20, color: color ?? theme.colorScheme.primary),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (label != null)
+                  Text(label, style: theme.textTheme.labelMedium),
+                Text(
+                  text,
+                  style: theme.textTheme.bodyMedium?.copyWith(color: color),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// "1.2 GB", "340 MB", "12 KB"
+String _bytes(int bytes) {
+  const kb = 1024, mb = 1024 * kb, gb = 1024 * mb;
+  if (bytes >= gb) return '${(bytes / gb).toStringAsFixed(1)} GB';
+  if (bytes >= mb) return '${(bytes / mb).round()} MB';
+  return '${(bytes / kb).ceil()} KB';
 }

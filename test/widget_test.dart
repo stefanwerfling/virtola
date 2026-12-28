@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:virtola/main.dart';
+import 'package:virtola/pages/machine_actions.dart';
 import 'package:virtola/widgets/machine_widgets.dart';
 import 'package:virtola/models/machine.dart';
 import 'package:virtola/services/host_platform.dart';
@@ -159,7 +160,13 @@ void main() {
 
     setUp(() async {
       host = _FakeHost()
-        ..picked = (uri: 'content://file', config: exported.toJson());
+        ..picked = PickedImport(
+          uri: 'content://file',
+          config: exported.toJson(),
+          fileName: 'Mint.virtola.tar.gz',
+          sizeBytes: 3 << 30,
+          freeBytes: 2 << 30,
+        );
       controller = MachineController(
         repository: _MemoryRepository(),
         host: host,
@@ -172,7 +179,13 @@ void main() {
     test('adds the machine under a new id once unpacked', () async {
       final notices = <String>[];
       controller.notices.listen(notices.add);
-      expect(await controller.importMachine(), isNull);
+      final (:preview, :error) = await controller.pickImport();
+      expect(error, isNull);
+      // Nothing is added before the user agrees.
+      expect(controller.machines, hasLength(1));
+      expect(host.importCalls, isEmpty);
+      expect(preview!.renamedFrom, 'Mint');
+      expect(await controller.importMachine(preview), isNull);
       final m = controller.machines.last;
       expect(m.id, isNot(exported.id));
       expect(m.name, 'Mint (imported)');
@@ -191,7 +204,7 @@ void main() {
     test('drops the machine when unpacking fails', () async {
       final notices = <String>[];
       controller.notices.listen(notices.add);
-      await controller.importMachine();
+      await controller.importMachine((await controller.pickImport()).preview!);
       final id = controller.machines.last.id;
       host.events.add((
         id,
@@ -200,6 +213,31 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       expect(controller.machines.map((m) => m.id), [exported.id]);
       expect(notices, ['Import of "Mint (imported)" failed: damaged']);
+    });
+
+    testWidgets('shows what is in the file before importing', (tester) async {
+      final (:preview, error: _) = await controller.pickImport();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ImportDialog(
+              preview: preview!,
+              host: const HostInfo(
+                cpuCores: 8,
+                totalRamMb: 2048,
+                freeStorageGb: 2,
+                abi: 'arm64-v8a',
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(find.text('Import "Mint (imported)"?'), findsOneWidget);
+      expect(find.text('Mint.virtola.tar.gz · 3.0 GB'), findsOneWidget);
+      expect(find.textContaining('exists already'), findsOneWidget);
+      expect(find.textContaining('this phone has 2.0 GB'), findsOneWidget);
+      expect(find.textContaining('Not enough free space'), findsOneWidget);
+      expect(find.textContaining('cores; this phone'), findsNothing);
     });
   });
 
@@ -581,12 +619,11 @@ class _FakeHost extends HostPlatform {
   @override
   Future<void> deleteFiles(Machine machine) async {}
 
-  ({String uri, Map<String, Object?> config})? picked;
+  PickedImport? picked;
   final importCalls = <(String, String)>[];
 
   @override
-  Future<({String uri, Map<String, Object?> config})?> pickImport() async =>
-      picked;
+  Future<PickedImport?> pickImport() async => picked;
 
   @override
   Future<void> importMachine(String id, String uri) async =>

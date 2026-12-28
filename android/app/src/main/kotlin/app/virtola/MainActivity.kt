@@ -147,9 +147,19 @@ class MainActivity : FlutterActivity() {
                     pickDocument(intent) { uri ->
                         if (uri == null) return@pickDocument result.success(null)
                         Thread {
-                            val r = runCatching { MachineArchive.readConfig(this, uri) }
+                            val r = runCatching {
+                                val config = MachineArchive.readConfig(this, uri)
+                                val (name, size) = documentInfo(uri)
+                                mapOf(
+                                    "uri" to uri.toString(),
+                                    "config" to config.toString(),
+                                    "fileName" to name,
+                                    "size" to size,
+                                    "freeBytes" to StatFs(filesDir.absolutePath).availableBytes,
+                                )
+                            }
                             main.post {
-                                r.onSuccess { result.success(mapOf("uri" to uri.toString(), "config" to it.toString())) }
+                                r.onSuccess { result.success(it) }
                                     .onFailure { result.error("FAILED", it.message, null) }
                             }
                         }.start()
@@ -451,6 +461,19 @@ class MainActivity : FlutterActivity() {
         r.output.lines().takeLast(200).forEach { Log.i(SELFTEST_TAG, it) }
         Log.i(SELFTEST_TAG, "done")
     }.start()
+
+    /** A picked document's display name and size, where the provider tells them. */
+    private fun documentInfo(uri: android.net.Uri): Pair<String?, Long?> =
+        contentResolver.query(
+            uri,
+            arrayOf(android.provider.OpenableColumns.DISPLAY_NAME, android.provider.OpenableColumns.SIZE),
+            null,
+            null,
+            null,
+        )?.use {
+            if (!it.moveToFirst()) return@use null
+            (if (it.isNull(0)) null else it.getString(0)) to (if (it.isNull(1)) null else it.getLong(1))
+        } ?: (null to null)
 
     private fun hostInfo(): Map<String, Any> {
         val mem = ActivityManager.MemoryInfo()

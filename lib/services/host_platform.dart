@@ -27,6 +27,29 @@ class HostInfo {
   );
 }
 
+/// An exported machine the user picked, before it is unpacked.
+class PickedImport {
+  const PickedImport({
+    required this.uri,
+    required this.config,
+    this.fileName,
+    this.sizeBytes,
+    this.freeBytes,
+  });
+
+  final String uri;
+
+  /// The machine's settings as saved in the file.
+  final Map<String, Object?> config;
+
+  /// The file's name and size, where the file's app tells them.
+  final String? fileName;
+  final int? sizeBytes;
+
+  /// Free space on the phone when the file was picked.
+  final int? freeBytes;
+}
+
 enum InstallPhase {
   queued,
   downloading,
@@ -179,13 +202,16 @@ class HostPlatform {
       false;
 
   /// Asks for an exported machine; its file and settings, or null.
-  Future<({String uri, Map<String, Object?> config})?> pickImport() async {
+  Future<PickedImport?> pickImport() async {
     final m = await _channel.invokeMapMethod<String, Object?>('pickImport');
     if (m == null) return null;
-    return (
+    return PickedImport(
       uri: m['uri'] as String,
       config: (jsonDecode(m['config'] as String) as Map)
           .cast<String, Object?>(),
+      fileName: m['fileName'] as String?,
+      sizeBytes: (m['size'] as num?)?.toInt(),
+      freeBytes: (m['freeBytes'] as num?)?.toInt(),
     );
   }
 

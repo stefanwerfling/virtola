@@ -10,6 +10,24 @@ import 'host_platform.dart';
 import 'machine_repository.dart';
 
 /// Holds the machine list and runtime status, observable by the UI.
+/// An exported machine picked for import, with the settings it will get.
+class ImportPreview {
+  const ImportPreview({
+    required this.file,
+    required this.machine,
+    this.renamedFrom,
+  });
+
+  final PickedImport file;
+
+  /// The machine as it will be added: a new id, and a new name if its own
+  /// is taken.
+  final Machine machine;
+
+  /// The name in the file, when the machine is added under another one.
+  final String? renamedFrom;
+}
+
 class MachineController extends ChangeNotifier {
   MachineController({required this._repository, required this._host});
 
@@ -265,20 +283,43 @@ class MachineController extends ChangeNotifier {
     }
   }
 
-  /// Asks for an exported machine and adds it. Returns an error message or
-  /// null.
-  Future<String?> importMachine() async {
+  /// Asks for an exported machine and reads its settings without unpacking
+  /// it. Returns what to show before importing, or an error message, or
+  /// neither if the user picked no file.
+  Future<({ImportPreview? preview, String? error})> pickImport() async {
     try {
       final picked = await _host.pickImport();
-      if (picked == null) return null;
+      if (picked == null) return (preview: null, error: null);
       if (picked.config['backend'] != MachineBackend.container.name) {
-        return 'Only container machines can be imported.';
+        return (
+          preview: null,
+          error: 'Only container machines can be imported.',
+        );
       }
-      final json = {...picked.config, 'id': newId()};
-      var machine = Machine.fromJson(json);
-      if (_machines.any((m) => m.name == machine.name)) {
-        machine = machine.copyWith(name: '${machine.name} (imported)');
-      }
+      final exported = Machine.fromJson({...picked.config, 'id': newId()});
+      final taken = _machines.any((m) => m.name == exported.name);
+      return (
+        preview: ImportPreview(
+          file: picked,
+          machine: taken
+              ? exported.copyWith(name: '${exported.name} (imported)')
+              : exported,
+          renamedFrom: taken ? exported.name : null,
+        ),
+        error: null,
+      );
+    } on PlatformException catch (e) {
+      return (preview: null, error: e.message ?? e.code);
+    } on FormatException {
+      return (preview: null, error: 'The file is damaged.');
+    }
+  }
+
+  /// Adds the machine of [preview] and unpacks it. Returns an error message
+  /// or null.
+  Future<String?> importMachine(ImportPreview preview) async {
+    final machine = preview.machine;
+    try {
       _machines.add(machine);
       await _repository.saveAll(_machines);
       _importing.add(machine.id);
@@ -287,12 +328,16 @@ class MachineController extends ChangeNotifier {
         fraction: 0,
       );
       notifyListeners();
-      await _host.importMachine(machine.id, picked.uri);
+      await _host.importMachine(machine.id, preview.file.uri);
       return null;
     } on PlatformException catch (e) {
+      // Nothing was unpacked: drop the machine again.
+      _importing.remove(machine.id);
+      _install.remove(machine.id);
+      _machines.removeWhere((m) => m.id == machine.id);
+      unawaited(_repository.saveAll(_machines));
+      notifyListeners();
       return e.message ?? e.code;
-    } on FormatException {
-      return 'The file is damaged.';
     }
   }
 
