@@ -71,7 +71,8 @@ class MachineServiceContext(
 object MachineServices {
     val types: List<MachineServiceType> = listOf(
         BatteryBridge, NetworkBridge, SerialBridge, GpuBridge,
-        FileTransfer, NotificationBridge, LocationBridge, CameraBridge, VideoBridge, UsbBridge, AudioBridge,
+        FileTransfer, NotificationBridge, LocationBridge, BluetoothBridge, CameraBridge, VideoBridge, UsbBridge,
+        AudioBridge,
     )
 
     /**

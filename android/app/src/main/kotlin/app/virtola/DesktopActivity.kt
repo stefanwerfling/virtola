@@ -415,13 +415,18 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         runCatching { clipboard.setPrimaryClip(ClipData.newPlainText("Linux", text)) }
     }
 
-    // --- Microphone, camera, location ---------------------------------------
+    // --- Microphone, camera, location, Bluetooth ----------------------------
 
     /** Asked for when a program in the machine first uses the device. */
     private fun askFor(permission: String) = runOnUiThread {
         if (isFinishing) return@runOnUiThread
         // Location: both, so that Android lets the user pick exact or approximate.
-        val asked = if (permission == LocationBridge.permission) LocationBridge.permissions else arrayOf(permission)
+        // Bluetooth: "Nearby devices", connect and scan together.
+        val asked = when {
+            permission == LocationBridge.permission -> LocationBridge.permissions
+            BluetoothBridge.asks(permission) -> BluetoothBridge.permissions
+            else -> arrayOf(permission)
+        }
         requestPermissions(asked, REQUEST_DEVICE)
     }
 

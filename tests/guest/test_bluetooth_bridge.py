@@ -1,0 +1,316 @@
+"""bluetooth-bridge.py: BlueZ's interface, with the phone's Bluetooth."""
+
+import json
+import os
+import unittest
+
+from harness import Gio, GLib, ScriptTest, owner, settle, spin
+
+NAME = "org.bluez"
+ADAPTER = "/org/bluez/hci0"
+HEADSET = "AA:BB:CC:DD:EE:01"
+HEADSET_PATH = ADAPTER + "/dev_AA_BB_CC_DD_EE_01"
+SENSOR = "C0:FF:EE:00:00:02"
+SENSOR_PATH = ADAPTER + "/dev_C0_FF_EE_00_00_02"
+
+PHONE = {"ev": "adapter", "present": True, "powered": True, "name": "Galaxy S23",
+         "address": "02:00:00:00:00:00", "discovering": False, "discoverable": False, "allowed": True}
+
+
+class Program:
+    """A BlueZ client, as Blueman or bluetoothctl uses it."""
+
+    def __init__(self, bus):
+        self.connection = bus.connect()
+        self.added, self.removed, self.changes = [], [], []
+        self.connection.signal_subscribe(
+            NAME, "org.freedesktop.DBus.ObjectManager", None, "/", None, Gio.DBusSignalFlags.NONE,
+            lambda c, s, p, i, signal, params: (self.added if signal == "InterfacesAdded" else self.removed)
+            .append(params.unpack()[0]))
+        self.connection.signal_subscribe(
+            NAME, "org.freedesktop.DBus.Properties", "PropertiesChanged", None, None, Gio.DBusSignalFlags.NONE,
+            lambda c, s, path, i, signal, params: self.changes.append((path, params.unpack()[1])))
+
+    def call(self, path, interface, method, args=None, reply=None):
+        result = []
+        self.connection.call(NAME, path, interface, method, args, None, Gio.DBusCallFlags.NONE, 10000, None,
+                             lambda c, r: result.append(r))
+        spin(lambda: result, 10)
+        return self.connection.call_finish(result[0]).unpack()
+
+    def call_later(self, path, interface, method, args=None):
+        """Starts a call; the returned function waits for its answer."""
+        result = []
+        self.connection.call(NAME, path, interface, method, args, None, Gio.DBusCallFlags.NONE, 10000, None,
+                             lambda c, r: result.append(r))
+
+        def finish():
+            spin(lambda: result, 10)
+            return self.connection.call_finish(result[0]).unpack()
+        return finish
+
+    def objects(self):
+        return self.call("/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects")[0]
+
+    def get(self, path, interface, prop):
+        return self.call(path, "org.freedesktop.DBus.Properties", "Get", GLib.Variant("(ss)", (interface, prop)))[0]
+
+    def set(self, path, interface, prop, value):
+        self.call(path, "org.freedesktop.DBus.Properties", "Set", GLib.Variant("(ssv)", (interface, prop, value)))
+
+
+class BluetoothBridge(ScriptTest):
+    def setUp(self):
+        super().setUp()
+        self.state = os.path.join(self.tmp.name, "bluetooth.json")
+        self.virtola = self.app("bluetooth.sock")
+        self.launch()
+        self.program = Program(self.bus)
+
+    def launch(self):
+        self.script = self.start("bluetooth-bridge.py", env={
+            "DBUS_SYSTEM_BUS_ADDRESS": self.bus.address, "VIRTOLA_BLUETOOTH_SOCKET": self.virtola.path,
+            "VIRTOLA_BLUETOOTH_STATE": self.state, "VIRTOLA_BLUETOOTH_TEMPORARY": "1",
+            "VIRTOLA_BLUETOOTH_RETRY": "1"})
+        watcher = self.bus.connect()
+        spin(lambda: owner(watcher, NAME))
+        self.virtola.wait("hello")
+
+    def phone(self, **changes):
+        self.virtola.send(dict(PHONE, **changes))
+
+    def with_adapter(self):
+        self.phone()
+        spin(lambda: ADAPTER in self.program.objects())
+
+    def headset(self, **changes):
+        device = {"ev": "device", "address": HEADSET, "name": "Headset", "class": 0x240404, "type": "classic",
+                  "bonded": True, "connected": False, "uuids": ["0000110b-0000-1000-8000-00805f9b34fb"]}
+        device.update(changes)
+        self.virtola.send(device)
+
+    def found_headset(self):
+        """An unpaired headset, found by a search."""
+        self.program.call(ADAPTER, "org.bluez.Adapter1", "StartDiscovery")
+        self.virtola.wait("discovery", on=True)
+        self.headset(bonded=False)
+        spin(lambda: HEADSET_PATH in self.program.objects())
+
+    def reply(self, request, **fields):
+        self.virtola.send(dict({"ev": "reply", "id": request["id"]}, **fields))
+
+    def test_no_adapter_until_the_phone_says(self):
+        objects = self.program.objects()
+        self.assertIn("/org/bluez", objects)
+        self.assertIn("org.bluez.AgentManager1", objects["/org/bluez"])
+        self.assertNotIn(ADAPTER, objects)
+        self.with_adapter()
+        adapter = self.program.objects()[ADAPTER]["org.bluez.Adapter1"]
+        self.assertEqual((adapter["Name"], adapter["Alias"], adapter["Powered"]), ("Galaxy S23", "Galaxy S23", True))
+        self.assertIn(ADAPTER, self.program.added)
+
+    def test_phone_without_bluetooth(self):
+        self.phone(present=False)
+        settle(0.3)
+        self.assertNotIn(ADAPTER, self.program.objects())
+
+    def test_paired_device(self):
+        self.with_adapter()
+        self.headset()
+        spin(lambda: HEADSET_PATH in self.program.objects())
+        device = self.program.objects()[HEADSET_PATH]["org.bluez.Device1"]
+        self.assertEqual(device["Address"], HEADSET)
+        self.assertEqual(device["Alias"], "Headset")
+        self.assertEqual(device["Icon"], "audio-headset")
+        self.assertTrue(device["Paired"])
+        self.assertFalse(device["Connected"])
+        self.assertEqual(device["Adapter"], ADAPTER)
+        self.assertNotIn("RSSI", device)
+        # Changes come as PropertiesChanged.
+        self.headset(connected=True)
+        spin(lambda: (HEADSET_PATH, {"Connected": True, "ServicesResolved": True}) in self.program.changes)
+
+    def test_discovery_while_anyone_wants_it(self):
+        self.with_adapter()
+        self.program.call(ADAPTER, "org.bluez.Adapter1", "StartDiscovery")
+        self.virtola.wait("discovery", on=True)
+        other = Program(self.bus)
+        other.call(ADAPTER, "org.bluez.Adapter1", "StartDiscovery")
+        with self.assertRaises(GLib.Error) as twice:
+            other.call(ADAPTER, "org.bluez.Adapter1", "StartDiscovery")
+        self.assertIn("InProgress", twice.exception.message)
+        self.program.call(ADAPTER, "org.bluez.Adapter1", "StopDiscovery")
+        self.assertTrue(self.virtola.wait("discovery")["on"])
+        # A program that leaves the bus stops its discovery.
+        other.connection.close_sync(None)
+        self.virtola.wait("discovery", on=False)
+
+    def test_found_devices_go_after_discovery(self):
+        self.with_adapter()
+        self.program.call(ADAPTER, "org.bluez.Adapter1", "StartDiscovery")
+        self.virtola.send({"ev": "device", "address": SENSOR, "name": "Sensor", "type": "le", "bonded": False,
+                           "rssi": -70, "appearance": 0x03c2})
+        self.headset()
+        spin(lambda: SENSOR_PATH in self.program.objects())
+        sensor = self.program.objects()[SENSOR_PATH]["org.bluez.Device1"]
+        self.assertEqual((sensor["RSSI"], sensor["Icon"], sensor["Paired"]), (-70, "input-mouse", False))
+        settle(1.5)
+        self.assertIn(SENSOR_PATH, self.program.objects())
+        self.program.call(ADAPTER, "org.bluez.Adapter1", "StopDiscovery")
+        spin(lambda: SENSOR_PATH in self.program.removed, 4)
+        self.assertIn(HEADSET_PATH, self.program.objects())
+
+    def test_discovery_needs_power(self):
+        self.phone(powered=False)
+        spin(lambda: ADAPTER in self.program.objects())
+        with self.assertRaises(GLib.Error) as error:
+            self.program.call(ADAPTER, "org.bluez.Adapter1", "StartDiscovery")
+        self.assertIn("NotReady", error.exception.message)
+
+    def test_pair(self):
+        self.with_adapter()
+        self.found_headset()
+        done = self.program.call_later(HEADSET_PATH, "org.bluez.Device1", "Pair")
+        request = self.virtola.wait("pair", address=HEADSET)
+        # Pairing twice at once is refused.
+        with self.assertRaises(GLib.Error) as twice:
+            self.program.call(HEADSET_PATH, "org.bluez.Device1", "Pair")
+        self.assertIn("InProgress", twice.exception.message)
+        self.headset(bonded=True)
+        self.reply(request)
+        done()
+        self.assertTrue(self.program.get(HEADSET_PATH, "org.bluez.Device1", "Paired"))
+        with self.assertRaises(GLib.Error) as again:
+            self.program.call(HEADSET_PATH, "org.bluez.Device1", "Pair")
+        self.assertIn("AlreadyExists", again.exception.message)
+
+    def test_pairing_refused_on_the_phone(self):
+        self.with_adapter()
+        self.found_headset()
+        done = self.program.call_later(HEADSET_PATH, "org.bluez.Device1", "Pair")
+        self.reply(self.virtola.wait("pair"), error="org.bluez.Error.AuthenticationFailed",
+                   message="Authentication Failed")
+        with self.assertRaises(GLib.Error) as error:
+            done()
+        self.assertIn("org.bluez.Error.AuthenticationFailed", error.exception.message)
+        # It may be tried again.
+        self.program.call_later(HEADSET_PATH, "org.bluez.Device1", "Pair")
+        self.virtola.wait("pair")
+
+    def test_connect_answers_as_the_phone_does(self):
+        self.with_adapter()
+        self.headset()
+        spin(lambda: HEADSET_PATH in self.program.objects())
+        done = self.program.call_later(HEADSET_PATH, "org.bluez.Device1", "Connect")
+        self.reply(self.virtola.wait("connect", address=HEADSET), error="org.bluez.Error.NotSupported",
+                   message="Connect it in the phone's Bluetooth settings")
+        with self.assertRaises(GLib.Error) as error:
+            done()
+        self.assertIn("phone's Bluetooth settings", error.exception.message)
+
+    def test_remove_paired_device(self):
+        self.with_adapter()
+        self.headset()
+        spin(lambda: HEADSET_PATH in self.program.objects())
+        self.program.set(HEADSET_PATH, "org.bluez.Device1", "Trusted", GLib.Variant("b", True))
+        done = self.program.call_later(ADAPTER, "org.bluez.Adapter1", "RemoveDevice",
+                                       GLib.Variant("(o)", (HEADSET_PATH,)))
+        self.reply(self.virtola.wait("remove", address=HEADSET))
+        done()
+        self.assertIn(HEADSET_PATH, self.program.removed)
+        self.assertNotIn(HEADSET_PATH, self.program.objects())
+        with open(self.state) as f:
+            self.assertNotIn(HEADSET, json.load(f)["devices"])
+        # The phone's word that it is no longer paired does not bring it back.
+        self.headset(bonded=False)
+        settle(0.3)
+        self.assertNotIn(HEADSET_PATH, self.program.objects())
+
+    def test_machine_settings_are_kept(self):
+        self.with_adapter()
+        self.headset()
+        spin(lambda: HEADSET_PATH in self.program.objects())
+        self.program.set(HEADSET_PATH, "org.bluez.Device1", "Trusted", GLib.Variant("b", True))
+        self.program.set(HEADSET_PATH, "org.bluez.Device1", "Alias", GLib.Variant("s", "My headset"))
+        self.program.set(ADAPTER, "org.bluez.Adapter1", "Alias", GLib.Variant("s", "Mint on the phone"))
+        # Restarted (as D-Bus does when it is asked again).
+        self.script.terminate()
+        self.script.wait(5)
+        self.virtola.close()
+        self.virtola = self.app("bluetooth2.sock")
+        self.launch()
+        self.with_adapter()
+        self.headset()
+        spin(lambda: HEADSET_PATH in self.program.objects())
+        device = self.program.objects()[HEADSET_PATH]["org.bluez.Device1"]
+        self.assertEqual((device["Trusted"], device["Alias"]), (True, "My headset"))
+        self.assertEqual(self.program.get(ADAPTER, "org.bluez.Adapter1", "Alias"), "Mint on the phone")
+
+    def test_blocked_device_is_not_paired(self):
+        self.with_adapter()
+        self.found_headset()
+        self.program.set(HEADSET_PATH, "org.bluez.Device1", "Blocked", GLib.Variant("b", True))
+        with self.assertRaises(GLib.Error):
+            self.program.call(HEADSET_PATH, "org.bluez.Device1", "Pair")
+
+    def test_power_and_visibility_are_asked_of_the_phone(self):
+        self.with_adapter()
+        self.program.set(ADAPTER, "org.bluez.Adapter1", "Discoverable", GLib.Variant("b", True))
+        request = self.virtola.wait("discoverable", on=True)
+        self.assertEqual(request["seconds"], 180)
+        # It changes once the phone says so.
+        self.assertFalse(self.program.get(ADAPTER, "org.bluez.Adapter1", "Discoverable"))
+        self.phone(discoverable=True)
+        spin(lambda: (ADAPTER, {"Discoverable": True}) in self.program.changes)
+        self.program.set(ADAPTER, "org.bluez.Adapter1", "Powered", GLib.Variant("b", False))
+        self.virtola.wait("power", on=False)
+
+    def test_agents_and_profiles(self):
+        manager = "/org/bluez"
+        self.program.call(manager, "org.bluez.AgentManager1", "RegisterAgent",
+                          GLib.Variant("(os)", ("/blueman/agent", "KeyboardDisplay")))
+        self.program.call(manager, "org.bluez.AgentManager1", "RequestDefaultAgent",
+                          GLib.Variant("(o)", ("/blueman/agent",)))
+        with self.assertRaises(GLib.Error):
+            self.program.call(manager, "org.bluez.AgentManager1", "RegisterAgent",
+                              GLib.Variant("(os)", ("/blueman/agent", "KeyboardDisplay")))
+        uuid = "00001105-0000-1000-8000-00805f9b34fb"
+        self.program.call(manager, "org.bluez.ProfileManager1", "RegisterProfile",
+                          GLib.Variant("(osa{sv})", ("/org/bluez/obex/opp", uuid, {})))
+        self.program.call(manager, "org.bluez.ProfileManager1", "UnregisterProfile",
+                          GLib.Variant("(o)", ("/org/bluez/obex/opp",)))
+        with self.assertRaises(GLib.Error):
+            self.program.call(manager, "org.bluez.ProfileManager1", "UnregisterProfile",
+                              GLib.Variant("(o)", ("/org/bluez/obex/opp",)))
+
+    def test_pulseaudio_may_register_endpoints(self):
+        self.with_adapter()
+        self.program.call(ADAPTER, "org.bluez.Media1", "RegisterEndpoint",
+                          GLib.Variant("(oa{sv})", ("/MediaEndpoint/A2DPSink/sbc", {})))
+        self.program.call(ADAPTER, "org.bluez.Media1", "UnregisterEndpoint",
+                          GLib.Variant("(o)", ("/MediaEndpoint/A2DPSink/sbc",)))
+
+    def test_virtola_going_away(self):
+        self.with_adapter()
+        self.found_headset()
+        done = self.program.call_later(HEADSET_PATH, "org.bluez.Device1", "Pair")
+        self.virtola.wait("pair")
+        self.virtola.client.close()
+        self.virtola.client = None
+        # The waiting call fails, and the adapter goes until Virtola is back.
+        with self.assertRaises(GLib.Error):
+            done()
+        spin(lambda: ADAPTER in self.program.removed)
+        self.assertNotIn(ADAPTER, self.program.objects())
+        self.virtola.wait("hello")
+        self.with_adapter()
+
+    def test_bad_lines_are_ignored(self):
+        self.virtola.client.sendall(b"not json\n[1]\n{\"ev\": \"device\", \"address\": \"short\"}\n")
+        self.with_adapter()
+        self.assertEqual(len([p for p in self.program.objects() if p.startswith(ADAPTER + "/")]), 0)
+        self.assertIsNone(self.script.poll())
+
+
+if __name__ == "__main__":
+    unittest.main()

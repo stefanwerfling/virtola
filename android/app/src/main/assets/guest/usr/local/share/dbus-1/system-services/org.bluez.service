@@ -1,0 +1,8 @@
+# Installed by Virtola. bluetoothd needs the kernel's Bluetooth sockets,
+# which Android gives no app; this stand-in does the same over the phone's
+# Bluetooth (see bluetooth-bridge.py). Found before BlueZ's own entry, as
+# /usr/local comes first.
+[D-BUS Service]
+Name=org.bluez
+Exec=/usr/bin/python3 /usr/local/lib/virtola/bluetooth-bridge.py
+User=root

@@ -15,6 +15,16 @@
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <!-- Programs in machines can record from the phone's microphone. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Machines use the phone's Bluetooth (BluetoothBridge): Android 12+
+         asks for "Nearby devices"; before, these need no asking. Found
+         devices are not used to tell where the phone is. -->
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_SCAN"
+        android:usesPermissionFlags="neverForLocation"
+        tools:targetApi="s" />
     <!-- Programs in machines can use the phone's cameras. -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
