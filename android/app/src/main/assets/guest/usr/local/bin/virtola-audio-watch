@@ -19,12 +19,14 @@
 # never remembered: module ids mean nothing to another PulseAudio.
 # pactl output is matched below, so keep it untranslated.
 export LC_ALL=C
-speaker=/tmp/virtola-speaker-active
-mic=/tmp/virtola-mic-active
-sinks_active=/tmp/virtola-sinks-active
-outputs=/tmp/virtola-outputs
+# Elsewhere only for the tests (tests/guest).
+dir=${VIRTOLA_AUDIO_DIR:-/tmp}
+speaker=$dir/virtola-speaker-active
+mic=$dir/virtola-mic-active
+sinks_active=$dir/virtola-sinks-active
+outputs=$dir/virtola-outputs
 
-exec 9> /tmp/virtola-audio-watch.lock
+exec 9> "$dir/virtola-audio-watch.lock"
 flock -n 9 || exit 0
 
 # <flag file> <value>
@@ -69,8 +71,9 @@ output_modules() {
         $2 == "module-null-sink" && match($3, /sink_name=virtola_out_[a-z0-9_]+/) {
             print $1, "sink", substr($3, RSTART + 22, RLENGTH - 22)
         }
-        $2 == "module-simple-protocol-unix" && match($3, /socket=\/tmp\/virtola-audio-[a-z0-9_]+\.sock/) {
-            print $1, "socket", substr($3, RSTART + 26, RLENGTH - 31)
+        $2 == "module-simple-protocol-unix" && match($3, /socket=[^ ]*\/virtola-audio-[a-z0-9_]+\.sock/) {
+            s = substr($3, RSTART, RLENGTH); sub(/.*\/virtola-audio-/, "", s); sub(/\.sock$/, "", s)
+            print $1, "socket", s
         }'
 }
 
@@ -97,25 +100,27 @@ sync_outputs() {
                 "sink_properties='device.description=\"$desc\"'" > /dev/null || continue
         fi
         if ! printf '%s\n' "$modules" | grep -q " socket $key\$"; then
-            pactl load-module module-simple-protocol-unix "socket=/tmp/virtola-audio-$key.sock" \
+            pactl load-module module-simple-protocol-unix "socket=$dir/virtola-audio-$key.sock" \
                 record=true playback=false "source=virtola_out_$key.monitor" rate=48000 channels=2 \
                 format=s16le > /dev/null
         fi
     done < "$outputs"
 }
 
-# Outputs come and go with the phone's devices: checked every two seconds,
-# acted on when the list or the loaded modules changed.
+# Whether each output in /tmp/virtola-outputs has its sink and socket, and
+# nothing else is loaded for outputs.
+in_sync() {
+    want=$(awk '$1 ~ /^[a-z0-9_]+$/ { print "sink", $1; print "socket", $1 }' "$outputs" 2>/dev/null | sort -u)
+    have=$(output_modules | awk '{ print $2, $3 }' | sort -u)
+    [ "$want" = "$have" ]
+}
+
+# Outputs come and go with the phone's devices, and modules may be unloaded
+# by anyone: checked every two seconds against what is loaded now, nothing
+# remembered (so no change is missed that came while acting on another).
 watch_outputs() {
-    last=
     while :; do
-        now="$(cat "$outputs" 2>/dev/null)
-$(output_modules | awk '{ print $2, $3 }' | sort)"
-        if [ "$now" != "$last" ]; then
-            sync_outputs
-            last="$(cat "$outputs" 2>/dev/null)
-$(output_modules | awk '{ print $2, $3 }' | sort)"
-        fi
+        in_sync || sync_outputs
         sleep 2
     done
 }
@@ -126,7 +131,7 @@ stop_jobs() {
     [ -n "$jobs_running" ] && kill $jobs_running 2>/dev/null
     jobs_running=
 }
-events=/tmp/virtola-audio-watch.events
+events=$dir/virtola-audio-watch.events
 cleanup() {
     stop_jobs
     rm -f "$events"
