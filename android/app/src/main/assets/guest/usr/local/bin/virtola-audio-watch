@@ -1,24 +1,40 @@
 #!/bin/sh
-# Tells Virtola when a program plays to "Phone speaker" or records from
-# "Phone microphone", so the phone's speaker and microphone are only in use
-# while they are needed. Writes 1 or 0 into a flag file for each.
+# Connects PulseAudio's sinks to the phone's sound outputs and tells
+# Virtola which are in use, so the phone's audio and microphone only run
+# while they are needed.
+#
+# "Phone (automatic)" (virtola_phone, see virtola.pa) plays wherever Android
+# would play media. For each output Virtola lists in /tmp/virtola-outputs
+# (HDMI, USB, Bluetooth, ...; "<key> <description>" per line), this adds a
+# sink of its own, virtola_out_<key>, streamed over
+# /tmp/virtola-audio-<key>.sock, which Virtola plays on that output only:
+# in Cinnamon's sound settings, the output to play on can be chosen.
+#
+# Flags for Virtola: /tmp/virtola-speaker-active (1 or 0) for
+# virtola_phone, /tmp/virtola-mic-active for the microphone,
+# /tmp/virtola-sinks-active the names of the output sinks playing.
 # pactl output is matched below, so keep it untranslated.
 export LC_ALL=C
 speaker=/tmp/virtola-speaker-active
 mic=/tmp/virtola-mic-active
+sinks_active=/tmp/virtola-sinks-active
+outputs=/tmp/virtola-outputs
+# "<key> <sink module> <socket module>" per output sink loaded.
+loaded=/tmp/virtola-outputs.loaded
 last_speaker=
 last_mic=
+last_sinks=
 
-# <flag file> <last value> <1|0>: writes the flag if it changed.
+# <flag file> <last value> <new value>: writes the flag if it changed.
 set_flag() {
     [ "$3" = "$2" ] && return
-    echo "$3" > "$1.tmp" && mv "$1.tmp" "$1"
+    printf '%s\n' "$3" > "$1.tmp" && mv "$1.tmp" "$1"
 }
 
-# 1 if the named sink or source is RUNNING (a stream plays or records).
-running() { # <sinks|sources> <name>
-    if pactl list "$1" short 2>/dev/null |
-        awk -v n="$2" '$2 == n { print $NF }' | grep -qx RUNNING; then
+# 1 if the named source is RUNNING (a program records).
+running_source() {
+    if pactl list sources short 2>/dev/null |
+        awk -v n="$1" '$2 == n { print $NF }' | grep -qx RUNNING; then
         echo 1
     else
         echo 0
@@ -26,13 +42,72 @@ running() { # <sinks|sources> <name>
 }
 
 update() {
-    now=$(running sinks virtola_phone)
+    running=$(pactl list sinks short 2>/dev/null | awk '$NF == "RUNNING" { print $2 }')
+    now=0
+    printf '%s\n' "$running" | grep -qx virtola_phone && now=1
     set_flag "$speaker" "$last_speaker" "$now"
     last_speaker=$now
-    now=$(running sources virtola_mic)
+    now=$(printf '%s\n' "$running" | grep '^virtola_out_' | sort | tr '\n' ' ')
+    set_flag "$sinks_active" "$last_sinks" "$now"
+    last_sinks=$now
+    now=$(running_source virtola_mic)
     set_flag "$mic" "$last_mic" "$now"
     last_mic=$now
 }
+
+unload() { # <key>
+    grep "^$1 " "$loaded" 2>/dev/null | while read -r _ sink sock; do
+        pactl unload-module "$sock" 2>/dev/null
+        pactl unload-module "$sink" 2>/dev/null
+    done
+    grep -v "^$1 " "$loaded" > "$loaded.tmp" 2>/dev/null
+    mv "$loaded.tmp" "$loaded"
+}
+
+# Makes the output sinks match /tmp/virtola-outputs.
+sync_outputs() {
+    touch "$loaded"
+    present=$(pactl list sinks short 2>/dev/null | awk '{ print $2 }')
+    # Gone from the list, or lost (PulseAudio restarted): away with them.
+    for key in $(awk '{ print $1 }' "$loaded"); do
+        if ! grep -q "^$key " "$outputs" 2>/dev/null ||
+            ! printf '%s\n' "$present" | grep -qx "virtola_out_$key"; then
+            unload "$key"
+        fi
+    done
+    [ -f "$outputs" ] || return
+    while read -r key desc; do
+        case $key in '' | *[!a-z0-9_]*) continue ;; esac
+        grep -q "^$key " "$loaded" && continue
+        # Quotes would end the description early.
+        desc=$(printf '%s' "$desc" | tr -d "\"'\\\\")
+        sink=$(pactl load-module module-null-sink "sink_name=virtola_out_$key" rate=48000 channels=2 \
+            "sink_properties='device.description=\"$desc\"'") || continue
+        sock=$(pactl load-module module-simple-protocol-unix "socket=/tmp/virtola-audio-$key.sock" \
+            record=true playback=false "source=virtola_out_$key.monitor" rate=48000 channels=2 format=s16le) || {
+            pactl unload-module "$sink"
+            continue
+        }
+        echo "$key $sink $sock" >> "$loaded"
+    done < "$outputs"
+}
+
+rm -f "$loaded"
+# Outputs come and go with the phone's devices: checked every two seconds,
+# and only acted on when the list or the sinks changed.
+(
+    last=
+    while :; do
+        now=$(cat "$outputs" 2>/dev/null)
+        count=$(printf '%s\n' "$now" | grep -c .)
+        have=$(pactl list sinks short 2>/dev/null | grep -c 'virtola_out_')
+        if [ "$now" != "$last" ] || [ "$count" != "$have" ]; then
+            sync_outputs
+            last=$now
+        fi
+        sleep 2
+    done
+) &
 
 update
 # Line-buffered: pactl only flushes its output when it ends otherwise.
@@ -43,3 +118,4 @@ stdbuf -oL pactl subscribe 2>/dev/null | while read -r line; do
 done
 echo 0 > "$speaker"
 echo 0 > "$mic"
+: > "$sinks_active"

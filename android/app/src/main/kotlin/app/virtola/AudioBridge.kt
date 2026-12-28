@@ -18,8 +18,11 @@ import org.json.JSONObject
 
 /**
  * Connects a machine's sound to the phone. While a program in the machine
- * plays to "Phone speaker", PulseAudio streams it as raw PCM (48 kHz, stereo,
- * 16 bit) over a Unix socket, which this plays with Android's media volume.
+ * plays to "Phone (automatic)", PulseAudio streams it as raw PCM (48 kHz,
+ * stereo, 16 bit) over a Unix socket, which this plays with Android's media
+ * volume, wherever Android plays media. Each of the phone's outputs (HDMI,
+ * USB, Bluetooth, wired, the speaker) is a sink of its own too, played on
+ * that output only (see [Outputs]), so Linux can choose where sound goes.
  * While a program records from "Phone microphone", this records the phone's
  * microphone (48 kHz, mono, 16 bit) into a second socket.
  *
@@ -75,6 +78,10 @@ object AudioBridge : MachineServiceType {
     private const val SPEAKER_HOLD_MS = 5000L
     private const val SPEAKER_CHECK_MS = 250L
 
+    /** The phone's outputs for the machine, and the ones playing (see virtola-audio-watch). */
+    private const val OUTPUTS = "tmp/virtola-outputs"
+    private const val SINKS_ACTIVE = "tmp/virtola-sinks-active"
+
     /** Socket and flag file of the microphone (see virtola.pa, virtola-audio-watch). */
     private const val MIC_SOCKET = "tmp/virtola-mic.sock"
     private const val MIC_ACTIVE = "tmp/virtola-mic-active"
@@ -87,7 +94,9 @@ object AudioBridge : MachineServiceType {
         // Flags of an earlier run are stale.
         File(rootfs, SPEAKER_ACTIVE).delete()
         File(rootfs, MIC_ACTIVE).delete()
+        File(rootfs, SINKS_ACTIVE).delete()
         startSpeaker(machineId, rootfs, part, isRunning)
+        Outputs(context.applicationContext, machineId, rootfs, part, isRunning).start()
         startMicrophone(context.applicationContext, machineId, rootfs, part, isRunning)
     }
 
@@ -103,9 +112,27 @@ object AudioBridge : MachineServiceType {
     }
 
     private fun startSpeaker(machineId: String, rootfs: File, part: HardwareReport.Part, isRunning: () -> Boolean) {
-        val socket = File(rootfs, SOCKET)
         val flag = File(rootfs, SPEAKER_ACTIVE)
-        fun active() = runCatching { flag.readText().trim() == "1" }.getOrDefault(false)
+        play(
+            "audio-$machineId", File(rootfs, SOCKET), flag, part, isRunning,
+            active = { runCatching { flag.readText().trim() == "1" }.getOrDefault(false) },
+            device = { null },
+        )
+    }
+
+    /**
+     * Plays [socket]'s sound whenever [active] (watching [flag]), on [device]
+     * if it gives one, until [isRunning] is false.
+     */
+    private fun play(
+        threadName: String,
+        socket: File,
+        flag: File,
+        part: HardwareReport.Part,
+        isRunning: () -> Boolean,
+        active: () -> Boolean,
+        device: () -> AudioDeviceInfo?,
+    ) {
         // Wakes the thread as soon as sound starts; polling would cut off its beginning.
         val changed = Object()
         val observer = object : FileObserver(flag.parentFile!!, MOVED_TO or CLOSE_WRITE) {
@@ -119,7 +146,7 @@ object AudioBridge : MachineServiceType {
                 while (isRunning()) {
                     synchronized(changed) { if (!active()) changed.wait(RETRY_MS) }
                     if (!active() || !socket.exists()) continue
-                    runCatching { stream(socket, part, ::active) }.onFailure {
+                    runCatching { stream(socket, part, active, device()) }.onFailure {
                         Log.d(TAG, "No sound stream yet: ${it.message}")
                         Thread.sleep(RETRY_MS)
                     }
@@ -127,11 +154,11 @@ object AudioBridge : MachineServiceType {
             } finally {
                 observer.stopWatching()
             }
-        }.apply { name = "audio-$machineId"; isDaemon = true }.start()
+        }.apply { name = threadName; isDaemon = true }.start()
     }
 
     /** Plays the machine's sound until it has been quiet for [SPEAKER_HOLD_MS]. */
-    private fun stream(socket: File, part: HardwareReport.Part, active: () -> Boolean) {
+    private fun stream(socket: File, part: HardwareReport.Part, active: () -> Boolean, device: AudioDeviceInfo?) {
         LocalSocket().use { s ->
             s.connect(LocalSocketAddress(socket.path, LocalSocketAddress.Namespace.FILESYSTEM))
             val input = s.inputStream
@@ -141,6 +168,7 @@ object AudioBridge : MachineServiceType {
             var n = input.read(buf)
             if (n < 0) return
             val track = createTrack()
+            if (device != null) track.preferredDevice = device
             val begun = System.currentTimeMillis()
             try {
                 track.play()
@@ -197,6 +225,122 @@ object AudioBridge : MachineServiceType {
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
     }
+
+    /**
+     * The phone's sound outputs as sinks of their own in the machine: lists
+     * them in [OUTPUTS] as they come and go ("<key> <description>" per line;
+     * virtola-audio-watch adds a sink virtola_out_<key> for each), and plays
+     * each sink on its output while it plays.
+     */
+    private class Outputs(
+        context: Context,
+        private val machineId: String,
+        private val rootfs: File,
+        private val part: HardwareReport.Part,
+        private val isRunning: () -> Boolean,
+    ) {
+        private val audio = context.getSystemService(AudioManager::class.java)
+        private val main = android.os.Handler(android.os.Looper.getMainLooper())
+        /** Key -> the output it plays on, as last listed. */
+        @Volatile private var devices: Map<String, AudioDeviceInfo> = emptyMap()
+        /** Keys with a thread playing them (main thread). */
+        private val players = HashSet<String>()
+        private var listed: String? = null
+        private val sinksActive = File(rootfs, SINKS_ACTIVE)
+
+        private val callback = object : android.media.AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) = refresh()
+            override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) = refresh()
+        }
+
+        fun start() {
+            main.post {
+                audio.registerAudioDeviceCallback(callback, main)
+                refresh()
+            }
+            // Lets go of Android's callback once the machine has stopped.
+            Thread {
+                while (isRunning()) Thread.sleep(RETRY_MS)
+                main.post { audio.unregisterAudioDeviceCallback(callback) }
+            }.apply { name = "audio-outputs-$machineId"; isDaemon = true }.start()
+        }
+
+        private fun refresh() {
+            if (!isRunning()) return
+            val found = LinkedHashMap<String, Pair<String, AudioDeviceInfo>>()
+            // Android lists some outputs more than once (profiles, addresses).
+            val seen = HashSet<String>()
+            val byKind = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                .mapNotNull { d -> kind(d.type)?.let { it to d } }
+                .filter { (kind, d) -> seen.add("$kind/${d.productName}") }
+                .groupBy({ it.first }, { it.second })
+            for ((kind, list) in byKind) {
+                list.forEachIndexed { i, d ->
+                    val key = if (list.size == 1) kind.key else "${kind.key}${i + 1}"
+                    found[key] = description(kind, d) to d
+                }
+            }
+            devices = found.mapValues { it.value.second }
+            val text = found.entries.joinToString("") { (key, v) -> "$key ${v.first}\n" }
+            if (text != listed) {
+                listed = text
+                val file = File(rootfs, OUTPUTS)
+                val tmp = File(file.path + ".tmp")
+                runCatching {
+                    tmp.writeText(text)
+                    tmp.renameTo(file)
+                }.onFailure { Log.w(TAG, "Cannot list the outputs for $machineId", it) }
+                Log.i(TAG, "$machineId: outputs ${found.keys}")
+                part.change { runtime.put("outputs", org.json.JSONArray(found.values.map { it.first })) }
+            }
+            for (key in found.keys) {
+                if (!players.add(key)) continue
+                // Stays for the machine's run; idle while its output is gone.
+                play(
+                    "audio-$machineId-$key", File(rootfs, "tmp/virtola-audio-$key.sock"), sinksActive, part, isRunning,
+                    active = { key in devices && isActive(key) },
+                    device = { devices[key] },
+                )
+            }
+        }
+
+        private fun isActive(key: String) =
+            runCatching { "virtola_out_$key" in sinksActive.readText().split(' ', '\n') }.getOrDefault(false)
+    }
+
+    private enum class Kind(val key: String, val label: String) {
+        HDMI("hdmi", "HDMI"),
+        USB("usb", "USB"),
+        BLUETOOTH("bluetooth", "Bluetooth"),
+        WIRED("wired", "Headphones"),
+        DOCK("dock", "Dock"),
+        SPEAKER("speaker", "Phone speaker"),
+    }
+
+    /** Outputs worth a sink of their own; not calls, the earpiece or internal ones. */
+    private fun kind(type: Int): Kind? = when (type) {
+        AudioDeviceInfo.TYPE_HDMI, AudioDeviceInfo.TYPE_HDMI_ARC, TYPE_HDMI_EARC -> Kind.HDMI
+        AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_ACCESSORY -> Kind.USB
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_HEARING_AID, TYPE_BLE_HEADSET, TYPE_BLE_SPEAKER -> Kind.BLUETOOTH
+        AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET,
+        AudioDeviceInfo.TYPE_LINE_ANALOG, AudioDeviceInfo.TYPE_LINE_DIGITAL, AudioDeviceInfo.TYPE_AUX_LINE -> Kind.WIRED
+        AudioDeviceInfo.TYPE_DOCK, TYPE_DOCK_ANALOG -> Kind.DOCK
+        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> Kind.SPEAKER
+        else -> null
+    }
+
+    /** "HDMI: LG TV", "Phone speaker"; quotes would end it early in PulseAudio. */
+    private fun description(kind: Kind, d: AudioDeviceInfo): String {
+        val name = d.productName?.toString().orEmpty().replace(Regex("[\"'\\\\\n]"), "").trim()
+        return if (kind == Kind.SPEAKER || name.isEmpty() || name == android.os.Build.MODEL) kind.label
+        else "${kind.label}: $name"
+    }
+
+    // AudioDeviceInfo types of newer Android versions than the oldest supported.
+    private const val TYPE_BLE_HEADSET = 26
+    private const val TYPE_BLE_SPEAKER = 27
+    private const val TYPE_HDMI_EARC = 29
+    private const val TYPE_DOCK_ANALOG = 31
 
     private fun startMicrophone(
         context: Context,
