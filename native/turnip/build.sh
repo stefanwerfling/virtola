@@ -178,8 +178,9 @@ patch -d "$SRC" -p1 < "$OLDPWD/wsi-wait-gpu.patch"
 patch -d "$SRC" -p1 < "$OLDPWD/gmem-store.patch"
 # Set the UBWC flag hint on the a740 as Android's driver does: the register
 # is shared by all GPU clients, and with Turnip clearing it, copies of
-# compressed images now and then read zeros. Also adds Mesa main's missing
-# break after it.
+# compressed images now and then read zeros. TU_UBWC_FLAG_HINT=0|1 overrides
+# it, as the right value depends on the phone's driver (GpuProbe tests it).
+# Also adds Mesa main's missing break after it.
 patch -d "$SRC" -p1 < "$OLDPWD/ubwc-flag-hint.patch"
 
 FLAGS="'--target=aarch64-linux-gnu', '--sysroot=$SYSROOT'"

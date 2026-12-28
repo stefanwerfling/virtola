@@ -19,6 +19,16 @@
  *   sync             timeline semaphores, and a semaphore exported as a
  *                    sync_file (waiting across programs)
  *
+ * With --ubwc <seconds> it instead tests, for that long, what went wrong
+ * on the a740 (native/turnip/ubwc-flag-hint.patch): an image the GPU
+ * keeps compressed (UBWC) is cleared and one pixel of it copied to a
+ * buffer, over and over, as Zink does for glClear and glReadPixels. With
+ * a TP_UBWC_FLAG_HINT other than the phone's own driver uses, some copies
+ * read 0,0,0,0, every 30 s or so when that driver has run. GpuProbe runs
+ * it in the background with the setting the machine started with, and
+ * tells "ubwc":{"frames":...,"zero_reads":...,"wrong_reads":...} which to
+ * keep.
+ *
  * Prints one JSON object on stdout, e.g.
  *   {"ok":true,"device":"Turnip Adreno (TM) 740","driver":"turnip Mesa driver",
  *    "driver_info":"Mesa 26.1.6","api":"1.4.354","vendor":20803,"device_id":...,
@@ -36,6 +46,7 @@
 #include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -46,6 +57,11 @@
 #define SHARED_PATTERN 0x5EA5ED00u
 #define FENCE_TIMEOUT_NS 5000000000ull
 #define IMAGE_SIZE 256u
+/* The --ubwc test's image (as WebGL's) and the pixel it reads. */
+#define UBWC_SIZE 1024u
+#define UBWC_PIXEL 500u
+/* Times of the first failures kept, in seconds from the start. */
+#define UBWC_TIMES 16
 
 static PFN_vkGetInstanceProcAddr get_instance_proc;
 
@@ -103,6 +119,7 @@ static struct {
     uint32_t family;
     int has[N_WATCHED];
     int timeline_feature;
+    int dynamic_rendering;
     VkPhysicalDeviceMemoryProperties memory;
     PFN_vkGetDeviceProcAddr get_device_proc;
     PFN_vkGetPhysicalDeviceFormatProperties2 format_properties2;
@@ -507,11 +524,227 @@ static void check_sync(struct answer *a) {
     a->ok = timeline && sync_fd;
 }
 
+/* --- --ubwc ---------------------------------------------------------------- */
+
+struct ubwc_frame {
+    VkImage image;
+    VkImageView view;
+    VkBuffer buffer;
+    VkClearColorValue color;
+};
+
+static void barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to,
+                    VkPipelineStageFlags src_stage, VkAccessFlags src, VkPipelineStageFlags dst_stage, VkAccessFlags dst) {
+    VkImageMemoryBarrier b = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = src,
+        .dstAccessMask = dst,
+        .oldLayout = from,
+        .newLayout = to,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = image,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+    };
+    DEV(vkCmdPipelineBarrier)(cmd, src_stage, dst_stage, 0, 0, NULL, 0, NULL, 1, &b);
+}
+
+/* Clear (in a render pass where there is dynamic rendering), then copy one pixel. */
+static void record_ubwc(VkCommandBuffer cmd, const struct ubwc_frame *f) {
+    VkImageLayout copy_from;
+    if (vk.dynamic_rendering) {
+        barrier(cmd, f->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+        VkRenderingAttachmentInfo attachment = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = f->view,
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .clearValue = { .color = f->color },
+        };
+        VkRenderingInfo info = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = { { 0, 0 }, { UBWC_SIZE, UBWC_SIZE } },
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &attachment,
+        };
+        PFN_vkCmdBeginRendering begin = DEV(vkCmdBeginRendering);
+        PFN_vkCmdEndRendering end = DEV(vkCmdEndRendering);
+        begin(cmd, &info);
+        end(cmd);
+        barrier(cmd, f->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        copy_from = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    } else {
+        barrier(cmd, f->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        DEV(vkCmdClearColorImage)(cmd, f->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &f->color, 1, &range);
+        barrier(cmd, f->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_TRANSFER_READ_BIT);
+        copy_from = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    }
+    VkBufferImageCopy region = {
+        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .imageOffset = { UBWC_PIXEL, UBWC_PIXEL, 0 },
+        .imageExtent = { 1, 1, 1 },
+    };
+    DEV(vkCmdCopyImageToBuffer)(cmd, f->image, copy_from, f->buffer, 1, &region);
+    VkBufferMemoryBarrier host = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer = f->buffer,
+        .size = VK_WHOLE_SIZE,
+    };
+    DEV(vkCmdPipelineBarrier)(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &host, 0,
+                              NULL);
+}
+
+/* Prints the --ubwc answer; 0 if it ran (whatever it found), else 1. */
+static int test_ubwc(double seconds, const char *device_name) {
+    VkResult r;
+    /* An image as WebGL's: drawn into and read back, so Turnip compresses it. */
+    VkImageCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .extent = { UBWC_SIZE, UBWC_SIZE, 1 },
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    struct ubwc_frame f = { 0 };
+    if ((r = DEV(vkCreateImage)(vk.device, &info, NULL, &f.image)) != VK_SUCCESS) return fail("ubwc: vkCreateImage", r);
+    VkMemoryRequirements need;
+    DEV(vkGetImageMemoryRequirements)(vk.device, f.image, &need);
+    VkMemoryAllocateInfo alloc = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = need.size,
+        .memoryTypeIndex = memory_type(need.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+    };
+    if (alloc.memoryTypeIndex == UINT32_MAX) alloc.memoryTypeIndex = memory_type(need.memoryTypeBits, 0);
+    VkDeviceMemory image_mem;
+    if ((r = DEV(vkAllocateMemory)(vk.device, &alloc, NULL, &image_mem)) != VK_SUCCESS)
+        return fail("ubwc: image memory", r);
+    DEV(vkBindImageMemory)(vk.device, f.image, image_mem, 0);
+    VkImageViewCreateInfo view_info = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = f.image,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = info.format,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+    };
+    if ((r = DEV(vkCreateImageView)(vk.device, &view_info, NULL, &f.view)) != VK_SUCCESS)
+        return fail("ubwc: vkCreateImageView", r);
+
+    VkBufferCreateInfo buffer_info = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = 4,
+        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    };
+    if ((r = DEV(vkCreateBuffer)(vk.device, &buffer_info, NULL, &f.buffer)) != VK_SUCCESS)
+        return fail("ubwc: vkCreateBuffer", r);
+    DEV(vkGetBufferMemoryRequirements)(vk.device, f.buffer, &need);
+    alloc.allocationSize = need.size;
+    alloc.memoryTypeIndex =
+        memory_type(need.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    VkDeviceMemory buffer_mem;
+    if ((r = DEV(vkAllocateMemory)(vk.device, &alloc, NULL, &buffer_mem)) != VK_SUCCESS)
+        return fail("ubwc: buffer memory", r);
+    DEV(vkBindBufferMemory)(vk.device, f.buffer, buffer_mem, 0);
+    volatile uint8_t *pixel;
+    if ((r = DEV(vkMapMemory)(vk.device, buffer_mem, 0, 4, 0, (void **)&pixel)) != VK_SUCCESS)
+        return fail("ubwc: vkMapMemory", r);
+
+    /* Two colors in turn, each exact in 8 bits, so a stale read shows too. */
+    static const uint8_t colors[2][4] = { { 51, 102, 153, 255 }, { 204, 153, 102, 255 } };
+    VkCommandPoolCreateInfo pool_info = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .queueFamilyIndex = vk.family,
+    };
+    VkCommandPool pool;
+    if ((r = DEV(vkCreateCommandPool)(vk.device, &pool_info, NULL, &pool)) != VK_SUCCESS)
+        return fail("ubwc: vkCreateCommandPool", r);
+    VkCommandBufferAllocateInfo cmd_info = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 2,
+    };
+    VkCommandBuffer cmds[2];
+    if ((r = DEV(vkAllocateCommandBuffers)(vk.device, &cmd_info, cmds)) != VK_SUCCESS)
+        return fail("ubwc: vkAllocateCommandBuffers", r);
+    for (int i = 0; i < 2; i++) {
+        for (int c = 0; c < 4; c++) f.color.float32[c] = colors[i][c] / 255.0f;
+        VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+        DEV(vkBeginCommandBuffer)(cmds[i], &begin);
+        record_ubwc(cmds[i], &f);
+        if ((r = DEV(vkEndCommandBuffer)(cmds[i])) != VK_SUCCESS) return fail("ubwc: vkEndCommandBuffer", r);
+    }
+    VkFenceCreateInfo fence_info = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    VkFence fence;
+    if ((r = DEV(vkCreateFence)(vk.device, &fence_info, NULL, &fence)) != VK_SUCCESS)
+        return fail("ubwc: vkCreateFence", r);
+
+    unsigned long long frames = 0, zeros = 0, wrong = 0;
+    double times[UBWC_TIMES];
+    unsigned kept = 0;
+    double start = now_ms(), elapsed = 0;
+    while ((elapsed = (now_ms() - start) / 1000) < seconds) {
+        int i = frames & 1;
+        VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmds[i] };
+        if ((r = DEV(vkQueueSubmit)(vk.queue, 1, &submit, fence)) != VK_SUCCESS) return fail("ubwc: vkQueueSubmit", r);
+        if ((r = DEV(vkWaitForFences)(vk.device, 1, &fence, VK_TRUE, FENCE_TIMEOUT_NS)) != VK_SUCCESS)
+            return fail("ubwc: the GPU did not finish", r);
+        DEV(vkResetFences)(vk.device, 1, &fence);
+        frames++;
+        uint8_t got[4] = { pixel[0], pixel[1], pixel[2], pixel[3] };
+        if (!memcmp(got, colors[i], 4)) continue;
+        if (!got[0] && !got[1] && !got[2] && !got[3]) zeros++;
+        else wrong++;
+        if (kept < UBWC_TIMES) times[kept++] = elapsed;
+    }
+
+    const char *hint = getenv("TU_UBWC_FLAG_HINT");
+    const char *debug = getenv("TU_DEBUG");
+    printf("{\"ok\":true,\"device\":");
+    json_string(device_name);
+    printf(",\"ubwc\":{\"seconds\":%.0f,\"frames\":%llu,\"zero_reads\":%llu,\"wrong_reads\":%llu,\"clear\":\"%s\"",
+           elapsed, frames, zeros, wrong, vk.dynamic_rendering ? "render_pass" : "clear_image");
+    printf(",\"hint\":");
+    json_string(hint ? hint : "default");
+    printf(",\"tu_debug\":");
+    json_string(debug ? debug : "");
+    printf(",\"failure_times\":[");
+    for (unsigned k = 0; k < kept; k++) printf("%s%.1f", k ? "," : "", times[k]);
+    printf("]}}\n");
+    return 0;
+}
+
 /* --- Vulkan itself --------------------------------------------------------- */
 
 #define INSTANCE_FN(name) PFN_##name name = (PFN_##name)get_instance_proc(instance, #name)
 
-int main(void) {
+int main(int argc, char **argv) {
+    double ubwc_seconds = 0;
+    if (argc == 3 && !strcmp(argv[1], "--ubwc")) {
+        if (sscanf(argv[2], "%lf", &ubwc_seconds) != 1 || ubwc_seconds <= 0) ubwc_seconds = 0;
+    }
+    if (argc > 1 && ubwc_seconds <= 0) {
+        fprintf(stderr, "usage: %s [--ubwc <seconds>]\n", argv[0]);
+        return 2;
+    }
     void *loader = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!loader) {
         printf("{\"ok\":false,\"step\":\"dlopen libvulkan.so.1\",\"result\":0}\n");
@@ -574,14 +807,22 @@ int main(void) {
     }
 
     /* Timeline semaphores: core in Vulkan 1.2, but a feature to turn on. */
+    /* Dynamic rendering (core in 1.3) for --ubwc's render pass clear. */
+    VkPhysicalDeviceDynamicRenderingFeatures dynamic = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
+    };
     VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+        .pNext = props.apiVersion >= VK_API_VERSION_1_3 ? &dynamic : NULL,
     };
     if (props.apiVersion >= VK_API_VERSION_1_2 && vkGetPhysicalDeviceFeatures2) {
         VkPhysicalDeviceFeatures2 features = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &timeline };
         vkGetPhysicalDeviceFeatures2(vk.gpu, &features);
     }
     vk.timeline_feature = timeline.timelineSemaphore;
+    vk.dynamic_rendering = dynamic.dynamicRendering;
+    /* Only what is on goes into the chain. */
+    timeline.pNext = vk.dynamic_rendering ? &dynamic : NULL;
 
     VkQueueFamilyProperties families[16];
     uint32_t family_count = 16;
@@ -600,7 +841,7 @@ int main(void) {
     };
     VkDeviceCreateInfo device_info = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-        .pNext = vk.timeline_feature ? &timeline : NULL,
+        .pNext = vk.timeline_feature ? (void *)&timeline : vk.dynamic_rendering ? (void *)&dynamic : NULL,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &queue_info,
         .enabledExtensionCount = enable_count,
@@ -616,6 +857,7 @@ int main(void) {
         device_info.pNext = NULL;
         device_info.enabledExtensionCount = 0;
         vk.timeline_feature = 0;
+        vk.dynamic_rendering = 0;
         memset(vk.has, 0, sizeof(vk.has));
         plain_device = 1;
         r = vkCreateDevice(vk.gpu, &device_info, NULL, &vk.device);
@@ -661,6 +903,8 @@ int main(void) {
         printf("{\"ok\":false,\"step\":\"the GPU wrote wrong data\",\"result\":0,\"wrong_words\":%u}\n", wrong);
         return 1;
     }
+
+    if (ubwc_seconds > 0) return test_ubwc(ubwc_seconds, props.deviceName);
 
     /* Vulkan works; now what more there is, each on its own. */
     struct answer external = { 0 }, modifiers = { 0 }, sync = { 0 };

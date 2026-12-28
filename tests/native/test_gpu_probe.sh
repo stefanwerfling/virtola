@@ -3,7 +3,9 @@
 # sanitizers, against Mesa's software Vulkan (lavapipe): Vulkan works there,
 # while dma-buf sharing and sync_file export are missing, so the checks
 # must fail one by one, each saying why, without Vulkan itself failing.
-# Without any Vulkan driver it must say where it stopped.
+# Without any Vulkan driver it must say where it stopped. --ubwc (the
+# test of Turnip's UBWC hint) must read back every color it cleared, and
+# refuse a wrong duration.
 #
 # Needs the Vulkan loader, its headers (or native/.sysroot's) and lavapipe;
 # skipped without them, unless VIRTOLA_REQUIRE_LAVAPIPE is set (CI).
@@ -43,10 +45,19 @@ VK_ICD_FILENAMES=$icd "$out/probe" > "$out/lavapipe.json" 2> "$out/lavapipe.err"
     echo "gpu probe: failed on lavapipe" >&2
     exit 1
 }
+VK_ICD_FILENAMES=$icd "$out/probe" --ubwc 1 > "$out/ubwc.json" 2> "$out/ubwc.err" || {
+    cat "$out/ubwc.json" "$out/ubwc.err" >&2
+    echo "gpu probe: --ubwc failed on lavapipe" >&2
+    exit 1
+}
+if "$out/probe" --ubwc 0 > /dev/null 2>&1; then
+    echo "gpu probe: --ubwc 0 accepted" >&2
+    exit 1
+fi
 status=0
 VK_ICD_FILENAMES=/nonexistent.json "$out/probe" > "$out/none.json" 2> "$out/none.err" || status=$?
 
-python3 - "$out/lavapipe.json" "$out/none.json" "$status" <<'EOF'
+python3 - "$out/lavapipe.json" "$out/none.json" "$status" "$out/ubwc.json" <<'EOF'
 import json, sys
 
 def last_json(path):
@@ -69,9 +80,16 @@ for name, check in checks.items():
 assert checks["sync"]["timeline"] is True, checks["sync"]
 assert checks["sync"]["ok"] == (checks["sync"]["timeline"] and checks["sync"]["sync_fd"]), checks["sync"]
 
+ubwc = last_json(sys.argv[4])
+assert ubwc["ok"] is True and "checks" not in ubwc, ubwc
+u = ubwc["ubwc"]
+assert u["frames"] > 10 and u["zero_reads"] == 0 and u["wrong_reads"] == 0 and u["failure_times"] == [], u
+assert u["hint"] == "default", u
+
 none = last_json(sys.argv[2])
 assert none["ok"] is False and none["step"] == "vkCreateInstance", none
 assert sys.argv[3] == "1", f"exit {sys.argv[3]} without Vulkan"
 print("gpu probe: ok (lavapipe: " +
-      ", ".join(f"{n} {'ok' if c['ok'] else 'no: ' + c['why']}" for n, c in checks.items()) + ")")
+      ", ".join(f"{n} {'ok' if c['ok'] else 'no: ' + c['why']}" for n, c in checks.items()) +
+      f"; --ubwc {u['frames']} frames clean)")
 EOF

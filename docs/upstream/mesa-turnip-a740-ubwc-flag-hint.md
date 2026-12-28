@@ -100,7 +100,12 @@ d853443a's observation still holds for some of them. Since the right
 value is the one the system's driver uses, a few ideas, none tried:
 
 - an override (environment or driconf) so that a distribution or app can
-  match the system's driver;
+  match the system's driver. We now ship one, `TU_UBWC_FLAG_HINT=0|1`,
+  and test which value works on the phone: a Vulkan program clears a
+  1024x1024 RGBA8 image (render pass, so it is UBWC) and copies one pixel
+  to a buffer, for 5 minutes, while the desktop runs. On the S23, hint
+  set: 0 / 418,894 wrong reads; hint cleared: 12 / 361,116 and
+  43 / 437,738, again on the 30 s grid; `TU_DEBUG=noubwc`: 0 / 367,241;
 - finding out how the value interacts with KGSL's context switches. We
   have not checked when Turnip's init registers are written again
   relative to other contexts, nor whether the image is compressed with

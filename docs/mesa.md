@@ -83,8 +83,15 @@ That page read back zeros in about one of a few thousand frames, in
 bursts, with 25.2.8 as well. The cause was Turnip clearing
 `TP_UBWC_FLAG_HINT` while Android's driver sets it
 (`ubwc-flag-hint.patch`). The right value depends on the phone's own
-Adreno driver: it is known only for the S23 with driver 0676.79. On
-another a740 phone, run the check in step 3 for some minutes.
+Adreno driver: it is known only for the S23 with driver 0676.79. So the
+patch also lets `TU_UBWC_FLAG_HINT=0|1` override it, and the app finds
+the value by trying (`UbwcHint.kt`): a machine runs
+`virtola-gpu-probe --ubwc 300` in the background a minute after it
+starts, which clears and reads back a pixel of a UBWC image as fast as
+it can. With a wrong read the next start tries the next setting (Turnip's
+default, hint on, hint off, `TU_DEBUG=noubwc`); once one passes it stays
+until the GPU, kernel or Turnip changes. The hardware report shows it
+(`gpu.measured.ubwc`).
 
 ## When a version changes
 

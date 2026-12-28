@@ -105,8 +105,12 @@ object GpuBridge : MachineServiceType {
         override val binds: List<ContainerRuntime.Bind> = emptyList(),
         /** Environment for XServer in the app (the device DRI3 hands out). */
         val xServerEnv: Map<String, String> = emptyMap(),
+        /** Started once the machine boots; what it returns ends it (UbwcHint.testLater). */
+        private val onBoot: () -> (() -> Unit) = { {} },
         private val onClose: () -> Unit = {},
     ) : MachineService {
+        @Volatile private var endBootWork: () -> Unit = {}
+
         /**
          * Environment for the machine; with DRI3 its X server takes GPU
          * buffers (XServer), so frames need not be copied through the socket.
@@ -120,10 +124,15 @@ object GpuBridge : MachineServiceType {
                 checks.put("dri3", Checks.answer(whyNoDri3))
                 checks.put("va_api", Checks.answer(whyNoVa))
             }
+            endBootWork()
+            endBootWork = onBoot()
             return baseEnv + if (whyNoDri3 == null) dri3Env else copyPresentEnv
         }
 
-        override fun close() = onClose()
+        override fun close() {
+            endBootWork()
+            onClose()
+        }
     }
 
     /**
@@ -160,8 +169,12 @@ object GpuBridge : MachineServiceType {
             report.fallback = if (node == null) "no render node: Firefox decodes video in software" else null
             Log.i(TAG, "$id uses Zink on Turnip" + if (node != null) " with a render node" else "")
             val vaDriver = File(rootfs, "usr/local/lib/virtola/va/virtola_drv_video.so").isFile
+            // The UBWC hint found for this phone so far, tested in the background until one passes.
+            val ubwc = UbwcHint.current(context, rootfs)
+            val ubwcEnv = ubwc?.let { UbwcHint.env(it.setting) }.orEmpty()
+            report.measured.put("ubwc", ubwc?.report()?.put("in_use", ubwc.setting) ?: org.json.JSONObject.NULL)
             return Gpu(
-                report, TURNIP_ENV, COPY_PRESENT_ENV, DRI3_ENV,
+                report, TURNIP_ENV + ubwcEnv, COPY_PRESENT_ENV, DRI3_ENV,
                 noDri3 = Checks.whyNoDri3(probe?.json),
                 noVaApi = when {
                     node == null -> "no render node"
@@ -169,7 +182,15 @@ object GpuBridge : MachineServiceType {
                     else -> null
                 },
                 binds = node?.binds.orEmpty(),
-                xServerEnv = if (node != null) mapOf("VFB_DRI3_DEVICE" to KGSL) else emptyMap(),
+                // The X server copies the machine's images with its own Turnip.
+                xServerEnv = ubwcEnv + if (node != null) mapOf("VFB_DRI3_DEVICE" to KGSL) else emptyMap(),
+                onBoot = {
+                    if (ubwc == null) {
+                        {}
+                    } else {
+                        UbwcHint.testLater(context, id, rootfs, ubwc, mapOf("VK_ICD_FILENAMES" to TURNIP_ICD), report)
+                    }
+                },
             )
         }
         val virgl = startVirgl(context, id, rootfs, report)

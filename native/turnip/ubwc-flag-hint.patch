@@ -15,8 +15,36 @@
          tile_align_h = 32,
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
-@@ -2110,6 +2110,7 @@
-                     (phys_dev->info->props.enable_tp_ubwc_flag_hint
+@@ -2062,6 +2062,23 @@
+    cmd->state.dirty |= TU_CMD_DIRTY_DRAW_STATE;
+ }
+ 
++/* Virtola: TP_UBWC_FLAG_HINT is a GPU-wide register the phone's own
++ * driver writes too, and the right value is the one that driver uses,
++ * which differs between its versions. TU_UBWC_FLAG_HINT=0 or 1 says which;
++ * unset, the device's default applies. Virtola tests both and picks
++ * (virtola-gpu-probe --ubwc).
++ */
++static bool
++tu_ubwc_flag_hint(const struct tu_physical_device *phys_dev)
++{
++   static int forced = -2;
++   if (forced == -2) {
++      const char *value = getenv("TU_UBWC_FLAG_HINT");
++      forced = value && (value[0] == '0' || value[0] == '1') && !value[1] ? value[0] - '0' : -1;
++   }
++   return forced >= 0 ? forced : phys_dev->info->props.enable_tp_ubwc_flag_hint;
++}
++
+ template <chip CHIP>
+ static void
+ tu6_init_static_regs(struct tu_device *dev, struct tu_cs *cs)
+@@ -2107,9 +2124,10 @@
+             break;
+          case REG_A6XX_TPL1_DBG_ECO_CNTL1:
+             value = (value & ~A6XX_TPL1_DBG_ECO_CNTL1_TP_UBWC_FLAG_HINT) |
+-                    (phys_dev->info->props.enable_tp_ubwc_flag_hint
++                    (tu_ubwc_flag_hint(phys_dev)
                          ? A6XX_TPL1_DBG_ECO_CNTL1_TP_UBWC_FLAG_HINT
                          : 0);
 +            break;
