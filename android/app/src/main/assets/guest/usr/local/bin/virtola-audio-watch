@@ -125,10 +125,23 @@ watch_outputs() {
     done
 }
 
-# Background jobs of the current connection; stopped with it and on exit.
+# Background jobs of the current connection; stopped with it and on exit,
+# each with what it runs: a job's pactl, awk or sleep must not outlive it.
+# (Without a terminal, sh has no job control to make process groups.)
 jobs_running=
+# A process and its children; held still meanwhile, so it starts no more.
+kill_tree() {
+    kill -STOP "$1" 2>/dev/null || return
+    for child in $(pgrep -P "$1"); do
+        kill_tree "$child"
+    done
+    kill -TERM "$1" 2>/dev/null
+    kill -CONT "$1" 2>/dev/null
+}
 stop_jobs() {
-    [ -n "$jobs_running" ] && kill $jobs_running 2>/dev/null
+    for job in $jobs_running; do
+        kill_tree "$job"
+    done
     jobs_running=
 }
 events=$dir/virtola-audio-watch.events
