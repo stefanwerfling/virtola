@@ -20,22 +20,40 @@ This side asks ("op"), with an "id" where it waits for the answer:
     {"op": "power", "on": true, "id": 7}
     {"op": "discoverable", "on": true, "seconds": 180, "id": 8}
 
-and Virtola says what there is ("ev"):
+and, for Bluetooth LE devices (GATT; a handle names a characteristic or
+descriptor of the services Virtola sent, values are hex):
+
+    {"op": "gatt_read", "address": "...", "handle": 3, "id": 9}
+    {"op": "gatt_write", "address": "...", "handle": 3, "value": "0100",
+     "type": "request", "id": 10}  ("command": without response)
+    {"op": "gatt_notify", "address": "...", "handle": 3, "on": true, "id": 11}
+
+Virtola says what there is ("ev"):
 
     {"ev": "adapter", "present": true, "powered": true, "name": "Galaxy S23",
      "address": "02:00:00:00:00:00", "discovering": false,
      "discoverable": false, "allowed": true}
     {"ev": "device", "address": "...", "name": "Headset", "class": 2360324,
      "type": "classic", "bonded": true, "connected": false, "rssi": -60,
-     "uuids": ["0000110b-0000-1000-8000-00805f9b34fb"]}
+     "uuids": ["0000110b-0000-1000-8000-00805f9b34fb"],
+     "manufacturer": {"117": "0102"}, "service_data": {"<uuid>": "0a"},
+     "tx_power": -8}  (the last three from LE advertising)
     {"ev": "lost", "address": "..."}
     {"ev": "reply", "id": 3, "error": "org.bluez.Error.AuthenticationFailed",
-     "message": "..."}  (no "error" if it worked)
+     "message": "..."}  (no "error" if it worked; "value" for gatt_read)
+    {"ev": "services", "address": "...", "mtu": 247, "services": [
+        {"handle": 1, "uuid": "...", "primary": true, "characteristics": [
+            {"handle": 2, "uuid": "...", "properties": 18,
+             "descriptors": [{"handle": 3, "uuid": "..."}]}]}]}
+        (connected over GATT; "services": null once disconnected)
+    {"ev": "value", "address": "...", "handle": 2, "value": "64"}
+        (a notification or indication)
 
-A device event names only what changed, besides its address. Pairing is
-confirmed on the phone (Android's own dialog), so agents are taken but not
-asked. What is only the machine's (the adapter's alias, devices' alias,
-trusted, blocked) is kept in STATE.
+"connect" connects an LE device over GATT; Virtola answers once its
+services are sent. A device event names only what changed, besides its
+address. Pairing is confirmed on the phone (Android's own dialog), so
+agents are taken but not asked. What is only the machine's (the adapter's
+alias, devices' alias, trusted, blocked) is kept in STATE.
 """
 
 import json
@@ -145,7 +163,47 @@ XML = """
     <property name="Adapter" type="o" access="read"/>
     <property name="LegacyPairing" type="b" access="read"/>
     <property name="RSSI" type="n" access="read"/>
+    <property name="TxPower" type="n" access="read"/>
+    <property name="ManufacturerData" type="a{qv}" access="read"/>
+    <property name="ServiceData" type="a{sv}" access="read"/>
     <property name="ServicesResolved" type="b" access="read"/>
+  </interface>
+  <interface name="org.bluez.GattService1">
+    <property name="UUID" type="s" access="read"/>
+    <property name="Primary" type="b" access="read"/>
+    <property name="Device" type="o" access="read"/>
+    <property name="Includes" type="ao" access="read"/>
+    <property name="Handle" type="q" access="read"/>
+  </interface>
+  <interface name="org.bluez.GattCharacteristic1">
+    <method name="ReadValue">
+      <arg name="options" type="a{sv}" direction="in"/><arg name="value" type="ay" direction="out"/>
+    </method>
+    <method name="WriteValue">
+      <arg name="value" type="ay" direction="in"/><arg name="options" type="a{sv}" direction="in"/>
+    </method>
+    <method name="StartNotify"/>
+    <method name="StopNotify"/>
+    <property name="UUID" type="s" access="read"/>
+    <property name="Service" type="o" access="read"/>
+    <property name="Value" type="ay" access="read"/>
+    <property name="Notifying" type="b" access="read"/>
+    <property name="Flags" type="as" access="read"/>
+    <property name="Handle" type="q" access="read"/>
+    <property name="MTU" type="q" access="read"/>
+  </interface>
+  <interface name="org.bluez.GattDescriptor1">
+    <method name="ReadValue">
+      <arg name="options" type="a{sv}" direction="in"/><arg name="value" type="ay" direction="out"/>
+    </method>
+    <method name="WriteValue">
+      <arg name="value" type="ay" direction="in"/><arg name="options" type="a{sv}" direction="in"/>
+    </method>
+    <property name="UUID" type="s" access="read"/>
+    <property name="Characteristic" type="o" access="read"/>
+    <property name="Value" type="ay" access="read"/>
+    <property name="Flags" type="as" access="read"/>
+    <property name="Handle" type="q" access="read"/>
   </interface>
 </node>
 """
@@ -156,7 +214,13 @@ OBJECT_MANAGER = "org.freedesktop.DBus.ObjectManager"
 I_AGENTS, I_PROFILES, I_ADAPTER, I_MEDIA, I_DEVICE = (
     "org.bluez.AgentManager1", "org.bluez.ProfileManager1", "org.bluez.Adapter1", "org.bluez.Media1",
     "org.bluez.Device1")
+I_SERVICE, I_CHARACTERISTIC, I_DESCRIPTOR = (
+    "org.bluez.GattService1", "org.bluez.GattCharacteristic1", "org.bluez.GattDescriptor1")
 ERROR = "org.bluez.Error."
+# Characteristic properties (Bluetooth Core, Vol 3, Part G, 3.3.1.1), as BlueZ names them.
+FLAGS = [(0x01, "broadcast"), (0x02, "read"), (0x04, "write-without-response"), (0x08, "write"),
+         (0x10, "notify"), (0x20, "indicate"), (0x40, "authenticated-signed-writes"),
+         (0x80, "extended-properties")]
 
 bus = None
 adapter = None  # the Adapter, while the phone has one
@@ -395,7 +459,7 @@ class Adapter(Exported):
                 return
             if device.state.get("bonded"):
                 request({"op": "remove", "address": device.address}, invocation,
-                        lambda: forget(device.address, keep_saved=False))
+                        lambda reply: forget(device.address, keep_saved=False))
             else:
                 forget(device.address, keep_saved=False)
                 invocation.return_value(None)
@@ -409,7 +473,45 @@ class Device(Exported):
         self.state = state
         self.pairing = None  # the Pair call, while it runs
         self.temporary = 0  # timer to forget it, if found only
+        self.services = None  # its GATT objects (services first), while connected over GATT
+        self.handles = {}  # handle -> Characteristic or Descriptor
         super().__init__(device_path(address), [I_DEVICE])
+
+    def resolved(self, message):
+        """The services Virtola found (or None: disconnected)."""
+        old = self.properties(I_DEVICE)
+        self.drop_services()
+        found = message.get("services")
+        if isinstance(found, list):
+            mtu = int(message.get("mtu") or 23)
+            self.services = []
+            for s in found:
+                service = Service(self, s)
+                self.services.append(service)
+                for c in s.get("characteristics") or []:
+                    characteristic = Characteristic(service, c, mtu)
+                    self.services.append(characteristic)
+                    self.handles[characteristic.handle] = characteristic
+                    for d in c.get("descriptors") or []:
+                        descriptor = Descriptor(characteristic, d)
+                        self.services.append(descriptor)
+                        self.handles[descriptor.handle] = descriptor
+            for exported in self.services:
+                exported.added()
+        new = self.properties(I_DEVICE)
+        changed(self.path, I_DEVICE, {k: v for k, v in new.items() if old.get(k) != v})
+
+    def drop_services(self):
+        if self.services is None:
+            return
+        for exported in reversed(self.services):
+            exported.remove()
+        self.services = None
+        self.handles = {}
+
+    def remove(self):
+        self.drop_services()
+        super().remove()
 
     def get(self, connection, sender, path, interface, prop):
         s, mine = self.state, saved["devices"].get(self.address, {})
@@ -425,7 +527,7 @@ class Device(Exported):
             "UUIDs": ("as", uuids),
             "Paired": ("b", bool(s.get("bonded"))),
             "Bonded": ("b", bool(s.get("bonded"))),
-            "Connected": ("b", bool(s.get("connected"))),
+            "Connected": ("b", bool(s.get("connected") or self.services is not None)),
             "Trusted": ("b", bool(mine.get("trusted"))),
             "Blocked": ("b", bool(mine.get("blocked"))),
             "WakeAllowed": ("b", bool(mine.get("wake"))),
@@ -433,7 +535,14 @@ class Device(Exported):
             "Adapter": ("o", ADAPTER),
             "LegacyPairing": ("b", False),
             "RSSI": ("n", s["rssi"]) if s.get("rssi") is not None else None,
-            "ServicesResolved": ("b", bool(s.get("connected"))),
+            "TxPower": ("n", s["tx_power"]) if s.get("tx_power") is not None else None,
+            "ManufacturerData": ("a{qv}", {int(k): GLib.Variant("ay", unhex(v))
+                                           for k, v in s["manufacturer"].items()}) if s.get("manufacturer") else None,
+            "ServiceData": ("a{sv}", {k: GLib.Variant("ay", unhex(v))
+                                      for k, v in s["service_data"].items()}) if s.get("service_data") else None,
+            # Classic devices: their profiles are the phone's, connected as soon as it is.
+            "ServicesResolved": ("b", self.services is not None or (bool(s.get("connected"))
+                                                                    and s.get("type") == "classic")),
         }.get(prop)
         return GLib.Variant(*value) if value else None
 
@@ -466,7 +575,7 @@ class Device(Exported):
                 return
             self.pairing = invocation
 
-            def done():
+            def done(reply=None):
                 self.pairing = None
             request({"op": "pair", "address": self.address}, invocation, done, on_error=done)
         elif method == "CancelPairing":
@@ -484,6 +593,204 @@ class Device(Exported):
             request({"op": "disconnect", "address": self.address}, invocation)
         else:
             super().call(connection, sender, path, interface, method, params, invocation)
+
+
+# --- GATT (Bluetooth LE devices, connected through the phone) --------------
+
+def unhex(value):
+    try:
+        return bytes.fromhex(str(value))
+    except ValueError:
+        return b""
+
+
+def option(params, name):
+    """An option of ReadValue or WriteValue (their last argument)."""
+    return params.unpack()[-1].get(name)
+
+
+class Service(Exported):
+    def __init__(self, device, info):
+        self.device = device
+        self.handle = int(info.get("handle", 0))
+        self.uuid = str(info.get("uuid", "")).lower()
+        self.primary = bool(info.get("primary", True))
+        super().__init__(device.path + "/service%04x" % self.handle, [I_SERVICE])
+
+    def get(self, connection, sender, path, interface, prop):
+        value = {
+            "UUID": ("s", self.uuid),
+            "Primary": ("b", self.primary),
+            "Device": ("o", self.device.path),
+            "Includes": ("ao", []),
+            "Handle": ("q", self.handle & 0xffff),
+        }.get(prop)
+        return GLib.Variant(*value) if value else None
+
+
+class Attribute(Exported):
+    """A characteristic or descriptor: its value is read and written on the device."""
+
+    interface = None
+
+    def __init__(self, device, path, info):
+        self.device = device
+        self.handle = int(info.get("handle", 0))
+        self.uuid = str(info.get("uuid", "")).lower()
+        self.value = b""
+        super().__init__(path, [self.interface])
+
+    def set_value(self, value, always=False):
+        """always: for a notification, which programs want even if the value is the same."""
+        if always or value != self.value:
+            self.value = value
+            changed(self.path, self.interface, {"Value": GLib.Variant("ay", value)})
+
+    def call(self, connection, sender, path, interface, method, params, invocation):
+        if method == "ReadValue":
+            offset = option(params, "offset") or 0
+
+            def read(reply):
+                self.set_value(unhex(reply.get("value", "")))
+                return GLib.Variant("(ay)", (self.value[offset:],))
+            self.ask({"op": "gatt_read"}, invocation, read)
+        elif method == "WriteValue":
+            value, options = params.unpack()
+            if options.get("offset"):
+                error(invocation, "NotSupported", "Writing at an offset is not supported")
+                return
+            kind = options.get("type") or self.write_type()
+            if kind == "reliable":
+                kind = "request"
+            data = bytes(value)
+            self.ask({"op": "gatt_write", "value": data.hex(), "type": kind}, invocation,
+                     lambda reply: self.set_value(data))
+        else:
+            super().call(connection, sender, path, interface, method, params, invocation)
+
+    def write_type(self):
+        return "request"
+
+    def ask(self, message, invocation, on_success=None):
+        if self.device.services is None or self.device.handles.get(self.handle) is not self:
+            error(invocation, "NotConnected", "Not Connected")
+            return
+        message.update({"address": self.device.address, "handle": self.handle})
+        request(message, invocation, on_success)
+
+
+class Characteristic(Attribute):
+    interface = I_CHARACTERISTIC
+
+    def __init__(self, service, info, mtu):
+        self.service = service
+        self.properties_mask = int(info.get("properties", 0))
+        self.mtu = mtu
+        self.notifiers = {}  # owner -> watch id, programs that started notifications
+        self.notifying = False
+        super().__init__(service.device, service.path + "/char%04x" % int(info.get("handle", 0)), info)
+
+    def flags(self):
+        return [name for bit, name in FLAGS if self.properties_mask & bit]
+
+    def write_type(self):
+        return "command" if self.properties_mask & 0x0c == 0x04 else "request"
+
+    def get(self, connection, sender, path, interface, prop):
+        value = {
+            "UUID": ("s", self.uuid),
+            "Service": ("o", self.service.path),
+            "Value": ("ay", self.value),
+            "Notifying": ("b", self.notifying),
+            "Flags": ("as", self.flags()),
+            "Handle": ("q", self.handle & 0xffff),
+            "MTU": ("q", self.mtu & 0xffff),
+        }.get(prop)
+        return GLib.Variant(*value) if value else None
+
+    def set_notifying(self, on):
+        if on != self.notifying:
+            self.notifying = on
+            changed(self.path, I_CHARACTERISTIC, {"Notifying": GLib.Variant("b", on)})
+
+    def call(self, connection, sender, path, interface, method, params, invocation):
+        if method == "StartNotify":
+            if not self.properties_mask & 0x30:
+                error(invocation, "NotSupported", "Operation is not supported")
+                return
+            if sender in self.notifiers:
+                invocation.return_value(None)
+                return
+            if self.notifiers or self.notifying:
+                self.watch(sender)
+                invocation.return_value(None)
+                return
+
+            def started(reply):
+                self.watch(sender)
+                self.set_notifying(True)
+            self.ask({"op": "gatt_notify", "on": True}, invocation, started)
+        elif method == "StopNotify":
+            if sender not in self.notifiers:
+                error(invocation, "Failed", "No notify session started")
+                return
+            self.unwatch(sender)
+            invocation.return_value(None)
+        else:
+            super().call(connection, sender, path, interface, method, params, invocation)
+
+    def watch(self, owner):
+        self.notifiers[owner] = Gio.bus_watch_name_on_connection(
+            bus, owner, Gio.BusNameWatcherFlags.NONE, None, lambda *a: self.unwatch(owner))
+
+    def unwatch(self, owner):
+        watch = self.notifiers.pop(owner, None)
+        if watch is None:
+            return
+        Gio.bus_unwatch_name(watch)
+        if not self.notifiers and self.notifying:
+            self.set_notifying(False)
+            if self.device.handles.get(self.handle) is self:
+                request({"op": "gatt_notify", "address": self.device.address, "handle": self.handle,
+                         "on": False}, None)
+
+    def remove(self):
+        for watch in self.notifiers.values():
+            Gio.bus_unwatch_name(watch)
+        self.notifiers = {}
+        super().remove()
+
+
+class Descriptor(Attribute):
+    interface = I_DESCRIPTOR
+
+    def __init__(self, characteristic, info):
+        self.characteristic = characteristic
+        super().__init__(characteristic.device, characteristic.path + "/desc%04x" % int(info.get("handle", 0)),
+                         info)
+
+    def get(self, connection, sender, path, interface, prop):
+        value = {
+            "UUID": ("s", self.uuid),
+            "Characteristic": ("o", self.characteristic.path),
+            "Value": ("ay", self.value),
+            "Flags": ("as", ["read", "write"]),
+            "Handle": ("q", self.handle & 0xffff),
+        }.get(prop)
+        return GLib.Variant(*value) if value else None
+
+
+def on_services(message):
+    device = devices.get(str(message.get("address", "")).upper())
+    if device is not None:
+        device.resolved(message)
+
+
+def on_value(message):
+    device = devices.get(str(message.get("address", "")).upper())
+    attribute = device.handles.get(message.get("handle")) if device is not None else None
+    if attribute is not None:
+        attribute.set_value(unhex(message.get("value", "")), always=True)
 
 
 class Root(Exported):
@@ -526,7 +833,10 @@ class Root(Exported):
 
 def get_managed_objects(connection, sender, path, interface, method, params, invocation):
     objects = {}
-    for exported in [root] + ([adapter] if adapter else []) + list(devices.values()):
+    everything = [root] + ([adapter] if adapter else [])
+    for device in devices.values():
+        everything += [device] + (device.services or [])
+    for exported in everything:
         objects[exported.path] = exported.all()
     invocation.return_value(GLib.Variant("(a{oa{sa{sv}}})", (objects,)))
 
@@ -583,7 +893,8 @@ def forget(address, keep_saved=True):
 # --- Virtola --------------------------------------------------------------
 
 def request(message, invocation, on_success=None, on_error=None):
-    """Asks Virtola; answers invocation (if any) when it replies."""
+    """Asks Virtola; answers invocation (if any) when it replies, with what
+    on_success(reply) returns (a GLib.Variant, or None for no value)."""
     global next_id
     if app is None:
         if on_error:
@@ -607,10 +918,9 @@ def on_reply(message):
             invocation.return_dbus_error(name if name.startswith(ERROR) else ERROR + "Failed",
                                          str(message.get("message") or name))
         return
-    if on_success:
-        on_success()
+    result = on_success(message) if on_success else None
     if invocation is not None:
-        invocation.return_value(None)
+        invocation.return_value(result)
 
 
 def on_adapter(state):
@@ -665,6 +975,10 @@ def on_event(message):
         forget(str(message.get("address", "")).upper())
     elif ev == "reply":
         on_reply(message)
+    elif ev == "services":
+        on_services(message)
+    elif ev == "value":
+        on_value(message)
 
 
 def connect():

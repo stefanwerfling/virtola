@@ -311,6 +311,129 @@ class BluetoothBridge(ScriptTest):
         self.assertEqual(len([p for p in self.program.objects() if p.startswith(ADAPTER + "/")]), 0)
         self.assertIsNone(self.script.poll())
 
+    # --- Bluetooth LE ------------------------------------------------------
+
+    def sensor(self, **changes):
+        device = {"ev": "device", "address": SENSOR, "name": "Thermometer", "type": "le", "bonded": True,
+                  "connected": False}
+        device.update(changes)
+        self.virtola.send(device)
+        spin(lambda: SENSOR_PATH in self.program.objects())
+
+    def connected_sensor(self):
+        """The sensor, connected over GATT: one service, one characteristic with its notify descriptor."""
+        self.with_adapter()
+        self.sensor()
+        done = self.program.call_later(SENSOR_PATH, "org.bluez.Device1", "Connect")
+        request = self.virtola.wait("connect", address=SENSOR)
+        self.virtola.send({"ev": "services", "address": SENSOR, "mtu": 247, "services": [
+            {"handle": 1, "uuid": "0000181A-0000-1000-8000-00805F9B34FB", "primary": True, "characteristics": [
+                {"handle": 2, "uuid": "00002a6e-0000-1000-8000-00805f9b34fb", "properties": 0x12,
+                 "descriptors": [{"handle": 3, "uuid": "00002902-0000-1000-8000-00805f9b34fb"}]},
+                {"handle": 4, "uuid": "0000ffe1-0000-1000-8000-00805f9b34fb", "properties": 0x04}]}]})
+        self.reply(request)
+        done()
+
+    def test_gatt_services_after_connect(self):
+        self.connected_sensor()
+        objects = self.program.objects()
+        service = objects[SENSOR_PATH + "/service0001"]["org.bluez.GattService1"]
+        self.assertEqual((service["UUID"], service["Primary"], service["Device"]),
+                         ("0000181a-0000-1000-8000-00805f9b34fb", True, SENSOR_PATH))
+        char = objects[SENSOR_PATH + "/service0001/char0002"]["org.bluez.GattCharacteristic1"]
+        self.assertEqual((char["Flags"], char["MTU"], char["Notifying"]), (["read", "notify"], 247, False))
+        self.assertIn(SENSOR_PATH + "/service0001/char0002/desc0003", objects)
+        device = objects[SENSOR_PATH]["org.bluez.Device1"]
+        self.assertTrue(device["Connected"] and device["ServicesResolved"])
+        # Disconnected: the services go.
+        self.virtola.send({"ev": "services", "address": SENSOR, "services": None})
+        spin(lambda: SENSOR_PATH + "/service0001" in self.program.removed)
+        self.assertFalse(self.program.get(SENSOR_PATH, "org.bluez.Device1", "ServicesResolved"))
+        self.assertNotIn(SENSOR_PATH + "/service0001/char0002", self.program.objects())
+
+    def test_gatt_read_and_write(self):
+        self.connected_sensor()
+        char = SENSOR_PATH + "/service0001/char0002"
+        done = self.program.call_later(char, "org.bluez.GattCharacteristic1", "ReadValue",
+                                       GLib.Variant("(a{sv})", ({},)))
+        self.reply(self.virtola.wait("gatt_read", address=SENSOR, handle=2), value="d209")
+        self.assertEqual(bytes(done()[0]), b"\xd2\x09")
+        self.assertEqual(bytes(self.program.get(char, "org.bluez.GattCharacteristic1", "Value")), b"\xd2\x09")
+        # Written with a response, or without one where that is all it takes.
+        done = self.program.call_later(char + "/desc0003", "org.bluez.GattDescriptor1", "WriteValue",
+                                       GLib.Variant("(aya{sv})", (b"\x01\x00", {})))
+        self.reply(self.virtola.wait("gatt_write", handle=3, value="0100", type="request"))
+        done()
+        done = self.program.call_later(SENSOR_PATH + "/service0001/char0004", "org.bluez.GattCharacteristic1",
+                                       "WriteValue", GLib.Variant("(aya{sv})", (b"go", {})))
+        self.reply(self.virtola.wait("gatt_write", handle=4, value="676f", type="command"))
+        done()
+        # The device's errors are the program's.
+        done = self.program.call_later(char, "org.bluez.GattCharacteristic1", "ReadValue",
+                                       GLib.Variant("(a{sv})", ({},)))
+        self.reply(self.virtola.wait("gatt_read"), error="org.bluez.Error.NotPermitted", message="Read not permitted")
+        with self.assertRaises(GLib.Error) as error:
+            done()
+        self.assertIn("NotPermitted", error.exception.message)
+
+    def test_gatt_notifications(self):
+        self.connected_sensor()
+        char = SENSOR_PATH + "/service0001/char0002"
+        done = self.program.call_later(char, "org.bluez.GattCharacteristic1", "StartNotify")
+        self.reply(self.virtola.wait("gatt_notify", handle=2, on=True))
+        done()
+        self.assertTrue(self.program.get(char, "org.bluez.GattCharacteristic1", "Notifying"))
+        # The same value twice is two notifications.
+        for _ in range(2):
+            self.virtola.send({"ev": "value", "address": SENSOR, "handle": 2, "value": "e803"})
+        spin(lambda: self.program.changes.count((char, {"Value": [0xe8, 0x03]})) == 2)
+        # A second program shares them; they stop when the last one goes.
+        other = Program(self.bus)
+        other.call(char, "org.bluez.GattCharacteristic1", "StartNotify")
+        self.program.call(char, "org.bluez.GattCharacteristic1", "StopNotify")
+        settle(0.2)
+        self.virtola.poll()
+        self.assertFalse([m for m in self.virtola.messages if m.get("op") == "gatt_notify"])
+        other.connection.close_sync(None)
+        self.virtola.wait("gatt_notify", handle=2, on=False)
+        self.assertFalse(self.program.get(char, "org.bluez.GattCharacteristic1", "Notifying"))
+        # Not for a characteristic that does not notify.
+        with self.assertRaises(GLib.Error):
+            self.program.call(SENSOR_PATH + "/service0001/char0004", "org.bluez.GattCharacteristic1", "StartNotify")
+
+    def test_gatt_after_disconnect(self):
+        self.connected_sensor()
+        char = SENSOR_PATH + "/service0001/char0002"
+        done = self.program.call_later(char, "org.bluez.GattCharacteristic1", "ReadValue",
+                                       GLib.Variant("(a{sv})", ({},)))
+        read = self.virtola.wait("gatt_read")
+        done_disconnect = self.program.call_later(SENSOR_PATH, "org.bluez.Device1", "Disconnect")
+        request = self.virtola.wait("disconnect", address=SENSOR)
+        self.virtola.send({"ev": "services", "address": SENSOR, "services": None})
+        self.reply(read, error="org.bluez.Error.NotConnected", message="Not Connected")
+        self.reply(request)
+        done_disconnect()
+        with self.assertRaises(GLib.Error):
+            done()
+        self.assertIn(char, self.program.removed)
+        # What was its characteristic is no longer there to read.
+        with self.assertRaises(GLib.Error):
+            self.program.call(char, "org.bluez.GattCharacteristic1", "ReadValue", GLib.Variant("(a{sv})", ({},)))
+
+    def test_advertising_data(self):
+        self.with_adapter()
+        self.program.call(ADAPTER, "org.bluez.Adapter1", "StartDiscovery")
+        self.virtola.send({"ev": "device", "address": SENSOR, "type": "le", "bonded": False, "rssi": -60,
+                           "tx_power": -8, "manufacturer": {"117": "0102"},
+                           "service_data": {"0000feaa-0000-1000-8000-00805f9b34fb": "10"},
+                           "uuids": ["0000feaa-0000-1000-8000-00805f9b34fb"]})
+        spin(lambda: SENSOR_PATH in self.program.objects())
+        device = self.program.objects()[SENSOR_PATH]["org.bluez.Device1"]
+        self.assertEqual(device["TxPower"], -8)
+        self.assertEqual(bytes(device["ManufacturerData"][117]), b"\x01\x02")
+        self.assertEqual(bytes(device["ServiceData"]["0000feaa-0000-1000-8000-00805f9b34fb"]), b"\x10")
+        self.assertEqual(device["Alias"], "C0-FF-EE-00-00-02")
+
 
 if __name__ == "__main__":
     unittest.main()

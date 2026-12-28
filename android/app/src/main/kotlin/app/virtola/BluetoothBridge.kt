@@ -4,7 +4,16 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothGattService
 import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothStatusCodes
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -21,7 +30,12 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.Closeable
 import java.io.File
+import java.util.IdentityHashMap
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -35,7 +49,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  * dialog, and turning Bluetooth on or making the phone visible is asked of
  * the user. Apps cannot connect classic devices (headsets, keyboards) or
  * turn Bluetooth off, so those are left to Android's settings, opened for
- * the user. Sound and input from Bluetooth devices reach the machine
+ * the user. Bluetooth LE devices are connected here, over GATT, one
+ * connection per machine and device ([Gatt]); searching also scans for LE
+ * advertising, for what devices send there. Sound and input from Bluetooth devices reach the machine
  * already as the phone's (AudioBridge, the desktop's input).
  *
  * "Nearby devices" (Android 12 and later) is asked for only when a program
@@ -52,6 +68,17 @@ object BluetoothBridge : MachineServiceType {
     private const val ERROR = "org.bluez.Error."
     /** Android hides the phone's own address from apps and gives this. */
     private const val HIDDEN_ADDRESS = "02:00:00:00:00:00"
+    /** BluetoothGatt.GATT_INSUFFICIENT_AUTHORIZATION, from Android 13 on. */
+    private const val GATT_INSUFFICIENT_AUTHORIZATION = 8
+    private const val CONNECT_MS = 35_000L
+    private const val GATT_MS = 30_000L
+    private const val MTU_MS = 5_000L
+    /** The largest ATT MTU (Bluetooth Core 5.x); the device may take less. */
+    private const val MTU = 517
+    /** LE advertising of a device is passed on at most this often, unless it changes. */
+    private const val ADVERTISING_MS = 1_000L
+    /** Client Characteristic Configuration: turns notifications on and off. */
+    private val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
     override val id = "bluetooth"
     override val permission: String? =
@@ -81,7 +108,8 @@ object BluetoothBridge : MachineServiceType {
                 measured.put("adapter", adapter != null)
                 measured.put("enabled", adapter?.isEnabled ?: false)
                 measured.put("permission", allowed(machine.context))
-                listOf("connections", "discoveries", "found", "pairs", "pairs_failed", "refused").forEach {
+                listOf("connections", "discoveries", "found", "pairs", "pairs_failed", "refused", "gatt",
+                    "gatt_failed").forEach {
                     runtime.put(it, 0)
                 }
             }
@@ -143,6 +171,11 @@ object BluetoothBridge : MachineServiceType {
         private val sessions = CopyOnWriteArraySet<Session>()
         private val seeking = CopyOnWriteArraySet<Session>()
         private var receiver: BroadcastReceiver? = null
+        private var scan: ScanCallback? = null
+        /** When each device's advertising was last passed on, and what it was. */
+        private val advertised = ConcurrentHashMap<String, Pair<Long, Int>>()
+        /** Devices whose advertising says they take no connections (beacons). */
+        val unconnectable: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
         @Synchronized
         fun add(context: Context, session: Session) {
@@ -170,6 +203,52 @@ object BluetoothBridge : MachineServiceType {
                 if (seeking.isNotEmpty() && !adapter.isDiscovering) adapter.startDiscovery()
                 if (seeking.isEmpty() && adapter.isDiscovering) adapter.cancelDiscovery()
             }.onFailure { Log.w(TAG, "Discovery", it) }
+            // Classic discovery finds LE devices too, but not what they advertise.
+            runCatching {
+                val scanner = adapter.bluetoothLeScanner
+                if (seeking.isNotEmpty() && scan == null && scanner != null) {
+                    val callback = object : ScanCallback() {
+                        override fun onScanResult(type: Int, result: ScanResult) = advertising(result)
+                        override fun onBatchScanResults(results: MutableList<ScanResult>) =
+                            results.forEach(::advertising)
+                        override fun onScanFailed(code: Int) {
+                            Log.w(TAG, "LE scan failed: $code")
+                            synchronized(this@Phone) { if (scan === this) scan = null }
+                        }
+                    }
+                    scanner.startScan(null, ScanSettings.Builder()
+                        .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), callback)
+                    scan = callback
+                }
+                if (seeking.isEmpty()) {
+                    scan?.let { scanner?.stopScan(it) }
+                    scan = null
+                    advertised.clear()
+                }
+            }.onFailure { Log.w(TAG, "LE scan", it) }
+        }
+
+        /** Bluetooth turned off ends the LE scan; it is started again when it is back. */
+        @Synchronized
+        private fun restart(context: Context, on: Boolean) {
+            if (!on) {
+                scan = null
+            } else if (seeking.isNotEmpty()) {
+                seek(context, seeking.first(), true)
+            }
+        }
+
+        private fun advertising(result: ScanResult) {
+            val address = result.device?.address ?: return
+            if (Build.VERSION.SDK_INT >= 26) {
+                if (result.isConnectable) unconnectable -= address else unconnectable += address
+            }
+            val now = System.currentTimeMillis()
+            val record = result.scanRecord?.bytes?.contentHashCode() ?: 0
+            val last = advertised[address]
+            if (last != null && last.second == record && now - last.first < ADVERTISING_MS) return
+            advertised[address] = now to record
+            everyone { it.advertised(result) }
         }
 
         fun everyone(block: (Session) -> Unit) = sessions.forEach(block)
@@ -182,6 +261,12 @@ object BluetoothBridge : MachineServiceType {
                         intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
                     } else {
                         @Suppress("DEPRECATION") intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                    }
+                    if (intent.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
+                        when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.STATE_OFF)) {
+                            BluetoothAdapter.STATE_ON -> restart(c, true)
+                            BluetoothAdapter.STATE_OFF -> restart(c, false)
+                        }
                     }
                     when (intent.action) {
                         BluetoothAdapter.ACTION_STATE_CHANGED, BluetoothAdapter.ACTION_SCAN_MODE_CHANGED,
@@ -244,7 +329,9 @@ object BluetoothBridge : MachineServiceType {
         private val out = client.outputStream
         private val closed = AtomicBoolean(false)
         /** Pair requests waiting for Android: address -> request id. */
-        private val pairing = java.util.concurrent.ConcurrentHashMap<String, Int>()
+        private val pairing = ConcurrentHashMap<String, Int>()
+        /** GATT connections: address -> connection. */
+        private val gatts = ConcurrentHashMap<String, Gatt>()
 
         fun run() {
             Phone.add(context, this)
@@ -272,19 +359,21 @@ object BluetoothBridge : MachineServiceType {
         override fun close() {
             if (!closed.compareAndSet(false, true)) return
             Phone.remove(context, this)
+            gatts.values.forEach { it.close() }
             runCatching { client.close() }
         }
 
-        private fun send(message: JSONObject) {
+        fun send(message: JSONObject) {
             if (closed.get()) return
             runCatching { synchronized(out) { out.write((message.toString() + "\n").toByteArray()) } }
                 .onFailure { close() }
         }
 
-        private fun reply(request: JSONObject, error: String? = null, message: String? = null) {
+        fun reply(request: JSONObject, error: String? = null, message: String? = null, value: ByteArray? = null) {
             if (!request.has("id")) return
             val answer = JSONObject().put("ev", "reply").put("id", request.optInt("id"))
             if (error != null) answer.put("error", ERROR + error).put("message", message ?: error)
+            if (value != null) answer.put("value", hex(value))
             send(answer)
         }
 
@@ -332,11 +421,39 @@ object BluetoothBridge : MachineServiceType {
                         reply(request, "Failed", "Remove it in the phone's Bluetooth settings")
                     }
                 }
-                "connect", "disconnect" -> {
-                    // Android lets apps connect classic profiles only through its own settings.
+                "connect" -> {
+                    if (adapter == null) return reply(request, "NotReady", "The phone has no Bluetooth")
+                    if (!permitted()) return reply(request, "NotPermitted", "Virtola may not use Bluetooth")
+                    val device = remote(adapter, request) ?: return reply(request, "InvalidArguments", "No address")
+                    if (!overGatt(device)) {
+                        // Android lets apps connect classic profiles only through its own settings.
+                        openSettings()
+                        return reply(request, "NotSupported", "Connect it in the phone's Bluetooth settings")
+                    }
+                    if (device.address in Phone.unconnectable) {
+                        part.change { count(this, "gatt_failed") }
+                        return reply(request, "NotSupported", "The device only advertises; it takes no connections")
+                    }
+                    gatts.compute(device.address) { _, old ->
+                        if (old != null && !old.closed) old else Gatt(device)
+                    }!!.enqueue(request)
+                }
+                "disconnect" -> {
+                    val gatt = gatts[request.optString("address").uppercase()]
+                    if (gatt != null) {
+                        gatt.close()
+                        return reply(request)
+                    }
+                    // An LE device not connected (any more) is done with.
+                    val device = adapter?.let { remote(it, request) }
+                    if (device == null || overGatt(device)) return reply(request)
                     openSettings()
-                    val what = if (request.optString("op") == "connect") "Connect" else "Disconnect"
-                    reply(request, "NotSupported", "$what it in the phone's Bluetooth settings")
+                    reply(request, "NotSupported", "Disconnect it in the phone's Bluetooth settings")
+                }
+                "gatt_read", "gatt_write", "gatt_notify" -> {
+                    val gatt = gatts[request.optString("address").uppercase()]
+                        ?: return reply(request, "NotConnected", "Not Connected")
+                    gatt.enqueue(request)
                 }
                 "power" -> {
                     if (adapter == null) return reply(request, "NotReady", "The phone has no Bluetooth")
@@ -436,6 +553,38 @@ object BluetoothBridge : MachineServiceType {
             runCatching { adapter.bondedDevices }.getOrNull()?.forEach { sendDevice(it) }
         }
 
+        /** A device's LE advertising, seen while searching. */
+        @SuppressLint("MissingPermission")
+        fun advertised(result: ScanResult) {
+            if (!allowed(context)) return
+            val json = describe(result.device, rssi = result.rssi)
+            // It advertises over LE, whatever Android knows of it.
+            if (json.optString("type") == "unknown") json.put("type", "le")
+            result.scanRecord?.let { record ->
+                if (!json.has("name")) record.deviceName?.let { json.put("name", it) }
+                record.manufacturerSpecificData?.let { data ->
+                    if (data.size() > 0) {
+                        json.put("manufacturer", JSONObject().apply {
+                            for (i in 0 until data.size()) put(data.keyAt(i).toString(), hex(data.valueAt(i)))
+                        })
+                    }
+                }
+                record.serviceData?.takeIf { it.isNotEmpty() }?.let { data ->
+                    json.put("service_data", JSONObject().apply {
+                        data.forEach { (uuid, value) -> put(uuid.uuid.toString().lowercase(), hex(value)) }
+                    })
+                }
+                record.serviceUuids?.takeIf { it.isNotEmpty() }?.let { uuids ->
+                    val all = linkedSetOf<String>()
+                    json.optJSONArray("uuids")?.let { for (i in 0 until it.length()) all += it.getString(i) }
+                    uuids.forEach { all += it.uuid.toString().lowercase() }
+                    json.put("uuids", JSONArray(all.toList()))
+                }
+                if (record.txPowerLevel != Int.MIN_VALUE) json.put("tx_power", record.txPowerLevel)
+            }
+            send(json)
+        }
+
         fun found(device: BluetoothDevice, rssi: Int?) {
             part.change { count(this, "found") }
             sendDevice(device, rssi = rssi)
@@ -460,6 +609,283 @@ object BluetoothBridge : MachineServiceType {
             if (!allowed(context)) return
             send(describe(device, connected, rssi))
         }
+
+        /**
+         * A GATT connection to an LE device, for this machine. Android does
+         * one GATT operation at a time per connection, so a worker runs the
+         * machine's requests in turn, each waiting for Android's callback.
+         */
+        @SuppressLint("MissingPermission")
+        inner class Gatt(private val device: BluetoothDevice) : BluetoothGattCallback() {
+            private val jobs = LinkedBlockingQueue<JSONObject>()
+            private val done = LinkedBlockingQueue<Done>()
+            private val handles = ConcurrentHashMap<Int, Any>()
+            private val handleOf = IdentityHashMap<Any, Int>()
+            private val ending = AtomicBoolean(false)
+            @Volatile private var gatt: BluetoothGatt? = null
+            @Volatile private var ready = false
+            val closed get() = ending.get()
+
+            init {
+                Thread(::work).apply { name = "bluetooth-gatt"; isDaemon = true }.start()
+            }
+
+            fun enqueue(request: JSONObject) {
+                if (closed) reply(request, "NotConnected", "Not Connected") else jobs.put(request)
+            }
+
+            /** Disconnects; what still waits fails. */
+            fun close() {
+                if (!ending.compareAndSet(false, true)) return
+                gatts.remove(device.address, this)
+                gatt?.let { runCatching { it.disconnect() }; runCatching { it.close() } }
+                gatt = null
+                done.put(Done("disconnected", disconnectStatus))
+                if (ready) {
+                    ready = false
+                    send(JSONObject().put("ev", "services").put("address", device.address).put("services", JSONObject.NULL))
+                    sendDevice(device, connected = false)
+                }
+            }
+
+            private fun work() {
+                while (!closed) {
+                    val job = runCatching { jobs.poll(1, TimeUnit.SECONDS) }.getOrNull() ?: continue
+                    runCatching { run(job) }.onFailure {
+                        Log.w(TAG, "GATT ${job.optString("op")}", it)
+                        reply(job, "Failed", it.message ?: it.javaClass.simpleName)
+                    }
+                }
+                generateSequence { jobs.poll() }.forEach { reply(it, "NotConnected", "Not Connected") }
+            }
+
+            private fun run(job: JSONObject) {
+                if (job.optString("op") == "connect") return connect(job)
+                val g = gatt
+                if (g == null || !ready) return reply(job, "NotConnected", "Not Connected")
+                val attribute = handles[job.optInt("handle")]
+                    ?: return reply(job, "InvalidArguments", "No such characteristic or descriptor")
+                when (job.optString("op")) {
+                    "gatt_read" -> {
+                        val started = when (attribute) {
+                            is BluetoothGattCharacteristic -> g.readCharacteristic(attribute)
+                            is BluetoothGattDescriptor -> g.readDescriptor(attribute)
+                            else -> false
+                        }
+                        answer(job, started, "read")
+                    }
+                    "gatt_write" -> {
+                        val value = unhex(job.optString("value"))
+                        val type = if (job.optString("type") == "command") {
+                            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                        } else {
+                            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                        }
+                        answer(job, write(g, attribute, value, type), "write")
+                    }
+                    "gatt_notify" -> {
+                        val c = attribute as? BluetoothGattCharacteristic
+                            ?: return reply(job, "InvalidArguments", "Not a characteristic")
+                        val on = job.optBoolean("on")
+                        if (!g.setCharacteristicNotification(c, on)) {
+                            return reply(job, "Failed", "Android did not start notifications")
+                        }
+                        val cccd = c.getDescriptor(CCCD) ?: return reply(job)
+                        val value = when {
+                            !on -> BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
+                            c.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY != 0 ->
+                                BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                            else -> BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+                        }
+                        answer(job, write(g, cccd, value, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT), "write")
+                    }
+                    else -> reply(job, "NotSupported", "Unknown request")
+                }
+            }
+
+            private fun connect(job: JSONObject) {
+                if (ready) return reply(job)
+                done.clear()
+                val g = device.connectGatt(context, false, this, BluetoothDevice.TRANSPORT_LE)
+                    ?: return failed(job, "Android did not connect")
+                gatt = g
+                val connected = await("connected", CONNECT_MS)
+                if (connected?.kind != "connected" || connected.status != BluetoothGatt.GATT_SUCCESS) {
+                    Log.d(TAG, "GATT connection failed: ${connected?.kind} ${connected?.status ?: "timeout"}")
+                    return failed(job, "Could not connect to the device")
+                }
+                if (g.requestMtu(MTU)) await("mtu", MTU_MS)
+                if (!g.discoverServices()) return failed(job, "Android did not look for services")
+                val found = await("services", GATT_MS)
+                if (found?.kind != "services" || found.status != BluetoothGatt.GATT_SUCCESS) {
+                    return failed(job, "Could not get the device's services")
+                }
+                send(services(g))
+                ready = true
+                part.change { count(this, "gatt") }
+                sendDevice(device, connected = true)
+                reply(job)
+            }
+
+            private fun failed(job: JSONObject, message: String) {
+                part.change { count(this, "gatt_failed") }
+                close()
+                reply(job, "Failed", message)
+            }
+
+            private var mtu = 23
+            @Volatile private var disconnectStatus = BluetoothGatt.GATT_FAILURE
+
+            /** The services event; numbers the characteristics and descriptors (their handles). */
+            private fun services(g: BluetoothGatt): JSONObject {
+                var next = 1
+                handles.clear()
+                synchronized(handleOf) { handleOf.clear() }
+                val list = JSONArray()
+                for (service in g.services) {
+                    val chars = JSONArray()
+                    val s = JSONObject().put("handle", next++).put("uuid", service.uuid.toString())
+                        .put("primary", service.type == BluetoothGattService.SERVICE_TYPE_PRIMARY)
+                        .put("characteristics", chars)
+                    for (c in service.characteristics) {
+                        val descriptors = JSONArray()
+                        val handle = number(c, next++)
+                        chars.put(JSONObject().put("handle", handle).put("uuid", c.uuid.toString())
+                            .put("properties", c.properties).put("descriptors", descriptors))
+                        for (d in c.descriptors) {
+                            descriptors.put(JSONObject().put("handle", number(d, next++)).put("uuid", d.uuid.toString()))
+                        }
+                    }
+                    list.put(s)
+                }
+                return JSONObject().put("ev", "services").put("address", device.address).put("mtu", mtu)
+                    .put("services", list)
+            }
+
+            private fun number(attribute: Any, handle: Int): Int {
+                handles[handle] = attribute
+                synchronized(handleOf) { handleOf[attribute] = handle }
+                return handle
+            }
+
+            private fun write(g: BluetoothGatt, attribute: Any, value: ByteArray, type: Int): Boolean =
+                if (Build.VERSION.SDK_INT >= 33) {
+                    when (attribute) {
+                        is BluetoothGattCharacteristic ->
+                            g.writeCharacteristic(attribute, value, type) == BluetoothStatusCodes.SUCCESS
+                        is BluetoothGattDescriptor -> g.writeDescriptor(attribute, value) == BluetoothStatusCodes.SUCCESS
+                        else -> false
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    when (attribute) {
+                        is BluetoothGattCharacteristic -> {
+                            attribute.writeType = type
+                            attribute.value = value
+                            g.writeCharacteristic(attribute)
+                        }
+                        is BluetoothGattDescriptor -> {
+                            attribute.value = value
+                            g.writeDescriptor(attribute)
+                        }
+                        else -> false
+                    }
+                }
+
+            /** Waits for the callback of an operation Android [started], and answers the machine. */
+            private fun answer(job: JSONObject, started: Boolean, kind: String) {
+                if (!started) return reply(job, "Failed", "Android did not start it")
+                val result = await(kind, GATT_MS)
+                when {
+                    result == null -> reply(job, "Failed", "The device did not answer")
+                    result.kind == "disconnected" -> reply(job, "NotConnected", "Not Connected")
+                    result.status != BluetoothGatt.GATT_SUCCESS -> {
+                        val (name, message) = gattError(result.status)
+                        reply(job, name, message)
+                    }
+                    else -> reply(job, value = if (kind == "read") result.value ?: ByteArray(0) else null)
+                }
+            }
+
+            /** The callback of the operation running, or disconnection; null after [ms]. */
+            private fun await(kind: String, ms: Long): Done? {
+                val end = System.currentTimeMillis() + ms
+                while (true) {
+                    val left = end - System.currentTimeMillis()
+                    if (left <= 0) return null
+                    val next = done.poll(left, TimeUnit.MILLISECONDS) ?: return null
+                    if (next.kind == kind || next.kind == "disconnected") return next
+                }
+            }
+
+            // --- Android's callbacks ------------------------------------------
+
+            override fun onConnectionStateChange(g: BluetoothGatt, status: Int, state: Int) {
+                if (state == BluetoothGatt.STATE_CONNECTED) {
+                    done.put(Done("connected", status))
+                } else if (state == BluetoothGatt.STATE_DISCONNECTED) {
+                    disconnectStatus = status
+                    close()
+                }
+            }
+
+            override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+                if (status == BluetoothGatt.GATT_SUCCESS) this.mtu = mtu
+                done.put(Done("mtu", status))
+            }
+
+            override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+                done.put(Done("services", status))
+            }
+
+            override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray,
+                                              status: Int) {
+                done.put(Done("read", status, value))
+            }
+
+            @Deprecated("Android 12 and before")
+            override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
+                @Suppress("DEPRECATION")
+                done.put(Done("read", status, c.value))
+            }
+
+            override fun onDescriptorRead(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int, value: ByteArray) {
+                done.put(Done("read", status, value))
+            }
+
+            @Deprecated("Android 12 and before")
+            override fun onDescriptorRead(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
+                @Suppress("DEPRECATION")
+                done.put(Done("read", status, d.value))
+            }
+
+            override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
+                done.put(Done("write", status))
+            }
+
+            override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
+                done.put(Done("write", status))
+            }
+
+            override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) {
+                changed(c, value)
+            }
+
+            @Deprecated("Android 12 and before")
+            override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
+                @Suppress("DEPRECATION")
+                changed(c, c.value ?: return)
+            }
+
+            private fun changed(c: BluetoothGattCharacteristic, value: ByteArray) {
+                val handle = synchronized(handleOf) { handleOf[c] } ?: return
+                send(JSONObject().put("ev", "value").put("address", device.address).put("handle", handle)
+                    .put("value", hex(value)))
+            }
+        }
+
+        /** What Android called back with. */
+        class Done(val kind: String, val status: Int, val value: ByteArray? = null)
 
         private fun openSettings() = start(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
 
@@ -488,6 +914,40 @@ object BluetoothBridge : MachineServiceType {
             json.put("uuids", JSONArray(uuids.map { it.uuid.toString().lowercase() }.distinct()))
         }
         return json
+    }
+
+    /**
+     * Whether "connect" means GATT: Android lets apps connect only LE
+     * devices themselves. Devices seen only in LE advertising are often of
+     * unknown type to Android; classic ones it knows from discovery.
+     */
+    @SuppressLint("MissingPermission")
+    private fun overGatt(device: BluetoothDevice) =
+        when (runCatching { device.type }.getOrDefault(BluetoothDevice.DEVICE_TYPE_UNKNOWN)) {
+            BluetoothDevice.DEVICE_TYPE_LE, BluetoothDevice.DEVICE_TYPE_UNKNOWN -> true
+            else -> false
+        }
+
+    /** BlueZ's error for a GATT status (Bluetooth Core, Vol 3, Part F, 3.4.1.1). */
+    internal fun gattError(status: Int): Pair<String, String> = when (status) {
+        BluetoothGatt.GATT_READ_NOT_PERMITTED -> "NotPermitted" to "Read not permitted"
+        BluetoothGatt.GATT_WRITE_NOT_PERMITTED -> "NotPermitted" to "Write not permitted"
+        BluetoothGatt.GATT_INSUFFICIENT_AUTHENTICATION, BluetoothGatt.GATT_INSUFFICIENT_ENCRYPTION,
+        GATT_INSUFFICIENT_AUTHORIZATION,
+        ->
+            "NotAuthorized" to "Not authorized (pair the device first)"
+        BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED -> "NotSupported" to "Not supported by the device"
+        BluetoothGatt.GATT_INVALID_OFFSET -> "InvalidOffset" to "Invalid offset"
+        BluetoothGatt.GATT_INVALID_ATTRIBUTE_LENGTH -> "InvalidValueLength" to "Invalid value length"
+        else -> "Failed" to "GATT error $status"
+    }
+
+    internal fun hex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it.toInt() and 0xff) }
+
+    /** Hex to bytes; what is not hex is left out. */
+    internal fun unhex(text: String): ByteArray {
+        val clean = text.filter { it.isDigit() || it.lowercaseChar() in 'a'..'f' }
+        return ByteArray(clean.length / 2) { clean.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
     }
 
     /** One of BluetoothDevice's methods apps may call but the SDK does not show; null if it fails. */
