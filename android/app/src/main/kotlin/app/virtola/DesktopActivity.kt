@@ -261,7 +261,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
                 ) { choosePhoneMode() },
                 DesktopToolbar.Action(R.drawable.ic_desktop_machines, "Machines") { showMachines() },
             ),
-        )
+        ) { down -> x?.let { click(it, if (down) 5 else 4) } }
         locked = intent.getBooleanExtra(EXTRA_LOCKED, false)
         // Opened from the notification: a locked machine was not unlocked in
         // the app first, so it asks right away (see onStart).
