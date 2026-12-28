@@ -208,7 +208,11 @@ object CameraBridge : MachineServiceType {
             out.write("ERR Virtola may not use the camera\n".toByteArray())
             return
         }
-        val stream = runCatching { CameraStream.open(context, facing, width, height, fps, out, session.frames) }
+        val stream = runCatching { CameraStream.open(context, facing, width, height, fps, out, session.frames) {
+            // The camera failed: the machine must hear of it, not wait for frames
+            // forever. Ends the read below; closing the connection tells it.
+            runCatching { client.shutdownInput() }
+        } }
             .getOrElse {
                 Log.w(TAG, "Cannot start camera", it)
                 session.result = "failed"
@@ -236,9 +240,9 @@ object CameraBridge : MachineServiceType {
             } catch (_: java.io.IOException) {
                 // Connection closed.
             }
-            if (stream.failed && session.frames.get() == 0L) {
+            stream.why?.let {
                 session.result = "failed"
-                session.reason = "the camera stopped before the first frame"
+                session.reason = it
             }
         }
     }
@@ -283,6 +287,8 @@ object CameraBridge : MachineServiceType {
         private val fpsRange: Range<Int>?,
         private val out: OutputStream,
         private val frames: AtomicLong,
+        /** Called once when the camera fails while streaming (on any thread). */
+        private val onFailed: () -> Unit,
     ) : Closeable {
         private val manager = context.getSystemService(CameraManager::class.java)
         private val thread = HandlerThread("camera-frames").apply { start() }
@@ -294,6 +300,38 @@ object CameraBridge : MachineServiceType {
         private var session: CameraCaptureSession? = null
         @Volatile var failed = false
             private set
+        /** Why it [failed], for the report. */
+        @Volatile var why: String? = null
+            private set
+        @Volatile private var lastFrameAt = 0L
+
+        /** Marks the stream failed; the first time, tells [onFailed]. */
+        private fun fail(reason: String) {
+            synchronized(this) {
+                if (failed) return
+                failed = true
+                why = reason
+            }
+            Log.w(TAG, "Camera $cameraId: $reason")
+            onFailed()
+        }
+
+        /** The machine closed the connection: the normal end, not a failure of the camera. */
+        private fun machineGone() {
+            failed = true
+        }
+
+        /** Fails the stream when frames stop coming (a camera that went quiet). */
+        private val watchdog = object : Runnable {
+            override fun run() {
+                if (failed) return
+                if (android.os.SystemClock.uptimeMillis() - lastFrameAt > FRAME_STALL_MS) {
+                    fail(if (frames.get() == 0L) "no frame from the camera" else "the camera stopped sending frames")
+                } else {
+                    handler.postDelayed(this, FRAME_STALL_MS / 4)
+                }
+            }
+        }
 
         init {
             try {
@@ -306,6 +344,8 @@ object CameraBridge : MachineServiceType {
         }
 
         companion object {
+            /** Time without a frame after which the camera counts as failed. */
+            private const val FRAME_STALL_MS = 10_000L
             /** Most pixels a frame may have: 4K. */
             private const val MAX_PIXELS = 3840 * 2160
 
@@ -315,7 +355,7 @@ object CameraBridge : MachineServiceType {
              */
             fun open(
                 context: Context, facing: Int, width: Int, height: Int, fps: Int,
-                out: OutputStream, frames: AtomicLong,
+                out: OutputStream, frames: AtomicLong, onFailed: () -> Unit,
             ): CameraStream {
                 if (width <= 0 || height <= 0 || width.toLong() * height > MAX_PIXELS || (width or height) and 1 != 0) {
                     throw IllegalStateException("camera cannot deliver ${width}x$height")
@@ -333,7 +373,7 @@ object CameraBridge : MachineServiceType {
                     ?.filter { it.upper == fps }?.minByOrNull { it.lower }
                 return CameraStream(
                     context, cameraId, chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0,
-                    facing == CameraCharacteristics.LENS_FACING_FRONT, width, height, fpsRange, out, frames,
+                    facing == CameraCharacteristics.LENS_FACING_FRONT, width, height, fpsRange, out, frames, onFailed,
                 )
             }
         }
@@ -360,21 +400,24 @@ object CameraBridge : MachineServiceType {
                         }
                         device = camera
                         // On this thread, so it is written before any frame.
-                        runCatching { out.write("OK\n".toByteArray()) }.onFailure { failed = true }
+                        runCatching { out.write("OK\n".toByteArray()) }.onFailure { machineGone() }
                     }
-                    if (!failed) configure(camera)
+                    if (!failed) {
+                        runCatching { configure(camera) }.onFailure { fail("cannot set up the camera: ${it.message}") }
+                        lastFrameAt = android.os.SystemClock.uptimeMillis()
+                        handler.postDelayed(watchdog, FRAME_STALL_MS / 4)
+                    }
                     opened.countDown()
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
-                    failed = true
+                    fail("another app took the camera")
                     camera.close()
                     opened.countDown()
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
-                    Log.w(TAG, "Camera error $error")
-                    failed = true
+                    fail("camera error $error")
                     camera.close()
                     opened.countDown()
                 }
@@ -383,7 +426,7 @@ object CameraBridge : MachineServiceType {
             synchronized(openLock) {
                 if (!inTime && device == null) {
                     gaveUp = true
-                    failed = true
+                    synchronized(this) { failed = true }
                     Log.w(TAG, "Camera $cameraId did not open within $timeoutMs ms")
                     return "the camera did not open in time (in use by another app?)"
                 }
@@ -399,16 +442,18 @@ object CameraBridge : MachineServiceType {
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(s: CameraCaptureSession) {
                         session = s
-                        val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-                            addTarget(reader.surface)
-                            fpsRange?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
-                        }
-                        runCatching { s.setRepeatingRequest(request.build(), null, handler) }
-                            .onFailure { failed = true }
+                        // The camera may be gone again already: that throws.
+                        runCatching {
+                            val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                                addTarget(reader.surface)
+                                fpsRange?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+                            }
+                            s.setRepeatingRequest(request.build(), null, handler)
+                        }.onFailure { fail("cannot start the camera: ${it.message}") }
                     }
 
                     override fun onConfigureFailed(s: CameraCaptureSession) {
-                        failed = true
+                        fail("the camera refused the stream")
                     }
                 },
             )
@@ -457,10 +502,12 @@ object CameraBridge : MachineServiceType {
                     }
                 }
             }
-            runCatching { out.write(frame) }.onSuccess { frames.incrementAndGet() }.onFailure { failed = true }
+            lastFrameAt = android.os.SystemClock.uptimeMillis()
+            runCatching { out.write(frame) }.onSuccess { frames.incrementAndGet() }.onFailure { machineGone() }
         }
 
         override fun close() {
+            handler.removeCallbacks(watchdog)
             runCatching { session?.close() }
             runCatching { device?.close() }
             runCatching { reader.close() }
