@@ -112,7 +112,7 @@ object BluetoothBridge : MachineServiceType {
                 measured.put("enabled", adapter?.isEnabled ?: false)
                 measured.put("permission", allowed(machine.context))
                 listOf("connections", "discoveries", "found", "pairs", "pairs_failed", "refused", "gatt",
-                    "gatt_failed", "rfcomm", "rfcomm_failed").forEach {
+                    "gatt_failed", "rfcomm", "rfcomm_failed", "streams", "streams_failed").forEach {
                     runtime.put(it, 0)
                 }
             }
@@ -348,27 +348,83 @@ object BluetoothBridge : MachineServiceType {
         private val gatts = ConcurrentHashMap<String, Gatt>()
 
         fun run() {
+            val input = client.inputStream.buffered()
+            val first = readLine(input) ?: return
+            // A data channel: one connection to a device's service, nothing else.
+            if (first.optString("op") == "stream") return stream(first, input)
             Phone.add(context, this)
             serial.listeners += portState
             part.change { count(this, "connections") }
-            val input = client.inputStream.buffered()
-            val line = StringBuilder()
+            var next: JSONObject? = first
             while (!closed.get()) {
-                val c = input.read()
-                if (c < 0) break
-                if (c != '\n'.code) {
-                    if (line.length < MAX_LINE) line.append(c.toChar())
-                    continue
-                }
-                val request = runCatching { JSONObject(line.toString()) }.getOrNull()
-                line.setLength(0)
-                if (request != null) {
-                    runCatching { handle(request) }.onFailure {
-                        Log.w(TAG, "Bluetooth request ${request.optString("op")}", it)
-                        if (request.has("id")) reply(request, "Failed", it.message ?: it.javaClass.simpleName)
-                    }
+                val request = next ?: readLine(input) ?: break
+                next = null
+                runCatching { handle(request) }.onFailure {
+                    Log.w(TAG, "Bluetooth request ${request.optString("op")}", it)
+                    if (request.has("id")) reply(request, "Failed", it.message ?: it.javaClass.simpleName)
                 }
             }
+        }
+
+        /** The next JSON line; an empty object for one that is not JSON, null at the end. */
+        private fun readLine(input: java.io.InputStream): JSONObject? {
+            val line = StringBuilder()
+            while (true) {
+                val c = input.read()
+                if (c < 0) return null
+                if (c == '\n'.code) return runCatching { JSONObject(line.toString()) }.getOrDefault(JSONObject())
+                if (line.length < MAX_LINE) line.append(c.toChar())
+            }
+        }
+
+        /**
+         * Connects to a service of a device (RFCOMM, by its UUID), answers
+         * {"ok": true} or {"error": ..., "message": ...} as a line, and then
+         * passes bytes both ways until either side ends. This is how the
+         * machine's OBEX stand-in (obex-bridge.py) sends files.
+         */
+        @SuppressLint("MissingPermission")
+        private fun stream(request: JSONObject, input: java.io.InputStream) {
+            fun answer(error: String?, message: String? = null) {
+                val json = if (error == null) JSONObject().put("ok", true)
+                else JSONObject().put("error", ERROR + error).put("message", message ?: error)
+                runCatching { out.write((json.toString() + "\n").toByteArray()); out.flush() }
+            }
+            val adapter = adapter(context) ?: return answer("NotReady", "The phone has no Bluetooth")
+            if (!permitted()) return answer("NotPermitted", "Virtola may not use Bluetooth")
+            val address = request.optString("address").uppercase()
+            val uuid = runCatching { UUID.fromString(request.optString("uuid")) }.getOrNull()
+            if (!BluetoothAdapter.checkBluetoothAddress(address) || uuid == null) {
+                return answer("InvalidArguments", "Address and service needed")
+            }
+            runCatching { adapter.cancelDiscovery() }
+            val socket = adapter.getRemoteDevice(address).createRfcommSocketToServiceRecord(uuid)
+            try {
+                socket.connect()
+            } catch (e: Exception) {
+                runCatching { socket.close() }
+                part.change { count(this, "streams_failed") }
+                return answer("Failed", "Could not connect to the device's service")
+            }
+            part.change { count(this, "streams") }
+            answer(null)
+            Thread {
+                val buf = ByteArray(16384)
+                while (true) {
+                    val n = runCatching { socket.inputStream.read(buf) }.getOrDefault(-1)
+                    if (n < 0) break
+                    if (runCatching { out.write(buf, 0, n); out.flush() }.isFailure) break
+                }
+                runCatching { client.shutdownOutput() }
+                runCatching { socket.close() }
+            }.apply { name = "bluetooth-stream"; isDaemon = true }.start()
+            val buf = ByteArray(16384)
+            while (true) {
+                val n = runCatching { input.read(buf) }.getOrDefault(-1)
+                if (n < 0) break
+                if (runCatching { socket.outputStream.write(buf, 0, n) }.isFailure) break
+            }
+            runCatching { socket.close() }
         }
 
         override fun close() {
