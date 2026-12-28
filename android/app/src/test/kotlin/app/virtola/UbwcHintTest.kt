@@ -60,12 +60,58 @@ class UbwcHintTest {
     @Test
     fun failuresFromTheProbesAnswer() {
         fun answer(ubwc: String) = JSONObject("""{"ok":true,"device":"Turnip","ubwc":$ubwc}""")
-        assertEquals(0L, UbwcHint.failures(answer("""{"frames":1000,"zero_reads":0,"wrong_reads":0}""")))
-        assertEquals(5L, UbwcHint.failures(answer("""{"frames":1000,"zero_reads":3,"wrong_reads":2}""")))
-        // No frames, no answer or Vulkan failing say nothing.
-        assertNull(UbwcHint.failures(answer("""{"frames":0,"zero_reads":0,"wrong_reads":0}""")))
+        assertEquals(0L, UbwcHint.failures(answer("""{"seconds":300,"frames":1000,"zero_reads":0,"wrong_reads":0}""")))
+        assertEquals(5L, UbwcHint.failures(answer("""{"seconds":300,"frames":1000,"zero_reads":3,"wrong_reads":2}""")))
+        // No frames, no answer or Vulkan failing (the GPU reset or hung) say nothing.
+        assertNull(UbwcHint.failures(answer("""{"seconds":300,"frames":0,"zero_reads":0,"wrong_reads":0}""")))
         assertNull(UbwcHint.failures(null))
-        assertNull(UbwcHint.failures(JSONObject("""{"ok":false,"step":"vkCreateDevice"}""")))
+        assertNull(UbwcHint.failures(JSONObject("""{"ok":false,"step":"ubwc: the GPU did not finish"}""")))
+        // Nor does a test that ran short: it may have missed the failures.
+        assertNull(UbwcHint.failures(answer("""{"seconds":120,"frames":1000,"zero_reads":0,"wrong_reads":0}""")))
+        assertNull(UbwcHint.failures(answer("""{"frames":1000,"zero_reads":0,"wrong_reads":0}""")))
+    }
+
+    @Test
+    fun aSettingTheTestCannotRunWithIsGivenUp() {
+        var state = UbwcHint.State.of(null, key)
+        repeat(UbwcHint.INCONCLUSIVE_LIMIT - 1) {
+            state = state.afterInconclusive("timeout", 0)
+            assertEquals("default", state.setting)
+        }
+        assertEquals(UbwcHint.INCONCLUSIVE_LIMIT - 1, state.inconclusive)
+        state = state.afterInconclusive("exit 139", 0)
+        assertEquals("1", state.setting)
+        assertEquals(0, state.inconclusive)
+        assertFalse(state.passed)
+        assertEquals(UbwcHint.INCONCLUSIVE_LIMIT, state.tests.length())
+        assertEquals("exit 139", state.tests.getJSONObject(2).getString("inconclusive"))
+    }
+
+    @Test
+    fun aResultEndsTheInconclusiveRow() {
+        val state = UbwcHint.State.of(null, key).afterInconclusive("timeout", 0).afterInconclusive("timeout", 0)
+        val passed = state.after(test, 0)
+        assertTrue(passed.passed)
+        assertEquals(0, passed.inconclusive)
+        // Counted across starts, as saved.
+        val saved = UbwcHint.State.of(state.json(), key)
+        assertEquals(2, saved.inconclusive)
+        assertEquals("1", saved.afterInconclusive("timeout", 0).setting)
+        // A count from a damaged file stays in bounds.
+        assertEquals(UbwcHint.INCONCLUSIVE_LIMIT,
+            UbwcHint.State.of(state.json().put("inconclusive", 99), key).inconclusive)
+    }
+
+    @Test
+    fun settingsNeverGoBack() {
+        // Unsteady results: a failure moves on, a pass after it keeps the new setting.
+        val state = UbwcHint.State.of(null, key).after(test, 2).after(test, 0)
+        assertEquals("1", state.setting)
+        assertTrue(state.passed)
+        // UBWC off is the end: it stays even if it failed.
+        var last = UbwcHint.State.of(null, key)
+        repeat(10) { last = last.after(test, 1) }
+        assertEquals("noubwc", last.setting)
     }
 
     @Test
