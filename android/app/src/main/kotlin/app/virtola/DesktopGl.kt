@@ -30,6 +30,7 @@ class DesktopGl(
     private var surface: EGLSurface = EGL14.EGL_NO_SURFACE
     private var program = 0
     private var rectUniform = 0
+    private var sourceUniform = 0
     private var texture = 0
     /** EGLImage of [screen] while the texture shows it, else 0. */
     private var image = 0L
@@ -93,8 +94,11 @@ class DesktopGl(
         stale = false
     }
 
-    /** Draws the texture at [dst] (view pixels) on black; [swap] shows it. */
-    fun draw(dst: Rect) {
+    /**
+     * Draws [src] (screen pixels; all of it if null) at [dst] (view pixels)
+     * on black; [swap] shows it.
+     */
+    fun draw(dst: Rect, src: Rect? = null) {
         val size = IntArray(2)
         EGL14.eglQuerySurface(display, surface, EGL14.EGL_WIDTH, size, 0)
         EGL14.eglQuerySurface(display, surface, EGL14.EGL_HEIGHT, size, 1)
@@ -104,6 +108,12 @@ class DesktopGl(
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
         if (vw > 0 && vh > 0 && !dst.isEmpty) {
+            val s = src ?: Rect(0, 0, width, height)
+            GLES30.glUniform4f(
+                sourceUniform,
+                s.left.toFloat() / width, s.top.toFloat() / height,
+                s.right.toFloat() / width, s.bottom.toFloat() / height,
+            )
             GLES30.glUniform4f(
                 rectUniform,
                 dst.left / vw * 2 - 1, 1 - dst.top / vh * 2,
@@ -147,6 +157,7 @@ class DesktopGl(
         check(ok[0] != 0) { "Link failed: ${GLES30.glGetProgramInfoLog(program)}" }
         GLES30.glUseProgram(program)
         rectUniform = GLES30.glGetUniformLocation(program, "rect")
+        sourceUniform = GLES30.glGetUniformLocation(program, "source")
 
         val ids = IntArray(1)
         GLES30.glGenTextures(1, ids, 0)
@@ -175,13 +186,18 @@ class DesktopGl(
     }
 
     private companion object {
-        /** A strip of four corners spanning [rect] (left, top, right, bottom in clip space). */
+        /**
+         * A strip of four corners spanning [rect] (left, top, right, bottom in
+         * clip space), showing [source] of the texture (the same, 0 to 1).
+         */
         const val VERTEX = """#version 300 es
 uniform vec4 rect;
+uniform vec4 source;
 out vec2 uv;
 void main() {
-    uv = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
-    gl_Position = vec4(mix(rect.xy, rect.zw, uv), 0.0, 1.0);
+    vec2 corner = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
+    uv = mix(source.xy, source.zw, corner);
+    gl_Position = vec4(mix(rect.xy, rect.zw, corner), 0.0, 1.0);
 }"""
 
         /** The framebuffer is BGRX; X is not alpha. */

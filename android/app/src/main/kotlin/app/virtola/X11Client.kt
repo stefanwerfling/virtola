@@ -21,6 +21,8 @@ class X11Client private constructor(
     private val socket: LocalSocket,
     private val input: DataInputStream,
     private val output: OutputStream,
+    /** False: only the monitor properties ([watchLayout]), no input, damage or clipboard. */
+    private val desktop: Boolean,
 ) : AutoCloseable {
 
     var root = 0
@@ -59,6 +61,14 @@ class X11Client private constructor(
     /** Text another X client put on the clipboard. */
     @Volatile var onClipboard: ((String) -> Unit)? = null
     @Volatile var onClosed: (() -> Unit)? = null
+    /** The text of _VIRTOLA_LAYOUT, now and whenever it changes ([watchLayout]). */
+    @Volatile var onLayout: ((String) -> Unit)? = null
+
+    // Monitors (native/xserver/android.patch: hw/vfb/InitOutput.c)
+    private var outputsAtom = 0
+    private var layoutAtom = 0
+    /** Sequence number of the pending GetProperty for the layout. */
+    @Volatile private var layoutRequest = -1
 
     private fun setup() {
         val req = le(12)
@@ -84,6 +94,7 @@ class X11Client private constructor(
         maxKeycode = b.get(27).toInt() and 0xff
         val screenOffset = 32 + pad4(vendorLen) + formats * 8
         root = b.getInt(screenOffset)
+        if (!desktop) return
 
         xtestOpcode = queryExtension("XTEST")?.first
             ?: throw IOException("X server has no XTEST extension")
@@ -126,6 +137,7 @@ class X11Client private constructor(
                             )
                         }
                         fixesEvent -> onSelectionOwner(le(buf))
+                        PROPERTY_NOTIFY -> if (le(buf).getInt(8) == layoutAtom && layoutAtom != 0) requestLayout()
                         SELECTION_REQUEST -> onSelectionRequest(le(buf))
                         SELECTION_NOTIFY -> onSelectionNotify(le(buf))
                     }
@@ -208,6 +220,34 @@ class X11Client private constructor(
                 .putInt(0).putInt(0) // unused
                 .putShort(x.toShort()).putShort(y.toShort()),
             // The remaining 8 bytes (unused, device id 0) stay zero.
+        )
+    }
+
+    // --- Monitors ------------------------------------------------------------
+
+    /**
+     * Reports _VIRTOLA_LAYOUT (where each monitor is on the screen) to
+     * [onLayout], now and when it changes. Call before [startEvents].
+     */
+    fun watchLayout() {
+        outputsAtom = internAtom("_VIRTOLA_OUTPUTS")
+        layoutAtom = internAtom("_VIRTOLA_LAYOUT")
+        // ChangeWindowAttributes of the root: event mask PropertyChange.
+        request(le(16).put(2).put(0).putShort(4).putInt(root).putInt(0x800).putInt(0x400000))
+        requestLayout()
+    }
+
+    /** Tells the X server which monitors there are (lines as hw/vfb/InitOutput.c reads them). */
+    fun setOutputs(text: String) {
+        check(outputsAtom != 0) { "watchLayout first" }
+        changeProperty(root, outputsAtom, ATOM_STRING, 8, text.toByteArray(Charsets.UTF_8))
+    }
+
+    private fun requestLayout() {
+        // GetProperty of the root, not deleted, any type, up to 16 KiB.
+        layoutRequest = request(
+            le(24).put(20).put(0).putShort(6).putInt(root).putInt(layoutAtom)
+                .putInt(0).putInt(0).putInt(4096),
         )
     }
 
@@ -299,6 +339,12 @@ class X11Client private constructor(
                 synced.notifyAll()
                 return
             }
+        }
+        if ((b.getShort(2).toInt() and 0xffff) == layoutRequest) {
+            layoutRequest = -1
+            val length = b.getInt(16).coerceIn(0, reply.size - 32)
+            onLayout?.invoke(if (reply[1].toInt() == 8) String(reply, 32, length, Charsets.ISO_8859_1) else "")
+            return
         }
         if ((b.getShort(2).toInt() and 0xffff) != propertyRequest) return
         propertyRequest = -1
@@ -441,6 +487,7 @@ class X11Client private constructor(
         private const val MOTION = 6
         private const val SETUP_TIMEOUT_MS = 5000
         private const val SYNC_TIMEOUT_MS = 100L
+        private const val PROPERTY_NOTIFY = 28
         private const val SELECTION_REQUEST = 30
         private const val SELECTION_NOTIFY = 31
         private const val ATOM_ATOM = 4
@@ -460,10 +507,11 @@ class X11Client private constructor(
         private fun le(bytes: ByteArray): ByteBuffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
         private fun pad4(n: Int) = (n + 3) and 3.inv()
 
-        fun connect(socketPath: String): X11Client {
+        /** [desktop] false: a connection only for the monitor properties. */
+        fun connect(socketPath: String, desktop: Boolean = true): X11Client {
             val socket = LocalSocket()
             socket.connect(LocalSocketAddress(socketPath, LocalSocketAddress.Namespace.FILESYSTEM))
-            val client = X11Client(socket, DataInputStream(socket.inputStream.buffered()), socket.outputStream)
+            val client = X11Client(socket, DataInputStream(socket.inputStream.buffered()), socket.outputStream, desktop)
             try {
                 // A server that never answers must not block the caller forever.
                 socket.soTimeout = SETUP_TIMEOUT_MS

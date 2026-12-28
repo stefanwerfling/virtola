@@ -35,6 +35,8 @@ class MachineRunner(
         val opened: List<java.io.Closeable>,
         /** The X server outside the machine; null if the machine runs its own. */
         val xServer: XServer?,
+        /** The desktop's monitors; null with one fixed screen. */
+        val monitors: Monitors?,
         /** Locked machines leave no pictures of their screen behind. */
         val locked: Boolean,
         /** The machine's name, for the notification. */
@@ -105,6 +107,12 @@ class MachineRunner(
 
     /** The screen in a hardware buffer, if the X server runs outside the machine. */
     fun screen(id: String): HardwareScreen? = running[id]?.xServer?.screen
+
+    /** The X server outside the machine, if it runs there. */
+    fun xServer(id: String): XServer? = running[id]?.xServer
+
+    /** The machine's monitors, if it can have several. */
+    fun monitors(id: String): Monitors? = running[id]?.monitors
 
     private fun capturePreview(id: String, s: Session): ByteArray? =
         screen(id)?.let { DesktopPreview.capture(it, machineDir(id)) }
@@ -186,6 +194,10 @@ class MachineRunner(
             } else {
                 null
             }
+            // Several monitors need the screen in a hardware buffer, which can grow.
+            val monitors = xServer?.takeIf { it.screen != null }?.let {
+                Monitors(context, id, xSocket(id, session), session.width, session.height).also { m -> opened += m }
+            }
             val boot = MachineService.Boot(dri3 = xServer != null, gpu = hardware.part(GpuBridge.id).backend)
             val serviceEnv = services.fold(emptyMap<String, String>()) { env, service -> env + service.boot(boot) }
             val process = runtime.startProcess(
@@ -211,7 +223,7 @@ class MachineRunner(
             limits.report(limitsReport)
             hardware.publish()
             Running(
-                process, session, opened.toList(), xServer, locked || encrypted, machineName, limits, limitsReport,
+                process, session, opened.toList(), xServer, monitors, locked || encrypted, machineName, limits, limitsReport,
             ) to log
         } catch (e: Exception) {
             started?.let { p ->

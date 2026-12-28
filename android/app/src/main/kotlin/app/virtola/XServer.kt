@@ -23,6 +23,8 @@ import java.util.concurrent.TimeUnit
  *
  * The screen is a hardware buffer ([screen]) that DesktopGl samples
  * directly; if that is not possible, it is the framebuffer file as before.
+ * When the screen grows or shrinks (monitors, see Monitors), the server
+ * sends a new buffer, which replaces [screen].
  */
 class XServer private constructor(
     private val process: Process,
@@ -31,15 +33,50 @@ class XServer private constructor(
     @Volatile private var closing = false
 
     /** The server's screen; null if it is in the framebuffer file. */
-    var screen: HardwareScreen? = null
+    @Volatile var screen: HardwareScreen? = null
         private set
+
+    /** Called (on a background thread) with each new [screen]. */
+    val screenListeners = java.util.concurrent.CopyOnWriteArrayList<(HardwareScreen) -> Unit>()
+
+    /** Where the server sends new screens, while it runs. */
+    private var screenSocket: String? = null
+    private var screenListener = -1
 
     val isAlive get() = process.isAlive
 
     override fun close() {
         closing = true
+        stopScreens()
         process.destroy() // SIGTERM: Xvfb exits cleanly
         if (!process.waitFor(2, TimeUnit.SECONDS)) pid?.let { runCatching { Os.kill(it, OsConstants.SIGKILL) } }
+    }
+
+    /** Takes the new screens the server sends, until it ends. */
+    private fun acceptScreens(id: String) {
+        Thread {
+            try {
+                while (!closing && process.isAlive) {
+                    val buffer = synchronized(this) {
+                        if (screenListener < 0) null else HardwareScreen.accept(screenListener, 250)
+                    } ?: continue
+                    val screen = HardwareScreen(buffer)
+                    this.screen = screen
+                    Log.i(TAG, "$id: screen now ${screen.width}x${screen.height}")
+                    screenListeners.forEach { runCatching { it(screen) }.onFailure { e -> Log.w(TAG, "Screen listener failed", e) } }
+                }
+            } finally {
+                stopScreens()
+            }
+        }.apply { name = "x-screens-$id"; isDaemon = true }.start()
+    }
+
+    private fun stopScreens() = synchronized(this) {
+        if (screenListener >= 0) {
+            HardwareScreen.close(screenListener)
+            screenListener = -1
+            screenSocket?.let { File(it).delete() }
+        }
     }
 
     companion object {
@@ -154,17 +191,15 @@ class XServer private constructor(
                 return null
             }
             if (listener != null) {
-                try {
-                    var buffer: android.hardware.HardwareBuffer? = null
-                    while (buffer == null) {
-                        if (!process.isAlive || SystemClock.elapsedRealtime() > deadline) return fail()
-                        buffer = HardwareScreen.accept(listener, 100)
-                    }
-                    server.screen = HardwareScreen(buffer)
-                } finally {
-                    HardwareScreen.close(listener)
-                    File(screenSocket).delete()
+                server.screenSocket = screenSocket
+                server.screenListener = listener
+                var buffer: android.hardware.HardwareBuffer? = null
+                while (buffer == null) {
+                    if (!process.isAlive || SystemClock.elapsedRealtime() > deadline) return fail()
+                    buffer = HardwareScreen.accept(listener, 100)
                 }
+                server.screen = HardwareScreen(buffer)
+                server.acceptScreens(id)
             }
             while (!socket.exists()) {
                 if (!process.isAlive || SystemClock.elapsedRealtime() > deadline) return fail()

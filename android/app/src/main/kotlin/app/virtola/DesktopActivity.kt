@@ -48,7 +48,28 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var socketFile: File
     private lateinit var fbFile: File
     /** The screen in a hardware buffer, if the X server runs outside the machine. */
-    private var screen: HardwareScreen? = null
+    @Volatile private var screen: HardwareScreen? = null
+    /** A new [screen] came (the desktop grew or shrank): drawing starts over. */
+    @Volatile private var screenChanged = false
+    private var xServer: XServer? = null
+    private val onScreen: (HardwareScreen) -> Unit = { s ->
+        screen = s
+        screenChanged = true
+        markDirty()
+    }
+
+    /** The desktop's monitors, if it can have several. */
+    private var monitors: Monitors? = null
+    /** The phone's part of the X screen (output 0); the whole screen with one monitor. */
+    @Volatile private var src = Rect()
+    private val onLayout: (Map<Int, Rect>) -> Unit = { layout ->
+        layout[0]?.let { r ->
+            if (r != src) {
+                src = Rect(r)
+                runOnUiThread(::relayout)
+            }
+        }
+    }
 
     @Volatile private var x: X11Client? = null
     @Volatile private var holder: SurfaceHolder? = null
@@ -88,7 +109,13 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         NotificationBridge.tapped(intent)
         socketFile = runner.xSocket(machineId, session)
         fbFile = runner.framebuffer(machineId, session)
+        xServer = runner.xServer(machineId)?.also { it.screenListeners += onScreen }
         screen = runner.screen(machineId)
+        src = Rect(0, 0, session.width, session.height)
+        monitors = runner.monitors(machineId)?.also {
+            it.layoutListeners += onLayout
+            onLayout(it.layout)
+        }
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         surface = DesktopSurface(this).apply {
@@ -330,6 +357,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun onDestroy() {
+        xServer?.screenListeners?.remove(onScreen)
+        monitors?.layoutListeners?.remove(onLayout)
         x?.close()
         x = null
         super.onDestroy()
@@ -432,6 +461,19 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
                     runOnUiThread { finish() }
                     break
                 }
+                // The screen moved into a new buffer: everything anew.
+                if (screenChanged) {
+                    screenChanged = false
+                    gl?.close()
+                    gl = null
+                    canvas = null
+                    fb = null
+                    synchronized(lock) {
+                        surfaceInUse = false
+                        dirty = true
+                        lock.notifyAll()
+                    }
+                }
                 // Xvfb and the session need a moment after the machine starts.
                 if (fb == null) fb = screen?.let { Framebuffer(it.width, it.height, null) } ?: mapFramebuffer()
                 if (x == null && socketFile.exists()) x = connectX()
@@ -520,13 +562,13 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
                         (fb.pixels ?: screen?.read())?.let { gl.upload(it, area) }
                         frameStats.uploaded(area.width().toLong() * area.height())
                     }
-                    gl.draw(dst)
+                    gl.draw(dst, src)
                     frameStats.drawn()
                     val shown = gl.swap()
                     frameStats.swapped()
                     if (!shown) gl.detach()
                 } else {
-                    (fb.pixels ?: screen?.read())?.let { canvas?.draw(h, it, area, dst) }
+                    (fb.pixels ?: screen?.read())?.let { canvas?.draw(h, it, area, dst, src) }
                 }
                 shownAt = android.os.SystemClock.uptimeMillis()
             }
@@ -556,7 +598,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
             )
         }
 
-        fun draw(holder: SurfaceHolder, pixels: ByteBuffer, changed: Rect, dst: Rect) {
+        fun draw(holder: SurfaceHolder, pixels: ByteBuffer, changed: Rect, dst: Rect, src: Rect) {
             if (!changed.isEmpty) {
                 pixels.rewind()
                 bitmap.copyPixelsFromBuffer(pixels)
@@ -564,7 +606,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
             val canvas = runCatching { holder.lockHardwareCanvas() }.getOrNull() ?: return
             try {
                 canvas.drawColor(Color.BLACK)
-                canvas.drawBitmap(bitmap, null, dst, paint)
+                canvas.drawBitmap(bitmap, src, dst, paint)
             } finally {
                 holder.unlockCanvasAndPost(canvas)
             }
@@ -600,7 +642,9 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         val vw = surface.width
         val vh = surface.height
         if (vw == 0 || vh == 0 || !::session.isInitialized) return
-        val base = fitRect(session.width, session.height, vw, vh, session.margin)
+        val part = src
+        if (part.isEmpty) return
+        val base = fitRect(part.width(), part.height(), vw, vh, session.margin)
         val dw = base.width() * zoom
         val dh = base.height() * zoom
         viewLeft = clampAxis(viewLeft, dw, vw.toFloat())
@@ -936,8 +980,9 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         val client = x ?: return true
         val r = dst
         if (r.width() == 0) return true
-        val px = ((e.x - r.left) * session.width / r.width()).toInt().coerceIn(0, session.width - 1)
-        val py = ((e.y - r.top) * session.height / r.height()).toInt().coerceIn(0, session.height - 1)
+        val s = src
+        val px = s.left + ((e.x - r.left) * s.width() / r.width()).toInt().coerceIn(0, s.width() - 1)
+        val py = s.top + ((e.y - r.top) * s.height() / r.height()).toInt().coerceIn(0, s.height() - 1)
 
         if (e.actionMasked == MotionEvent.ACTION_SCROLL) {
             val v = e.getAxisValue(MotionEvent.AXIS_VSCROLL)
