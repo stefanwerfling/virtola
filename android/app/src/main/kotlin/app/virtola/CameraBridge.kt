@@ -208,7 +208,7 @@ object CameraBridge : MachineServiceType {
             out.write("ERR Virtola may not use the camera\n".toByteArray())
             return
         }
-        val stream = runCatching { CameraStream(context, facing, width, height, fps, out, session.frames) }
+        val stream = runCatching { CameraStream.open(context, facing, width, height, fps, out, session.frames) }
             .getOrElse {
                 Log.w(TAG, "Cannot start camera", it)
                 session.result = "failed"
@@ -268,14 +268,19 @@ object CameraBridge : MachineServiceType {
         return null
     }
 
-    /** One open camera sending I420 frames of [width] x [height] to [out]. */
+    /**
+     * One open camera sending I420 frames of [width] x [height] to [out].
+     * Made by [open], which checks the request before anything is set up.
+     */
     @SuppressLint("MissingPermission") // checked by awaitPermission
-    private class CameraStream(
+    private class CameraStream private constructor(
         private val context: Context,
-        facing: Int,
+        private val cameraId: String,
+        private val sensorOrientation: Int,
+        private val isFront: Boolean,
         private val width: Int,
         private val height: Int,
-        fps: Int,
+        private val fpsRange: Range<Int>?,
         private val out: OutputStream,
         private val frames: AtomicLong,
     ) : Closeable {
@@ -283,32 +288,54 @@ object CameraBridge : MachineServiceType {
         private val thread = HandlerThread("camera-frames").apply { start() }
         private val handler = Handler(thread.looper)
         private val executor = Executor { handler.post(it) }
-        private val cameraId: String
-        private val sensorOrientation: Int
-        private val isFront = facing == CameraCharacteristics.LENS_FACING_FRONT
-        private val fpsRange: Range<Int>?
-        private val reader = ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, 3)
-        private val frame = ByteArray(HEADER_BYTES + width * height * 3 / 2)
+        private val reader: ImageReader
+        private val frame: ByteArray
         private var device: CameraDevice? = null
         private var session: CameraCaptureSession? = null
         @Volatile var failed = false
             private set
 
         init {
-            cameraId = manager.cameraIdList.firstOrNull {
-                manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == facing
-            } ?: run { close(); throw IllegalStateException("no such camera") }
-            val chars = manager.getCameraCharacteristics(cameraId)
-            sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
-            val sizes = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-                ?.getOutputSizes(ImageFormat.YUV_420_888).orEmpty()
-            if (Size(width, height) !in sizes) {
-                close()
-                throw IllegalStateException("camera cannot deliver ${width}x$height")
+            try {
+                reader = ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, 3)
+                frame = ByteArray(HEADER_BYTES + width * height * 3 / 2)
+            } catch (e: Throwable) {
+                thread.quitSafely()
+                throw e
             }
-            // Prefer a range ending at the wanted rate that may drop lower in the dark.
-            fpsRange = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-                ?.filter { it.upper == fps }?.minByOrNull { it.lower }
+        }
+
+        companion object {
+            /** Most pixels a frame may have: 4K. */
+            private const val MAX_PIXELS = 3840 * 2160
+
+            /**
+             * The camera facing [facing] at a size it delivers; throws, with
+             * nothing set up, for a request it cannot take.
+             */
+            fun open(
+                context: Context, facing: Int, width: Int, height: Int, fps: Int,
+                out: OutputStream, frames: AtomicLong,
+            ): CameraStream {
+                if (width <= 0 || height <= 0 || width.toLong() * height > MAX_PIXELS || (width or height) and 1 != 0) {
+                    throw IllegalStateException("camera cannot deliver ${width}x$height")
+                }
+                val manager = context.getSystemService(CameraManager::class.java)
+                val cameraId = manager.cameraIdList.firstOrNull {
+                    manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == facing
+                } ?: throw IllegalStateException("no such camera")
+                val chars = manager.getCameraCharacteristics(cameraId)
+                val sizes = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                    ?.getOutputSizes(ImageFormat.YUV_420_888).orEmpty()
+                if (Size(width, height) !in sizes) throw IllegalStateException("camera cannot deliver ${width}x$height")
+                // Prefer a range ending at the wanted rate that may drop lower in the dark.
+                val fpsRange = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                    ?.filter { it.upper == fps }?.minByOrNull { it.lower }
+                return CameraStream(
+                    context, cameraId, chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0,
+                    facing == CameraCharacteristics.LENS_FACING_FRONT, width, height, fpsRange, out, frames,
+                )
+            }
         }
 
         /** Set when start() stopped waiting; a camera opening later is closed again. */
