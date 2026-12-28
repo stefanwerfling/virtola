@@ -13,22 +13,29 @@
 # Flags for Virtola: /tmp/virtola-speaker-active (1 or 0) for
 # virtola_phone, /tmp/virtola-mic-active for the microphone,
 # /tmp/virtola-sinks-active the names of the output sinks playing.
+#
+# One runs per machine (a lock); it outlives PulseAudio restarts, waiting
+# for the next one. What is loaded is always read from PulseAudio itself,
+# never remembered: module ids mean nothing to another PulseAudio.
 # pactl output is matched below, so keep it untranslated.
 export LC_ALL=C
 speaker=/tmp/virtola-speaker-active
 mic=/tmp/virtola-mic-active
 sinks_active=/tmp/virtola-sinks-active
 outputs=/tmp/virtola-outputs
-# "<key> <sink module> <socket module>" per output sink loaded.
-loaded=/tmp/virtola-outputs.loaded
-last_speaker=
-last_mic=
-last_sinks=
 
-# <flag file> <last value> <new value>: writes the flag if it changed.
+exec 9> /tmp/virtola-audio-watch.lock
+flock -n 9 || exit 0
+
+# <flag file> <value>
 set_flag() {
-    [ "$3" = "$2" ] && return
-    printf '%s\n' "$3" > "$1.tmp" && mv "$1.tmp" "$1"
+    printf '%s\n' "$2" > "$1.tmp" && mv "$1.tmp" "$1"
+}
+
+flags_off() {
+    set_flag "$speaker" 0
+    set_flag "$mic" 0
+    set_flag "$sinks_active" ""
 }
 
 # 1 if the named source is RUNNING (a program records).
@@ -41,81 +48,117 @@ running_source() {
     fi
 }
 
+# Writes the flags whenever they changed; last_* are per connection.
 update() {
     running=$(pactl list sinks short 2>/dev/null | awk '$NF == "RUNNING" { print $2 }')
     now=0
     printf '%s\n' "$running" | grep -qx virtola_phone && now=1
-    set_flag "$speaker" "$last_speaker" "$now"
+    [ "$now" = "$last_speaker" ] || set_flag "$speaker" "$now"
     last_speaker=$now
     now=$(printf '%s\n' "$running" | grep '^virtola_out_' | sort | tr '\n' ' ')
-    set_flag "$sinks_active" "$last_sinks" "$now"
+    [ "$now" = "$last_sinks" ] || set_flag "$sinks_active" "$now"
     last_sinks=$now
     now=$(running_source virtola_mic)
-    set_flag "$mic" "$last_mic" "$now"
+    [ "$now" = "$last_mic" ] || set_flag "$mic" "$now"
     last_mic=$now
 }
 
-unload() { # <key>
-    grep "^$1 " "$loaded" 2>/dev/null | while read -r _ sink sock; do
-        pactl unload-module "$sock" 2>/dev/null
-        pactl unload-module "$sink" 2>/dev/null
-    done
-    grep -v "^$1 " "$loaded" > "$loaded.tmp" 2>/dev/null
-    mv "$loaded.tmp" "$loaded"
+# This PulseAudio's modules for outputs: "<id> sink|socket <key>" per line.
+output_modules() {
+    pactl list modules short 2>/dev/null | awk -F '\t' '
+        $2 == "module-null-sink" && match($3, /sink_name=virtola_out_[a-z0-9_]+/) {
+            print $1, "sink", substr($3, RSTART + 22, RLENGTH - 22)
+        }
+        $2 == "module-simple-protocol-unix" && match($3, /socket=\/tmp\/virtola-audio-[a-z0-9_]+\.sock/) {
+            print $1, "socket", substr($3, RSTART + 26, RLENGTH - 31)
+        }'
 }
 
 # Makes the output sinks match /tmp/virtola-outputs.
 sync_outputs() {
-    touch "$loaded"
-    present=$(pactl list sinks short 2>/dev/null | awk '{ print $2 }')
-    # Gone from the list, or lost (PulseAudio restarted): away with them.
-    for key in $(awk '{ print $1 }' "$loaded"); do
-        if ! grep -q "^$key " "$outputs" 2>/dev/null ||
-            ! printf '%s\n' "$present" | grep -qx "virtola_out_$key"; then
-            unload "$key"
+    wanted=$(awk '$1 ~ /^[a-z0-9_]+$/ { print $1 }' "$outputs" 2>/dev/null)
+    modules=$(output_modules)
+    # Not wanted any more, or a socket without its sink: away with it.
+    printf '%s\n' "$modules" | while read -r id kind key; do
+        [ -n "$id" ] || continue
+        if ! printf '%s\n' "$wanted" | grep -qx "$key" ||
+            { [ "$kind" = socket ] && ! printf '%s\n' "$modules" | grep -q " sink $key\$"; }; then
+            pactl unload-module "$id" 2>/dev/null
         fi
     done
+    modules=$(output_modules)
     [ -f "$outputs" ] || return
     while read -r key desc; do
         case $key in '' | *[!a-z0-9_]*) continue ;; esac
-        grep -q "^$key " "$loaded" && continue
-        # Quotes would end the description early.
-        desc=$(printf '%s' "$desc" | tr -d "\"'\\\\")
-        sink=$(pactl load-module module-null-sink "sink_name=virtola_out_$key" rate=48000 channels=2 \
-            "sink_properties='device.description=\"$desc\"'") || continue
-        sock=$(pactl load-module module-simple-protocol-unix "socket=/tmp/virtola-audio-$key.sock" \
-            record=true playback=false "source=virtola_out_$key.monitor" rate=48000 channels=2 format=s16le) || {
-            pactl unload-module "$sink"
-            continue
-        }
-        echo "$key $sink $sock" >> "$loaded"
+        if ! printf '%s\n' "$modules" | grep -q " sink $key\$"; then
+            # Quotes would end the description early.
+            desc=$(printf '%s' "$desc" | tr -d "\"'\\\\")
+            pactl load-module module-null-sink "sink_name=virtola_out_$key" rate=48000 channels=2 \
+                "sink_properties='device.description=\"$desc\"'" > /dev/null || continue
+        fi
+        if ! printf '%s\n' "$modules" | grep -q " socket $key\$"; then
+            pactl load-module module-simple-protocol-unix "socket=/tmp/virtola-audio-$key.sock" \
+                record=true playback=false "source=virtola_out_$key.monitor" rate=48000 channels=2 \
+                format=s16le > /dev/null
+        fi
     done < "$outputs"
 }
 
-rm -f "$loaded"
 # Outputs come and go with the phone's devices: checked every two seconds,
-# and only acted on when the list or the sinks changed.
-(
+# acted on when the list or the loaded modules changed.
+watch_outputs() {
     last=
     while :; do
-        now=$(cat "$outputs" 2>/dev/null)
-        count=$(printf '%s\n' "$now" | grep -c .)
-        have=$(pactl list sinks short 2>/dev/null | grep -c 'virtola_out_')
-        if [ "$now" != "$last" ] || [ "$count" != "$have" ]; then
+        now="$(cat "$outputs" 2>/dev/null)
+$(output_modules | awk '{ print $2, $3 }' | sort)"
+        if [ "$now" != "$last" ]; then
             sync_outputs
-            last=$now
+            last="$(cat "$outputs" 2>/dev/null)
+$(output_modules | awk '{ print $2, $3 }' | sort)"
         fi
         sleep 2
     done
-) &
+}
 
-update
-# Line-buffered: pactl only flushes its output when it ends otherwise.
-stdbuf -oL pactl subscribe 2>/dev/null | while read -r line; do
-    case $line in
-        *sink* | *source*) update ;;
-    esac
+# Background jobs of the current connection; stopped with it and on exit.
+jobs_running=
+stop_jobs() {
+    [ -n "$jobs_running" ] && kill $jobs_running 2>/dev/null
+    jobs_running=
+}
+events=/tmp/virtola-audio-watch.events
+cleanup() {
+    stop_jobs
+    rm -f "$events"
+    flags_off
+}
+# wait (below) gives way to these at once, a foreground pipeline would not.
+trap 'cleanup; exit 0' INT TERM HUP
+trap cleanup EXIT
+
+while :; do
+    # Until PulseAudio is there (again).
+    until pactl info > /dev/null 2>&1; do sleep 2; done
+    last_speaker= last_mic= last_sinks=
+    rm -f "$events"
+    mkfifo "$events" || exit 1
+    # Line-buffered: pactl only flushes its output when it ends otherwise.
+    # Ends when PulseAudio does.
+    stdbuf -oL pactl subscribe > "$events" 2> /dev/null &
+    subscribe=$!
+    (
+        update
+        while read -r line; do
+            case $line in
+                *sink* | *source*) update ;;
+            esac
+        done
+    ) < "$events" &
+    jobs_running="$subscribe $!"
+    watch_outputs &
+    jobs_running="$jobs_running $!"
+    wait "$subscribe"
+    stop_jobs
+    flags_off
+    sleep 1
 done
-echo 0 > "$speaker"
-echo 0 > "$mic"
-: > "$sinks_active"
