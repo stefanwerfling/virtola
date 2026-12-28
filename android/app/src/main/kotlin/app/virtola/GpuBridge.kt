@@ -97,6 +97,10 @@ object GpuBridge : MachineServiceType {
         private val baseEnv: Map<String, String>,
         private val copyPresentEnv: Map<String, String> = emptyMap(),
         private val dri3Env: Map<String, String> = emptyMap(),
+        /** Why DRI3 cannot be used whatever the X server (see [Checks]); null if it can. */
+        private val noDri3: String? = null,
+        /** Why VA-API cannot be used besides DRI3 (no render node, no driver); null if it can. */
+        private val noVaApi: String? = null,
         /** Folders the machine needs to see (the render node). */
         override val binds: List<ContainerRuntime.Bind> = emptyList(),
         /** Environment for XServer in the app (the device DRI3 hands out). */
@@ -108,8 +112,15 @@ object GpuBridge : MachineServiceType {
          * buffers (XServer), so frames need not be copied through the socket.
          */
         override fun boot(boot: MachineService.Boot): Map<String, String> {
-            report.change { measured.put("presentation", if (boot.dri3) "dri3" else "copy") }
-            return baseEnv + if (boot.dri3) dri3Env else copyPresentEnv
+            val whyNoDri3 = if (!boot.dri3) "the machine's own X server has no DRI3" else noDri3
+            val whyNoVa = whyNoDri3?.let { "needs DRI3: $it" } ?: noVaApi
+            report.change {
+                measured.put("presentation", if (whyNoDri3 == null) "dri3" else "copy")
+                val checks = measured.optJSONObject("checks") ?: org.json.JSONObject().also { measured.put("checks", it) }
+                checks.put("dri3", Checks.answer(whyNoDri3))
+                checks.put("va_api", Checks.answer(whyNoVa))
+            }
+            return baseEnv + if (whyNoDri3 == null) dri3Env else copyPresentEnv
         }
 
         override fun close() = onClose()
@@ -136,6 +147,8 @@ object GpuBridge : MachineServiceType {
         }
         report.measured.put("probe", probe?.json ?: org.json.JSONObject.NULL)
         report.measured.put("probe_cached", probe?.cached ?: org.json.JSONObject.NULL)
+        // The probe's checks, each on its own; DRI3 and VA-API are added at boot.
+        report.measured.put("checks", Checks.of(probe?.json))
         // A probe that cannot run at all decides nothing: Turnip is tried.
         val noTurnip = whyNoTurnip(rootfs) ?: probe?.why
         if (noTurnip == null) {
@@ -146,8 +159,15 @@ object GpuBridge : MachineServiceType {
             // and neither uses VA-API nor shows dma-bufs.
             report.fallback = if (node == null) "no render node: Firefox decodes video in software" else null
             Log.i(TAG, "$id uses Zink on Turnip" + if (node != null) " with a render node" else "")
+            val vaDriver = File(rootfs, "usr/local/lib/virtola/va/virtola_drv_video.so").isFile
             return Gpu(
                 report, TURNIP_ENV, COPY_PRESENT_ENV, DRI3_ENV,
+                noDri3 = Checks.whyNoDri3(probe?.json),
+                noVaApi = when {
+                    node == null -> "no render node"
+                    !vaDriver -> "the VA-API driver is not in the machine"
+                    else -> null
+                },
                 binds = node?.binds.orEmpty(),
                 xServerEnv = if (node != null) mapOf("VFB_DRI3_DEVICE" to KGSL) else emptyMap(),
             )
@@ -262,4 +282,33 @@ object GpuBridge : MachineServiceType {
             val args = runCatching { File(dir, "cmdline").readText().split('\u0000') }.getOrNull()
             pid.takeIf { args != null && args.first().endsWith("/$SERVER") && socket.path in args }
         }
+}
+
+/**
+ * What the GPU probe's checks (native/gpu/virtola-gpu-probe.c) mean for
+ * the machine: each on its own in the report, and whether DRI3 can be
+ * used. A probe that did not run, or ran without checks, decides nothing:
+ * DRI3 is then tried as before.
+ */
+internal object Checks {
+    /** The probe's checks for the report ({} without a probe). */
+    fun of(probe: org.json.JSONObject?): org.json.JSONObject {
+        val checks = probe?.optJSONObject("checks") ?: return org.json.JSONObject()
+        return org.json.JSONObject(checks.toString())
+    }
+
+    /** Why DRI3 cannot work, from the checks; null if it can (or nothing is known). */
+    fun whyNoDri3(probe: org.json.JSONObject?): String? {
+        val checks = probe?.optJSONObject("checks") ?: return null
+        // DRI3 hands the X server dma-bufs of images with a modifier.
+        for (name in listOf("external_memory", "drm_modifiers")) {
+            val check = checks.optJSONObject(name) ?: continue
+            if (!check.optBoolean("ok", true)) return "$name: ${check.optString("why", "failed")}"
+        }
+        return null
+    }
+
+    /** {"ok": true} or {"ok": false, "why": ...}. */
+    fun answer(why: String?): org.json.JSONObject =
+        org.json.JSONObject().put("ok", why == null).apply { if (why != null) put("why", why) }
 }

@@ -101,4 +101,6 @@ dependencies {
     implementation("com.github.mik3y:usb-serial-for-android:3.12.0")
 
     testImplementation("junit:junit:4.13.2")
+    // org.json as on Android; android.jar only has stubs of it for unit tests.
+    testImplementation("org.json:json:20240303")
 }

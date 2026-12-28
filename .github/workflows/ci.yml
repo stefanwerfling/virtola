@@ -1,6 +1,7 @@
 # Checks every push and pull request without a phone: the Flutter app, the
 # Android side (unit tests and a debug APK) and the scripts and native code
-# that run in a machine. What needs a phone (GPU, video, camera) is not covered.
+# that run in a machine. What needs a phone (GPU, video, camera) is not covered,
+# save the GPU probe on Mesa's software Vulkan.
 name: CI
 
 on:
@@ -70,15 +71,18 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install dbus, PyGObject, a C compiler and libtalloc
+      - name: Install dbus, PyGObject, a C compiler, libtalloc and lavapipe
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             dbus-daemon python3-gi gir1.2-glib-2.0 gir1.2-gdkpixbuf-2.0 gcc \
-            make patch unzip curl libtalloc2
+            make patch unzip curl libtalloc2 libvulkan-dev mesa-vulkan-drivers
       - name: Guest scripts
         run: python3 -W error::ResourceWarning -m unittest discover -v -s tests/guest
       - name: Native helpers
         run: tests/native/run.sh
+        env:
+          # The GPU probe's test must run here, not be skipped.
+          VIRTOLA_REQUIRE_LAVAPIPE: "1"
       - name: proot built for the host, ownership patches
         run: tests/proot/run.sh
