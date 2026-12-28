@@ -32,10 +32,13 @@ static void sync_buffer(int fd, uint64_t flags) {
 /*
  * Copies width x height pixels at (left, top) of a YUV 4:2:0 picture
  * (MediaCodec's image planes, samples of bytes bytes) into an NV12 surface
- * (P010 with bytes 2) of surface_width x surface_height, cut to fit. False
- * if the planes are not what they say.
+ * (P010 with bytes 2) of surface_width x surface_height, cut to fit, mapped
+ * at address with mapped_size bytes. False if the planes or the surface
+ * are not what they say: nothing is read or written outside them. The
+ * surface's numbers come from the machine and are checked like the rest.
  */
-JNIEXPORT jboolean JNICALL FN(copyPicture)(JNIEnv *env, jclass cls, jint fd, jlong address, jint stride,
+JNIEXPORT jboolean JNICALL FN(copyPicture)(JNIEnv *env, jclass cls, jint fd, jlong address, jlong mapped_size,
+                                           jint stride,
                                            jint uv_offset, jint surface_width, jint surface_height,
                                            jobject jy, jint y_stride, jobject ju, jobject jv, jint uv_stride,
                                            jint uv_pixel_stride, jint left, jint top, jint width, jint height,
@@ -47,7 +50,10 @@ JNIEXPORT jboolean JNICALL FN(copyPicture)(JNIEnv *env, jclass cls, jint fd, jlo
     jlong y_size = (*env)->GetDirectBufferCapacity(env, jy);
     jlong u_size = (*env)->GetDirectBufferCapacity(env, ju);
     jlong v_size = (*env)->GetDirectBufferCapacity(env, jv);
-    if (!y || !u || !v || left < 0 || top < 0 || (left | top) & 1 || (bytes != 1 && bytes != 2)) return JNI_FALSE;
+    if (!y || !u || !v || !address || left < 0 || top < 0 || (left | top) & 1 || (bytes != 1 && bytes != 2))
+        return JNI_FALSE;
+    if (y_stride <= 0 || uv_stride <= 0 || uv_pixel_stride <= 0 || stride <= 0 || uv_offset < 0 || mapped_size <= 0)
+        return JNI_FALSE;
     int w = width < surface_width ? width : surface_width;
     int h = height < surface_height ? height : surface_height;
     int cw = (w + 1) / 2, ch = (h + 1) / 2;
@@ -55,6 +61,12 @@ JNIEXPORT jboolean JNICALL FN(copyPicture)(JNIEnv *env, jclass cls, jint fd, jlo
     if ((jlong)(top + h - 1) * y_stride + (jlong)(left + w) * bytes > y_size) return JNI_FALSE;
     jlong last = (jlong)(top / 2 + ch - 1) * uv_stride + (jlong)(left / 2 + cw - 1) * uv_pixel_stride + bytes;
     if (last > u_size || last > v_size) return JNI_FALSE;
+    /* Where the rows end in the surface. All factors are below 2^31, so the
+     * sums fit 64 bits. */
+    int64_t row = (int64_t)w * bytes, uv_row = (int64_t)2 * cw * bytes;
+    if (row > stride || uv_row > stride) return JNI_FALSE;
+    if ((int64_t)(h - 1) * stride + row > mapped_size) return JNI_FALSE;
+    if ((int64_t)uv_offset + (int64_t)(ch - 1) * stride + uv_row > mapped_size) return JNI_FALSE;
     /* Semi-planar U first (NV12, P010), as hardware decoders give it: V is
      * U one sample on, so rows of U cover the pairs. */
     int semi_planar = uv_pixel_stride == 2 * bytes && v == u + bytes;

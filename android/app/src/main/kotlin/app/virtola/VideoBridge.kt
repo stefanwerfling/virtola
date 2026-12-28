@@ -101,7 +101,7 @@ object VideoBridge : MachineServiceType {
     @JvmStatic private external fun unmap(address: Long, size: Long)
 
     @JvmStatic private external fun copyPicture(
-        fd: Int, address: Long, stride: Int, uvOffset: Int, surfaceWidth: Int, surfaceHeight: Int,
+        fd: Int, address: Long, mappedSize: Long, stride: Int, uvOffset: Int, surfaceWidth: Int, surfaceHeight: Int,
         y: ByteBuffer, yStride: Int, u: ByteBuffer, v: ByteBuffer, uvStride: Int, uvPixelStride: Int,
         left: Int, top: Int, width: Int, height: Int, bytes: Int,
     ): Boolean
@@ -360,8 +360,10 @@ object VideoBridge : MachineServiceType {
         runCatching { Os.close(fd) }
         val id = head.getInt(0)
         val size = head.getInt(20).toLong() and 0xffffffffL
+        // A surface that is not one is not mapped; its pictures go over the socket.
+        val sane = size > 0 && head.getInt(4) > 0 && head.getInt(8) > 0 && head.getInt(12) > 0 && head.getInt(16) >= 0
         val surface = Surface(
-            file, map(file.fd, size), size,
+            file, if (sane) map(file.fd, size) else 0L, size,
             width = head.getInt(4), height = head.getInt(8), stride = head.getInt(12), uvOffset = head.getInt(16),
         )
         if (surface.address == 0L) Log.w(TAG, "Cannot map surface ${Integer.toHexString(id)}")
@@ -509,7 +511,7 @@ object VideoBridge : MachineServiceType {
                         if (surface != null && surface.address != 0L) {
                             val (y, u, v) = it.planes
                             if (copyPicture(
-                                    surface.file.fd, surface.address, surface.stride, surface.uvOffset,
+                                    surface.file.fd, surface.address, surface.size, surface.stride, surface.uvOffset,
                                     surface.width, surface.height, y.buffer, y.rowStride, u.buffer, v.buffer,
                                     u.rowStride, u.pixelStride, crop.left, crop.top, width, height, bytes,
                                 )
