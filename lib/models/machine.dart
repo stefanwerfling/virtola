@@ -1,3 +1,5 @@
+import 'machine_template.dart';
+
 /// How a machine is executed.
 enum MachineBackend {
   /// proot container: near-native speed, RAM/disk limits only monitored.
@@ -92,6 +94,7 @@ class Machine {
     this.language,
     this.locked = false,
     this.encrypted = false,
+    this.template = MachineTemplate.defaultId,
   });
 
   final String id;
@@ -121,6 +124,10 @@ class Machine {
   /// side holds the actual state; this follows it.
   final bool encrypted;
 
+  /// Id of the template the machine is set up from (see [MachineTemplate]);
+  /// chosen when it is created, fixed after that.
+  final String template;
+
   /// Whether the user has to unlock before using the machine.
   bool get protected => locked || encrypted;
 
@@ -136,6 +143,7 @@ class Machine {
     Object? language = _keep,
     bool? locked,
     bool? encrypted,
+    String? template,
   }) => Machine(
     id: id,
     name: name ?? this.name,
@@ -150,6 +158,7 @@ class Machine {
     language: identical(language, _keep) ? this.language : language as String?,
     locked: locked ?? this.locked,
     encrypted: encrypted ?? this.encrypted,
+    template: template ?? this.template,
   );
 
   Map<String, Object?> toJson() => {
@@ -166,6 +175,7 @@ class Machine {
     'language': language,
     'locked': locked,
     'encrypted': encrypted,
+    'template': template,
   };
 
   factory Machine.fromJson(Map<String, Object?> json) => Machine(
@@ -185,5 +195,7 @@ class Machine {
     language: json['language'] as String?,
     locked: json['locked'] as bool? ?? false,
     encrypted: json['encrypted'] as bool? ?? false,
+    // Machines from before templates are all Linux Mint.
+    template: json['template'] as String? ?? MachineTemplate.defaultId,
   );
 }

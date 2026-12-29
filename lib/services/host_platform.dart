@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/services.dart';
 
 import '../models/machine.dart';
+import '../models/machine_template.dart';
 
 /// Hardware facts of the Android device, used to offer sensible limits.
 class HostInfo {
@@ -302,7 +303,21 @@ class HostPlatform {
   Future<void> install(Machine machine) => _channel.invokeMethod('install', {
     'id': machine.id,
     'language': machine.language,
+    'template': machine.template,
   });
+
+  /// The templates machines can be set up from on this phone.
+  Future<List<MachineTemplate>> templates() async {
+    try {
+      final list = await _channel.invokeListMethod<Map>('templates');
+      return [
+        for (final m in list ?? const <Map>[])
+          MachineTemplate.fromMap(m.cast<String, Object?>()),
+      ];
+    } on MissingPluginException {
+      return const [MachineTemplate.mint];
+    }
+  }
 
   /// Removes all files of the machine.
   Future<void> deleteFiles(Machine machine) =>

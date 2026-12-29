@@ -8,6 +8,7 @@ import 'package:virtola/main.dart';
 import 'package:virtola/pages/machine_actions.dart';
 import 'package:virtola/widgets/machine_widgets.dart';
 import 'package:virtola/models/machine.dart';
+import 'package:virtola/models/machine_template.dart';
 import 'package:virtola/services/host_platform.dart';
 import 'package:virtola/services/machine_controller.dart';
 import 'package:virtola/services/machine_repository.dart';
@@ -61,6 +62,24 @@ void main() {
     );
     final sealed = Machine.fromJson(sample.copyWith(encrypted: true).toJson());
     expect((sealed.encrypted, sealed.protected), (true, true));
+  });
+
+  test('The template survives JSON; older machines are Linux Mint', () {
+    expect(sample.template, MachineTemplate.defaultId);
+    final debian = sample.copyWith(template: 'debian-minimal');
+    expect(Machine.fromJson(debian.toJson()).template, 'debian-minimal');
+    final old = sample.toJson()..remove('template');
+    expect(Machine.fromJson(old).template, 'mint');
+    // Changing other settings keeps it.
+    expect(debian.copyWith(cpuCores: 2).template, 'debian-minimal');
+  });
+
+  test('Templates read from the phone, with defaults for missing fields', () {
+    final t = MachineTemplate.fromMap({'id': 'debian-minimal'});
+    expect(
+      (t.id, t.name, t.builtIn, t.version),
+      ('debian-minimal', 'debian-minimal', false, ''),
+    );
   });
 
   test('Language follows the phone unless set, and can be reset', () {
@@ -554,6 +573,11 @@ class _FakeHost extends HostPlatform {
 
   @override
   Future<HostInfo> hostInfo() async => HostInfo.fallback;
+
+  List<MachineTemplate> templateList = const [MachineTemplate.mint];
+
+  @override
+  Future<List<MachineTemplate>> templates() async => templateList;
 
   bool limited = false;
   int developerOptionsCalls = 0;

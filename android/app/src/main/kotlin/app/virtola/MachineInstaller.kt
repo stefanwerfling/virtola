@@ -56,9 +56,20 @@ class MachineInstaller(
     private fun installedMarker(id: String) = File(machineDir(id), ".installed")
     private fun rootfsMarker(id: String) = File(machineDir(id), ".rootfs")
 
-    /** Fully set up with the current setup version (older ones need provisioning). */
-    fun isInstalled(id: String) =
-        runCatching { installedMarker(id).readText().trim() == SETUP_VERSION }.getOrDefault(false)
+    /**
+     * Fully set up with its template's current version (older ones need
+     * provisioning). A machine whose template is not on the phone (imported,
+     * or its download deleted) counts as set up: it runs, it just cannot be
+     * updated.
+     */
+    fun isInstalled(id: String) = runCatching {
+        val version = installedMarker(id).readText().trim()
+        val template = Templates.find(context, Templates.recorded(machineDir(id)))
+        template == null || version == template.version
+    }.getOrDefault(false)
+
+    /** The template machine [id] is set up from. */
+    fun templateOf(id: String): String = Templates.recorded(machineDir(id))
 
     /** The root filesystem is extracted (v1 machines only had ".installed"). */
     private fun isRootfsReady(id: String) = rootfsMarker(id).exists() || installedMarker(id).exists()
@@ -78,14 +89,19 @@ class MachineInstaller(
             ?.filter { installedMarker(it).exists() && !isInstalled(it) }
             .orEmpty()
 
-    /** Starts installing in the background. Returns false if already running. */
-    /** Sets up machine [id]; [locale] is Linux's language, null for the phone's. */
-    fun install(id: String, locale: String? = null): Boolean {
+    /**
+     * Starts setting up machine [id] in the background; false if that runs
+     * already. [locale] is Linux's language, null for the phone's.
+     * [template] applies to a new machine only: one set up before keeps its
+     * own.
+     */
+    fun install(id: String, locale: String? = null, template: String = Templates.DEFAULT): Boolean {
+        Templates.validateId(template)
         if (!running.add(id)) return false
         ContainerService.update(context)
         Thread {
             try {
-                installBlocking(id, locale)
+                installBlocking(id, locale, template)
                 emit(Progress(id, Phase.DONE, 1.0))
             } catch (e: Exception) {
                 emit(Progress(id, Phase.ERROR, null, e.message ?: e.javaClass.simpleName))
@@ -124,19 +140,24 @@ class MachineInstaller(
         }
     }
 
-    private fun installBlocking(id: String, locale: String?) {
+    private fun installBlocking(id: String, locale: String?, requested: String) {
         validateId(id)
-        if (!isRootfsReady(id)) installRootfs(id)
-        provision(id, locale)
-        installedMarker(id).writeText(SETUP_VERSION + "\n")
+        val dir = machineDir(id)
+        val templateId = if (Templates.hasRecord(dir)) Templates.recorded(dir) else requested
+        val template = Templates.find(context, templateId)
+            ?: throw IOException("The template \"$templateId\" is not on this phone; download it first.")
+        if (!isRootfsReady(id)) installRootfs(id, template)
+        Templates.record(dir, template.id)
+        provision(id, locale, template)
+        installedMarker(id).writeText(template.version + "\n")
     }
 
-    private fun installRootfs(id: String) {
+    private fun installRootfs(id: String, template: MachineTemplate) {
         val dir = machineDir(id)
         deleteTree(dir.toPath()) // leftovers of a failed attempt
         dir.mkdirs()
 
-        val image = DebianImage.resolveLatest()
+        val image = BaseImage.resolveLatest(template.baseImage)
         val archive = File(context.cacheDir, "rootfs-$id.tar.xz")
         try {
             download(id, image.rootfsUrl, archive, image.sha256)
@@ -169,11 +190,11 @@ class MachineInstaller(
      * comes from apt: "N newly installed" sets the total, every "Setting up"
      * line counts one package.
      */
-    private fun provision(id: String, locale: String?) {
+    private fun provision(id: String, locale: String?, template: MachineTemplate) {
         emit(Progress(id, Phase.PROVISIONING, null, "Starting"))
         val script = File(runtime.rootfsDir(id), PROVISION_SCRIPT.removePrefix("/"))
         script.parentFile?.mkdirs()
-        context.assets.open("provision.sh").use { input ->
+        template.script(context).use { input ->
             script.outputStream().use { input.copyTo(it) }
         }
 
@@ -324,7 +345,9 @@ class MachineInstaller(
         ContainerService.update(context)
         Thread {
             try {
-                config.put("format", MachineArchive.FORMAT).put("setupVersion", SETUP_VERSION)
+                config.put("format", MachineArchive.FORMAT)
+                    .put("setupVersion", installedMarker(id).readText().trim())
+                    .put("template", templateOf(id))
                 context.contentResolver.openOutputStream(target, "wt").use { out ->
                     MachineArchive.export(machineDir(id), config, out ?: throw IOException("Cannot write the file")) {
                         emitExport(id, "running", it)
@@ -360,6 +383,10 @@ class MachineInstaller(
                 // Fingerprint unlocking stayed on the old phone.
                 if (HomeVault.exists(dir)) HomeVault.forgetDeviceKey(dir)
                 rootfsMarker(id).createNewFile()
+                // Exports from before templates were all Linux Mint.
+                val template = config.optString("template", Templates.DEFAULT)
+                    .takeIf { runCatching { Templates.validateId(it) }.isSuccess } ?: Templates.DEFAULT
+                Templates.record(dir, template)
                 installedMarker(id).writeText(config.optString("setupVersion", SETUP_VERSION) + "\n")
                 emit(Progress(id, Phase.DONE, 1.0))
             } catch (e: Exception) {
@@ -432,25 +459,28 @@ class MachineInstaller(
     }
 }
 
-/** Debian images from linuxcontainers.org (built daily, with SHA256SUMS). */
-data class DebianImage(val rootfsUrl: String, val sha256: String) {
+/** Images from linuxcontainers.org (built daily, with SHA256SUMS). */
+data class BaseImage(val rootfsUrl: String, val sha256: String) {
     companion object {
-        private const val BASE =
-            "https://images.linuxcontainers.org/images/debian/trixie/arm64/default/"
+        private const val SERVER = "https://images.linuxcontainers.org/images/"
+        private val NAME = Regex("[a-z0-9.-]+/[a-z0-9.-]+")
 
-        fun resolveLatest(): DebianImage {
+        /** The newest arm64 build of [name], "<distribution>/<release>". */
+        fun resolveLatest(name: String): BaseImage {
+            require(NAME.matches(name) && ".." !in name) { "Invalid base image" }
+            val base = "$SERVER$name/arm64/default/"
             val builds = Regex("href=\"(\\d{8}_\\d{2}%3A\\d{2})/\"")
-                .findAll(fetch(BASE))
+                .findAll(fetch(base))
                 .map { it.groupValues[1] }
                 .sorted()
                 .toList()
-            val build = builds.lastOrNull() ?: throw IOException("No Debian image found")
-            val sums = fetch("$BASE$build/SHA256SUMS")
+            val build = builds.lastOrNull() ?: throw IOException("No image of $name found")
+            val sums = fetch("$base$build/SHA256SUMS")
             val sha = sums.lineSequence()
                 .map { it.trim().split(Regex("\\s+")) }
                 .firstOrNull { it.size == 2 && it[1] == "rootfs.tar.xz" }
                 ?.get(0) ?: throw IOException("No checksum for rootfs.tar.xz")
-            return DebianImage("$BASE$build/rootfs.tar.xz", sha)
+            return BaseImage("$base$build/rootfs.tar.xz", sha)
         }
 
         private fun fetch(url: String): String {

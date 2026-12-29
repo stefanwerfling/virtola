@@ -71,12 +71,14 @@ class MainActivity : FlutterActivity() {
                 }
                 "installedIds" -> result.success(installer.installedIds())
                 "outdatedIds" -> result.success(installer.outdatedIds())
+                "templates" -> result.success(Templates.all(this).map { it.toMap() })
                 "install" -> {
                     val id = call.argument<String>("id")!!
-                    runCatching { MachineInstaller.validateId(id) }
+                    val template = call.argument<String>("template") ?: Templates.DEFAULT
+                    runCatching { MachineInstaller.validateId(id); Templates.validateId(template) }
                         .onSuccess {
                             val locale = MachineInstaller.checkedLocale(call.argument<String>("language"))
-                            result.success(installer.install(id, locale))
+                            result.success(installer.install(id, locale, template))
                         }
                         .onFailure { result.error("INVALID", it.message, null) }
                 }

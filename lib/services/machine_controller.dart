@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import '../models/machine.dart';
+import '../models/machine_template.dart';
 import 'host_platform.dart';
 import 'machine_repository.dart';
 
@@ -65,6 +66,14 @@ class MachineController extends ChangeNotifier {
   static const previewInterval = Duration(seconds: 3);
   HostInfo hostInfo = HostInfo.fallback;
   bool loaded = false;
+  List<MachineTemplate> _templates = const [MachineTemplate.mint];
+
+  /// The templates new machines can be set up from.
+  List<MachineTemplate> get templates => List.unmodifiable(_templates);
+
+  /// The template [m] is set up from, or null if it is not on this phone.
+  MachineTemplate? templateOf(Machine m) =>
+      _templates.where((t) => t.id == m.template).firstOrNull;
 
   List<Machine> get machines => List.unmodifiable(_machines);
 
@@ -110,6 +119,7 @@ class MachineController extends ChangeNotifier {
 
   Future<void> load() async {
     hostInfo = await _host.hostInfo();
+    _templates = await _host.templates();
     _machines = await _repository.loadAll();
     _installed = await _host.installedIds();
     _outdated = await _host.outdatedIds();

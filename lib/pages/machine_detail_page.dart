@@ -159,7 +159,10 @@ class MachineDetailPage extends StatelessWidget {
                                 ),
                               _Section(
                                 title: 'Configuration',
-                                child: _Configuration(m),
+                                child: _Configuration(
+                                  m,
+                                  template: controller.templateOf(m)?.name,
+                                ),
                               ),
                               _Section(
                                 title: 'Manage',
@@ -265,9 +268,12 @@ class _Section extends StatelessWidget {
 
 /// How the machine is set up, at a glance.
 class _Configuration extends StatelessWidget {
-  const _Configuration(this.m);
+  const _Configuration(this.m, {this.template});
 
   final Machine m;
+
+  /// The template's name; null if it is not on this phone.
+  final String? template;
 
   @override
   Widget build(BuildContext context) {
@@ -280,6 +286,11 @@ class _Configuration extends StatelessWidget {
                   .firstOrNull ??
               m.language!;
     final items = <(IconData, String, String)>[
+      (
+        Icons.layers_outlined,
+        'Template',
+        template ?? '${m.template} (not on this phone)',
+      ),
       (Icons.inventory_2_outlined, 'Type', m.backend.label),
       (Icons.developer_board_outlined, 'Processor', '${m.cpuCores} cores'),
       (
