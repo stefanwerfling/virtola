@@ -6,3 +6,6 @@ Exec=/usr/bin/python3 /usr/local/lib/virtola/notify-bridge.py
 NoDisplay=true
 # Before the desktop (Cinnamon, phase WindowManager) takes the name itself.
 X-GNOME-Autostart-Phase=Initialization
+# Xfce starts all programs at once, in no set order: its machines start
+# this themselves, after Xfce's own server (which then is mirrored).
+NotShowIn=XFCE;

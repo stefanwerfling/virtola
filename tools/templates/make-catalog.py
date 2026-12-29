@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
 """Builds and signs Virtola's template catalog.
 
-Every folder in templates/ (next to this repository's android/) is one
-template: template.json (id, version, name, description, baseImage) and
-provision.sh, run in the machine as root like the built-in Linux Mint
-one. This writes, into OUT:
+Every folder in templates/ (next to this repository's android/) with a
+template.json is one template: template.json (id, version, name,
+description, baseImage) and provision.sh, run in the machine as root like
+the built-in Linux Mint one. A line "#virtola-include <path>" in a
+provision.sh is replaced by that file from templates/ (common/base.sh holds
+what every machine needs).
+
+templates/mint/provision.sh is the built-in template; --builtin builds it
+into the app (android/app/src/main/assets/provision.sh) and --check-builtin
+fails if that is not up to date.
+
+Otherwise this writes, into OUT:
 
     catalog.json          the list (format 1), naming each file by URL,
                           SHA-256 and size
@@ -32,7 +40,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import zipfile
@@ -43,6 +50,38 @@ VERSION = re.compile(r"^[0-9A-Za-z.+~-]{1,32}$")
 BASE_IMAGE = re.compile(r"^[a-z0-9.-]+/[a-z0-9.-]+$")
 BUILT_IN = {"mint"}
 FORMAT = 1
+INCLUDE = re.compile(r"^#virtola-include (\S+)$")
+BUILTIN_SOURCE = "mint/provision.sh"
+BUILTIN_TARGET = os.path.join(ROOT, "android", "app", "src", "main", "assets", "provision.sh")
+
+
+def assemble(templates_dir, path, seen=()):
+    """The script at templates_dir/path with its includes put in."""
+    if path in seen:
+        raise SystemExit("%s includes itself" % path)
+    full = os.path.normpath(os.path.join(templates_dir, path))
+    if os.path.isabs(path) or ".." in path.split("/") or not os.path.isfile(full):
+        raise SystemExit("cannot include %r" % path)
+    out = []
+    with open(full) as f:
+        for line in f:
+            m = INCLUDE.match(line.rstrip("\n"))
+            if not m:
+                out.append(line)
+                continue
+            part = assemble(templates_dir, m.group(1), seen + (path,))
+            out.append("# ---- %s (templates/%s) ----\n" % (m.group(1), m.group(1)))
+            out.append(part if part.endswith("\n") else part + "\n")
+            out.append("# ---- end of %s ----\n" % m.group(1))
+    return "".join(out)
+
+
+def builtin_script(templates_dir):
+    """The built-in template's script as the app ships it."""
+    script = assemble(templates_dir, BUILTIN_SOURCE)
+    first, rest = script.split("\n", 1)
+    return (first + "\n# Built from templates/%s by tools/templates/make-catalog.py --builtin;\n"
+            "# edit that (and templates/common/), not this file.\n" % BUILTIN_SOURCE + rest)
 
 
 def sha256(path):
@@ -78,19 +117,21 @@ def build(templates_dir, out, base_url, key):
     entries = []
     for name in sorted(os.listdir(templates_dir)):
         folder = os.path.join(templates_dir, name)
-        if not os.path.isdir(folder):
+        if not os.path.isfile(os.path.join(folder, "template.json")):
             continue
         t = load(folder)
         script_name = "%s-%s.sh" % (t["id"], t["version"])
         script = os.path.join(out, script_name)
-        shutil.copyfile(os.path.join(folder, "provision.sh"), script)
-        size = os.path.getsize(script)
+        text = assemble(templates_dir, name + "/provision.sh").encode()
+        with open(script, "wb") as f:
+            f.write(text)
+        size = len(text)
         if size > 1 << 20:
             raise SystemExit("%s: provision.sh is larger than 1 MB" % folder)
         with zipfile.ZipFile(os.path.join(out, "%s-%s.virtola-template" % (t["id"], t["version"])), "w",
                              zipfile.ZIP_DEFLATED) as z:
             z.write(os.path.join(folder, "template.json"), "template.json")
-            z.write(os.path.join(folder, "provision.sh"), "provision.sh")
+            z.writestr("provision.sh", text)
         entries.append({
             "id": t["id"],
             "version": t["version"],
@@ -110,13 +151,32 @@ def build(templates_dir, out, base_url, key):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--templates", default=os.path.join(ROOT, "templates"), help="folder of template folders")
-    p.add_argument("--out", required=True, help="where to write the catalog and scripts")
-    p.add_argument("--base-url", required=True,
+    p.add_argument("--builtin", action="store_true", help="build the built-in template into the app")
+    p.add_argument("--check-builtin", action="store_true",
+                   help="fail if the app's built-in template is not built from its source")
+    p.add_argument("--out", help="where to write the catalog and scripts")
+    p.add_argument("--base-url",
                    help="URL the files in OUT are served from (http://127.0.0.1:PORT for a debug build "
                         "with adb reverse)")
     p.add_argument("--key", default=os.path.expanduser("~/.config/virtola/template-signing.pem"),
                    help="private signing key (PEM)")
     args = p.parse_args()
+    if args.builtin or args.check_builtin:
+        script = builtin_script(args.templates)
+        with open(BUILTIN_TARGET) as f:
+            current = f.read()
+        if args.check_builtin:
+            if current != script:
+                raise SystemExit("%s is not built from templates/%s; run %s --builtin"
+                                 % (BUILTIN_TARGET, BUILTIN_SOURCE, sys.argv[0]))
+            print("built-in template up to date")
+        elif current != script:
+            with open(BUILTIN_TARGET, "w") as f:
+                f.write(script)
+            print("wrote", BUILTIN_TARGET)
+        return 0
+    if not args.out or not args.base_url:
+        p.error("--out and --base-url are needed to build the catalog")
     entries = build(args.templates, args.out, args.base_url, args.key)
     for e in entries:
         print("%s %s: %s" % (e["id"], e["version"], e["script"]["url"]))

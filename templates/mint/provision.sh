@@ -1,0 +1,194 @@
+#!/bin/sh
+# Linux Mint, Virtola's built-in template: Cinnamon with Linux Mint's tools
+# and look (LMDE 7), on Debian 13. Built into the app's assets by
+# tools/templates/make-catalog.py --builtin.
+#virtola-include common/base.sh
+
+virtola_base_system
+
+step "Installing the desktop"
+$APT install cinnamon-core nemo xfce4-terminal firefox-esr xvfb
+
+# Cinnamon's compositor needs it (see the function).
+virtola_newer_mesa
+
+# Machines set up with Virtola 0.1 used VNC; the display now goes through Xvfb.
+$APT purge tigervnc-standalone-server tigervnc-tools novnc python3-websockify \
+    2>/dev/null || true
+$APT autoremove
+
+# Linux Mint's own tools and themes, from LMDE 7 ("gigi", which is built on
+# Debian 13 like this machine). Mint publishes no arm64 packages, so only its
+# architecture independent ones (_all.deb) can be installed; Cinnamon, Nemo
+# and the rest stay Debian's. Mint's repository is added to apt with its
+# amd64 package lists, which hold the _all packages too; amd64 itself is
+# known to dpkg only for that, and every amd64 package is pinned to -1, so
+# none is ever installed. Debian's own sources stay arm64 only.
+#
+# Mint's _all packages built along with binary ones (muffin-common,
+# cinnamon-l10n, ...) belong to its Cinnamon 6.6, not to Debian's: from the
+# components other than main, only the packages listed in MINT_EXTRA may be
+# installed. main holds Mint's own tools, all of them _all.
+#
+# The repository's key comes from linuxmint-keyring, pinned by its SHA-256;
+# apt checks everything else. packages.linuxmint.com is Mint's default
+# source; apt's signature check makes HTTP safe for it, as for Debian's.
+MINT_REPO=http://packages.linuxmint.com
+MINT_SUITE=gigi
+MINT_KEYRING_DEB=pool/main/l/linuxmint-keyring/linuxmint-keyring_2022.06.21_all.deb
+MINT_KEYRING_SHA=b71be690c543112ea7b65f43e9bbce9a3f17dd5cc784074858f0824154942a99
+MINT_KEYRING_SOURCES="https://ftp.fau.de/mint/packages https://mirror.netcologne.de/linuxmint/packages $MINT_REPO"
+# Outside main: LMDE's base-files and adduser (which make the machine say
+# it is LMDE 7), Software Sources (mintsources) and dependencies of Mint's
+# tools.
+MINT_EXTRA="base-files adduser python3-defer app-install-data mintsources
+    python3-repolib"
+# What LMDE's desktop brings that works in a machine. Left out: the boot and
+# login parts (GRUB and Plymouth themes, slick-greeter, live-installer),
+# Timeshift and the driver manager, and mint-artwork, which pulls 380 MB of
+# cursors (its logos and backgrounds are copied below). Flatpak, which the Software Manager recommends, is left out:
+# its apps cannot run in a machine (bubblewrap fails in proot), and the
+# Software Manager works without it, with Debian's packages only.
+# packagekit is Debian's: the Software Manager (mint-common)
+# works out what an install changes through the PackageKit daemon, but only
+# depends on its library; LMDE ships the daemon anyway.
+MINT_PKGS="linuxmint-keyring mint-common mint-info-cinnamon mint-mirrors
+    mint-upgrade-info mint-translations mintsystem python3-xapp python3-defer
+    xapp-symbolic-icons aptkit mint-themes mint-x-icons mint-y-icons
+    mintupdate mintinstall app-install-data mintwelcome captain mintreport
+    mintlocale iso-flag-png folder-color-switcher sticky webapp-manager bulky
+    packagekit"
+MINT_LEFT_OUT="flatpak gir1.2-flatpak-1.0"
+
+step "Adding Linux Mint's packages"
+if ! dpkg-query -W -f '${db:Status-Status}' linuxmint-keyring 2>/dev/null | grep -q installed; then
+    for src in $MINT_KEYRING_SOURCES; do
+        rm -f /tmp/linuxmint-keyring.deb
+        $CURL -o /tmp/linuxmint-keyring.deb "$src/$MINT_KEYRING_DEB" || continue
+        if echo "$MINT_KEYRING_SHA  /tmp/linuxmint-keyring.deb" | sha256sum -c --status; then
+            dpkg -i /tmp/linuxmint-keyring.deb
+            break
+        fi
+        echo "warning: linuxmint-keyring from $src does not match its checksum"
+    done
+    rm -f /tmp/linuxmint-keyring.deb
+fi
+if dpkg-query -W -f '${db:Status-Status}' linuxmint-keyring 2>/dev/null | grep -q installed; then
+    dpkg --add-architecture amd64
+    # Debian's sources: arm64 only, in both formats.
+    for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
+        [ -f "$f" ] && sed -i 's/^\(deb\(-src\)\?\) \(http\|https\|file\|cdrom\)/\1 [arch=arm64] \3/' "$f"
+    done
+    for f in /etc/apt/sources.list.d/*.sources; do
+        [ -f "$f" ] && ! grep -q '^Architectures:' "$f" && sed -i '/^Types:/a Architectures: arm64' "$f"
+    done
+    # The line as Software Sources writes it, which finds the mirror as the
+    # line's second word: without [arch=amd64]. apt notes that the
+    # repository has no arm64 packages and reads the amd64 lists.
+    echo "deb $MINT_REPO $MINT_SUITE main upstream import backport" \
+        > /etc/apt/sources.list.d/official-package-repositories.list
+    # Software Sources writes that file from this template, which on LMDE
+    # holds Debian's sources too, without [arch=arm64]: apt would read
+    # Debian's amd64 lists as well, and every source twice. Debian's
+    # sources stay in sources.list, so the template keeps Mint's line only.
+    template=/usr/share/mintsources/$MINT_SUITE/official-package-repositories.list
+    dpkg-divert --package virtola --rename --divert "$template.lmde" --add "$template"
+    mkdir -p "$(dirname "$template")"
+    echo 'deb $mirror $codename main upstream import backport $optionalcomponents' > "$template"
+    # apt takes the first record that names a package (patterns like ?not
+    # are not read here): MINT_EXTRA first, then everything else outside
+    # main. The last record only sets what Mint's tools look for, the "Mint
+    # layer" at 700, as on LMDE.
+    {
+        printf 'Package: *:amd64\nPin: release *\nPin-Priority: -1\n\n'
+        printf 'Package: %s\nPin: release o=linuxmint\nPin-Priority: 700\n\n' "$(echo $MINT_EXTRA)"
+        for comp in upstream import backport; do
+            printf 'Package: /.*/\nPin: release o=linuxmint,c=%s\nPin-Priority: -1\n\n' "$comp"
+        done
+        printf 'Package: *\nPin: release o=linuxmint,c=upstream\nPin-Priority: 700\n'
+    } > /etc/apt/preferences.d/virtola-mint.pref
+    apt-get $NET update
+    # A trailing - keeps a package out (apt skips it as a recommendation).
+    # shellcheck disable=SC2086,SC2046 # one word per package
+    $APT install $MINT_PKGS $MINT_EXTRA $(for p in $MINT_LEFT_OUT; do echo "$p-"; done) || echo "warning: Linux Mint's packages could not be installed"
+    # Mint's logos (the menu's and the Welcome Screen's) and backgrounds,
+    # copied from mint-artwork without installing it: it depends on 380 MB
+    # of cursors, and its gsettings overrides would replace the machine's
+    # theme. apt checks the download like any package.
+    rm -rf /tmp/mint-artwork /tmp/mint-artwork_*.deb
+    if (cd /tmp && apt-get $NET download mint-artwork) &&
+        dpkg-deb -x /tmp/mint-artwork_*.deb /tmp/mint-artwork; then
+        art=/tmp/mint-artwork/usr/share
+        mkdir -p /usr/share/icons/hicolor/scalable/apps /usr/share/backgrounds \
+            /usr/share/cinnamon-background-properties \
+            /usr/share/cinnamon/applets/menu@cinnamon.org
+        cp "$art"/icons/hicolor/scalable/apps/linuxmint-logo* /usr/share/icons/hicolor/scalable/apps/
+        cp -r "$art/backgrounds/linuxmint" /usr/share/backgrounds/
+        cp "$art/cinnamon-background-properties/linuxmint.xml" /usr/share/cinnamon-background-properties/
+        cp "$art/cinnamon/applets/menu@cinnamon.org/settings-override.json" \
+            /usr/share/cinnamon/applets/menu@cinnamon.org/
+        gtk-update-icon-cache -q -f /usr/share/icons/hicolor || true
+    else
+        echo "warning: Linux Mint's logos could not be added"
+    fi
+    rm -rf /tmp/mint-artwork /tmp/mint-artwork_*.deb
+else
+    echo "warning: Linux Mint's packages not installed (no verified keyring)"
+fi
+
+step "Configuring the desktop"
+USER_HOME="$(getent passwd "$USER_NAME" | cut -d: -f6)"
+# gsettings needs a running session, so the theme is applied on first login.
+# Only once: provisioning runs again when the setup version changes and must
+# not undo what the user has chosen since. The script stays after its run.
+if [ ! -e "$USER_HOME/.config/virtola-first-run.sh" ]; then
+mkdir -p "$USER_HOME/.config/autostart"
+cat > "$USER_HOME/.config/virtola-first-run.sh" <<'EOF'
+#!/bin/sh
+if command -v gsettings >/dev/null; then
+    gsettings set org.cinnamon.desktop.interface gtk-theme 'Mint-Y-Dark-Aqua'
+    gsettings set org.cinnamon.desktop.interface icon-theme 'Mint-Y-Aqua'
+    gsettings set org.cinnamon.theme name 'Mint-Y-Dark-Aqua'
+    gsettings set org.cinnamon.desktop.wm.preferences theme 'Mint-Y-Dark-Aqua'
+    gsettings set org.gnome.desktop.interface gtk-theme 'Mint-Y-Dark-Aqua'
+    gsettings set org.gnome.desktop.interface icon-theme 'Mint-Y-Aqua'
+    # No screen locking: Android already locks the device.
+    gsettings set org.cinnamon.desktop.screensaver lock-enabled false
+    gsettings set org.cinnamon.desktop.session idle-delay 0
+fi 2>/dev/null
+rm -f "$HOME/.config/autostart/virtola-first-run.desktop"
+EOF
+chmod +x "$USER_HOME/.config/virtola-first-run.sh"
+cat > "$USER_HOME/.config/autostart/virtola-first-run.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Virtola first run
+Exec=$USER_HOME/.config/virtola-first-run.sh
+X-GNOME-Autostart-enabled=true
+EOF
+chown -R "$USER_NAME:$USER_NAME" "$USER_HOME/.config"
+fi
+
+virtola_boot_script <<'EOF'
+# Cinnamon's full session when OpenGL runs on the GPU through Turnip
+# (VIRTOLA_GPU=turnip); it costs less CPU than cinnamon2d there. Otherwise
+# cinnamon2d, Cinnamon's session for software rendering, which virgl's
+# virpipe driver also counts as.
+SESSION=cinnamon2d
+if [ "${VIRTOLA_GPU:-}" = turnip ]; then
+    SESSION=cinnamon
+fi
+
+echo "VIRTOLA_READY display=:$D"
+# Without logind the session type must come from the environment: otherwise
+# muffin exits ("Unsupported session type") and the session aborts.
+exec su "$U" -s /bin/sh -c "cd '$HOME_DIR' && \
+    DISPLAY=:$D XDG_SESSION_TYPE=x11 XDG_SESSION_DESKTOP=cinnamon \
+    DESKTOP_SESSION=cinnamon XDG_CURRENT_DESKTOP=X-Cinnamon \
+    exec dbus-launch --exit-with-session cinnamon-session --session $SESSION"
+EOF
+
+step "Cleaning up"
+apt-get clean
+
+step "Done"

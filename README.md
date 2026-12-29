@@ -14,6 +14,9 @@ run at close to native speed.
 
 ## Features
 
+- Templates to set machines up from: Linux Mint (Cinnamon) comes with the
+  app; others, such as Debian minimal (Xfce), come from a signed template
+  list or a template file (see [docs/templates.md](docs/templates.md))
 - Several machines side by side, each with its own number of cores, and a
   memory and disk size Virtola warns about (see [Machine limits](#machine-limits))
 - Desktop with touch, mouse and keyboard: zoom and move with two fingers or
@@ -160,9 +163,14 @@ whether a limit was crossed.
 - Debian packages are verified by `apt` with Debian's signing keys.
 - Linux Mint's packages come from LMDE 7's repository and are verified by
   `apt` with Mint's signing key. That key comes from `linuxmint-keyring`,
-  pinned by its SHA-256 in `android/app/src/main/assets/provision.sh`. Mint
+  pinned by its SHA-256 in `templates/mint/provision.sh`. Mint
   has no arm64 packages: only its architecture independent ones are
   installed, and apt is pinned never to install an amd64 package.
+
+- Templates from the template list are accepted only when the list's
+  signature (ECDSA P-256, key built into the app) holds, and each script
+  only with the checksum the list gives. Template files loaded by hand are
+  not signed; the app warns before storing one.
 
 ### Reporting a problem
 

@@ -31,17 +31,49 @@ no file whose checksum differs.
 The app reads the catalog from the GitHub release `templates`:
 `https://github.com/stefanwerfling/virtola/releases/download/templates/catalog.json`.
 
-## Publishing
+## Writing templates
 
 Templates live in `templates/<id>/` in this repository: `template.json`
 (`id`, `version`, `name`, `description`, `baseImage`) and `provision.sh`.
-Raise `version` with every change of the script.
+Raise `version` with every change of the script (or of what it includes).
+
+A line `#virtola-include common/base.sh` in `provision.sh` is replaced by
+that file when the template is built. `templates/common/base.sh` holds
+what every machine needs, as functions the template calls:
+
+- `virtola_base_system`: packages, language and time zone, the desktop
+  user with sudo;
+- `virtola_newer_mesa`: Mesa from Debian's backports, for every Mesa
+  package installed by then (call it after the desktop);
+- `virtola_boot_script`: writes `/usr/local/lib/virtola/boot.sh`, which
+  Virtola runs to start the desktop; the template passes its session part
+  on stdin (it sees `D`, `U` and `HOME_DIR`, prints `VIRTOLA_READY` and ends
+  in an `exec` that lasts as long as the session).
+
+Linux Mint, the built-in template, is `templates/mint/provision.sh` (no
+`template.json`: it is not in the catalog). The app ships it built:
+
+    tools/templates/make-catalog.py --builtin
+
+writes `android/app/src/main/assets/provision.sh`; the tests fail when
+that is not up to date. Changing what Mint machines get also needs
+`MachineInstaller.SETUP_VERSION` raised.
+
+Templates of other desktops than Cinnamon start Virtola's notification
+server themselves (`virtola-notify.desktop` is for Cinnamon, which starts
+it first, in its own phase): see `templates/debian-minimal/`.
+
+## Publishing
 
     tools/templates/make-catalog.py --out out \
         --base-url https://github.com/stefanwerfling/virtola/releases/download/templates
 
 then upload everything in `out/` to the release `templates`, replacing the
-files there.
+files there, e.g. with the GitHub CLI:
+
+    gh release create templates --title Templates --latest=false \
+        --notes "Machine templates for Virtola (read by the app)." out/*
+    gh release upload templates --clobber out/*     # later updates
 
 The signing key is `~/.config/virtola/template-signing.pem` (override with
 `--key`). It is not in the repository; keep a copy somewhere safe. Losing it

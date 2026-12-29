@@ -1,0 +1,7 @@
+{
+  "id": "debian-minimal",
+  "version": "1",
+  "name": "Debian minimal",
+  "description": "Xfce on plain Debian 13: a light desktop with a terminal, file manager, text editor and Firefox. Smaller and lighter than Linux Mint.",
+  "baseImage": "debian/trixie"
+}
