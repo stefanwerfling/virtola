@@ -72,7 +72,12 @@ class Clients(ScriptTest):
 
     def bluetoothctl(self, *args, serve=None, timeout=15):
         """Runs bluetoothctl; serve() answers for the phone meanwhile. Returns its output."""
-        p = subprocess.Popen([need("bluetoothctl"), *args], env=self.env, stdout=subprocess.PIPE,
+        # Line buffered: BlueZ 5.72's bluetoothctl (Ubuntu 24.04, the CI) may
+        # crash on its way out, after the command has finished (bt_shell_cleanup
+        # frees the inputs queue, then the D-Bus client's disconnect handler
+        # uses it; fixed by 5.79, Debian 13 has 5.82). Its output, all still in
+        # stdio's buffer for a pipe, would be lost with it.
+        p = subprocess.Popen(["stdbuf", "-oL", need("bluetoothctl"), *args], env=self.env, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         try:
             if serve:

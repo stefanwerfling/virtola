@@ -42,7 +42,10 @@ def session_processes(sid):
         except OSError:
             continue
         # Fields after the command name (which may hold spaces): state, ppid, pgrp, session.
-        if int(stat.rsplit(")", 1)[1].split()[3]) == sid:
+        # Zombies have ended; whoever is PID 1 (in a container, maybe no init
+        # at all) reaps them, or not.
+        fields = stat.rsplit(")", 1)[1].split()
+        if int(fields[3]) == sid and fields[0] != "Z":
             found.append(cmdline)
     return found
 
