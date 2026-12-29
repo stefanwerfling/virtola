@@ -332,6 +332,19 @@ class HostPlatform {
   Future<void> downloadTemplate(String id) =>
       _channel.invokeMethod('downloadTemplate', {'id': id});
 
+  /// Lets the user choose a template file; null if they did not. Throws
+  /// a PlatformException if the file is not a template.
+  Future<PickedTemplate?> pickTemplateFile() async {
+    final m = await _channel.invokeMapMethod<String, Object?>(
+      'pickTemplateFile',
+    );
+    return m == null ? null : PickedTemplate.fromMap(m);
+  }
+
+  /// Stores the template in the file [uri] (from [pickTemplateFile]).
+  Future<void> loadTemplateFile(String uri) =>
+      _channel.invokeMethod('loadTemplateFile', {'uri': uri});
+
   /// Removes the downloaded template [id].
   Future<void> deleteTemplate(String id) =>
       _channel.invokeMethod('deleteTemplate', {'id': id});

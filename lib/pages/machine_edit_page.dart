@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../models/machine.dart';
+import '../models/machine_template.dart';
 import '../services/host_platform.dart';
 import '../services/machine_controller.dart';
 
@@ -13,6 +14,8 @@ class MachineEditPage extends StatefulWidget {
     this.deviceSecure = false,
     this.installed = false,
     this.onChangePassword,
+    this.templates = const [MachineTemplate.mint],
+    this.onMoreTemplates,
   });
 
   final HostInfo host;
@@ -26,6 +29,13 @@ class MachineEditPage extends StatefulWidget {
 
   /// Changes the password of the encrypted home, on this page's context.
   final Future<void> Function(BuildContext context)? onChangePassword;
+
+  /// The templates on this phone, to set a new machine up from.
+  final List<MachineTemplate> templates;
+
+  /// Opens the Templates page; returns the templates on the phone after.
+  final Future<List<MachineTemplate>> Function(BuildContext context)?
+  onMoreTemplates;
 
   @override
   State<MachineEditPage> createState() => _MachineEditPageState();
@@ -44,6 +54,8 @@ class _MachineEditPageState extends State<MachineEditPage> {
   late String? _language;
   late bool _locked;
   late bool _encrypted;
+  late String _template;
+  late List<MachineTemplate> _templates;
 
   bool get _isNew => widget.machine == null;
 
@@ -82,6 +94,38 @@ class _MachineEditPageState extends State<MachineEditPage> {
     _language = m?.language;
     _locked = m?.locked ?? false;
     _encrypted = m?.encrypted ?? false;
+    _templates = widget.templates;
+    _template = m?.template ?? MachineTemplate.defaultId;
+  }
+
+  MachineTemplate? _templateById(String id) =>
+      _templates.where((t) => t.id == id).firstOrNull;
+
+  /// Picks [id]; a name still at its default follows the template.
+  void _pickTemplate(String id) {
+    final before = _templateById(_template);
+    final after = _templateById(id);
+    setState(() {
+      final name = _name.text.trim();
+      if (after != null &&
+          (name.isEmpty || name == 'Debian Desktop' || name == before?.name)) {
+        _name.text = after.id == MachineTemplate.defaultId
+            ? 'Debian Desktop'
+            : after.name;
+      }
+      _template = id;
+    });
+  }
+
+  Future<void> _moreTemplates() async {
+    final list = await widget.onMoreTemplates?.call(context);
+    if (list == null || !mounted) return;
+    setState(() {
+      _templates = list;
+      if (_templateById(_template) == null) {
+        _template = MachineTemplate.defaultId;
+      }
+    });
   }
 
   @override
@@ -116,6 +160,10 @@ class _MachineEditPageState extends State<MachineEditPage> {
         language: _language,
         locked: _locked,
         encrypted: _encrypted,
+        // Only containers are set up from a template.
+        template: _backend == MachineBackend.container
+            ? _template
+            : MachineTemplate.defaultId,
       ),
     );
   }
@@ -179,7 +227,51 @@ class _MachineEditPageState extends State<MachineEditPage> {
                         ),
                         const SizedBox(height: 8),
                         Text(_backend.description, style: hint),
-                      ] else
+                        if (container) ...[
+                          const SizedBox(height: 20),
+                          Text('Template', style: theme.textTheme.titleSmall),
+                          const SizedBox(height: 4),
+                          RadioGroup<String>(
+                            groupValue: _template,
+                            onChanged: (id) {
+                              if (id != null) _pickTemplate(id);
+                            },
+                            child: Column(
+                              children: [
+                                for (final t in _templates)
+                                  RadioListTile<String>(
+                                    value: t.id,
+                                    contentPadding: EdgeInsets.zero,
+                                    title: Text(t.name),
+                                    subtitle: Text(t.description),
+                                  ),
+                              ],
+                            ),
+                          ),
+                          if (widget.onMoreTemplates != null)
+                            Align(
+                              alignment: AlignmentDirectional.centerStart,
+                              child: TextButton.icon(
+                                onPressed: _moreTemplates,
+                                icon: const Icon(Icons.layers_outlined),
+                                label: const Text('Get more templates'),
+                              ),
+                            ),
+                        ],
+                      ] else ...[
+                        if (container)
+                          ListTile(
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 4,
+                            ),
+                            leading: const Icon(Icons.layers_outlined),
+                            title: Text(
+                              _templateById(_template)?.name ?? _template,
+                            ),
+                            subtitle: const Text(
+                              'Template. It cannot be changed after creation.',
+                            ),
+                          ),
                         // Fixed after creation: shown, not offered.
                         ListTile(
                           contentPadding: const EdgeInsets.symmetric(
@@ -192,6 +284,7 @@ class _MachineEditPageState extends State<MachineEditPage> {
                             'The type cannot be changed after creation.',
                           ),
                         ),
+                      ],
                     ],
                   ),
                   _Section(

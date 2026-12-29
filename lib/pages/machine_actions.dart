@@ -7,6 +7,7 @@ import '../services/host_platform.dart';
 import '../services/machine_controller.dart';
 import '../widgets/machine_widgets.dart';
 import 'machine_edit_page.dart';
+import 'templates_page.dart';
 
 /// What the user can do with machines, with the questions and checks that
 /// come with it (unlocking, permissions, progress). Shared by the machine
@@ -34,6 +35,15 @@ class MachineActions {
           onChangePassword: machine == null
               ? null
               : (pageContext) => _changePassword(pageContext, machine),
+          templates: controller.templates,
+          onMoreTemplates: (pageContext) async {
+            await Navigator.of(pageContext).push(
+              MaterialPageRoute<void>(
+                builder: (_) => TemplatesPage(controller: controller),
+              ),
+            );
+            return controller.templates;
+          },
         ),
       ),
     );

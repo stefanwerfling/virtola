@@ -148,6 +148,47 @@ void main() {
     controller.dispose();
   });
 
+  testWidgets('A new machine is set up from the chosen template', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1000, 1600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    const debian = MachineTemplate(
+      id: 'debian-minimal',
+      version: '1',
+      name: 'Debian (XFCE)',
+      description: 'Lean',
+      baseImage: 'debian/trixie',
+      builtIn: false,
+    );
+    final host = _FakeHost()..templateList = [MachineTemplate.mint, debian];
+    final controller = MachineController(
+      repository: _MemoryRepository(),
+      host: host,
+    );
+    await controller.load();
+    await tester.pumpWidget(VirtolaApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('New machine'));
+    await tester.pumpAndSettle();
+    expect(find.text('Linux Mint'), findsOneWidget);
+    await tester.tap(find.text('Debian (XFCE)'));
+    await tester.pump();
+    // The name still at its default follows the template.
+    expect(find.widgetWithText(TextFormField, 'Debian (XFCE)'), findsOneWidget);
+    await tester.tap(find.text('Save'));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+
+    final machine = controller.machines.single;
+    expect(machine.template, 'debian-minimal');
+    expect(host.installTemplates, ['debian-minimal']);
+    controller.dispose();
+  });
+
   test('Failed setup can be retried', () async {
     final host = _FakeHost();
     final controller = MachineController(
@@ -480,6 +521,54 @@ void main() {
     controller.dispose();
   });
 
+  testWidgets('A template is loaded from a file after a warning', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1000, 1600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final host = _FakeHost()
+      ..pickedTemplate = const PickedTemplate(
+        uri: 'content://x/mine.virtola-template',
+        id: 'mine',
+        version: '3',
+        name: 'My desktop',
+        description: 'Mine',
+      );
+    host.onDownload = (_) => host.templateList = [
+      MachineTemplate.mint,
+      const MachineTemplate(
+        id: 'mine',
+        version: '3',
+        name: 'My desktop',
+        description: 'Mine',
+        baseImage: 'debian/trixie',
+        builtIn: false,
+        fromFile: true,
+      ),
+    ];
+    final controller = MachineController(
+      repository: _MemoryRepository(),
+      host: host,
+    );
+    await controller.load();
+    await tester.pumpWidget(VirtolaApp(controller: controller));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Templates'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('Load from a file'));
+    await tester.pumpAndSettle();
+    expect(find.text('Load My desktop?'), findsOneWidget);
+    expect(find.textContaining('nothing vouches for it'), findsOneWidget);
+    await tester.tap(find.widgetWithText(FilledButton, 'Load'));
+    await tester.pumpAndSettle();
+    expect(host.templateCalls, ['load content://x/mine.virtola-template']);
+    expect(find.text('Version 3, from a file'), findsOneWidget);
+    controller.dispose();
+  });
+
   testWidgets('Usage over the limit is marked', (tester) async {
     tester.view.physicalSize = const Size(1600, 1000);
     tester.view.devicePixelRatio = 1;
@@ -577,7 +666,18 @@ void main() {
     await tester.tap(find.text('New machine'));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
-    expect(find.text('Resources'), findsOneWidget);
+    expect(find.text('Template'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.text('Resources'),
+      200,
+      scrollable: find
+          .descendant(
+            of: find.byType(ListView),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
+    expect(tester.takeException(), isNull);
     controller.dispose();
   });
 
@@ -666,6 +766,17 @@ class _FakeHost extends HostPlatform {
     onDownload?.call(id);
   }
 
+  PickedTemplate? pickedTemplate;
+
+  @override
+  Future<PickedTemplate?> pickTemplateFile() async => pickedTemplate;
+
+  @override
+  Future<void> loadTemplateFile(String uri) async {
+    templateCalls.add('load $uri');
+    onDownload?.call(uri);
+  }
+
   @override
   Future<void> deleteTemplate(String id) async {
     templateCalls.add('delete $id');
@@ -730,8 +841,13 @@ class _FakeHost extends HostPlatform {
   @override
   Future<void> openDesktop(Machine machine) async => openCalls.add(machine.id);
 
+  final installTemplates = <String>[];
+
   @override
-  Future<void> install(Machine machine) async => installCalls.add(machine.id);
+  Future<void> install(Machine machine) async {
+    installCalls.add(machine.id);
+    installTemplates.add(machine.template);
+  }
 
   @override
   Future<void> deleteFiles(Machine machine) async {}

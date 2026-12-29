@@ -9,6 +9,7 @@ class MachineTemplate {
     required this.description,
     required this.baseImage,
     required this.builtIn,
+    this.fromFile = false,
   });
 
   /// The template of machines that have none recorded (set up before
@@ -40,6 +41,9 @@ class MachineTemplate {
   /// Comes with the app (nothing to download).
   final bool builtIn;
 
+  /// Loaded from a file by the user, not downloaded from the catalog.
+  final bool fromFile;
+
   factory MachineTemplate.fromMap(Map<String, Object?> m) => MachineTemplate(
     id: m['id'] as String,
     version: m['version'] as String? ?? '',
@@ -47,6 +51,32 @@ class MachineTemplate {
     description: m['description'] as String? ?? '',
     baseImage: m['baseImage'] as String? ?? '',
     builtIn: m['builtIn'] as bool? ?? false,
+    fromFile: m['source'] == 'file',
+  );
+}
+
+/// A template file the user picked, checked but not stored yet.
+class PickedTemplate {
+  const PickedTemplate({
+    required this.uri,
+    required this.id,
+    required this.version,
+    required this.name,
+    required this.description,
+  });
+
+  final String uri;
+  final String id;
+  final String version;
+  final String name;
+  final String description;
+
+  factory PickedTemplate.fromMap(Map<String, Object?> m) => PickedTemplate(
+    uri: m['uri'] as String,
+    id: m['id'] as String,
+    version: m['version'] as String? ?? '',
+    name: m['name'] as String? ?? m['id'] as String,
+    description: m['description'] as String? ?? '',
   );
 }
 

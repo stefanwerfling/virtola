@@ -92,17 +92,8 @@ object TemplateCatalog {
         val list = json.getJSONArray("templates")
         val entries = (0 until list.length()).map { i ->
             val t = list.getJSONObject(i)
-            val id = t.getString("id")
-            Templates.validateId(id)
-            require(Templates.builtIn.none { it.id == id }) { "The template list replaces a built-in template" }
-            val version = t.getString("version")
-            require(VERSION.matches(version)) { "Invalid template version" }
-            CatalogEntry(
-                id = id,
-                version = version,
-                name = t.getString("name").take(80),
-                description = t.optString("description").take(500),
-                baseImage = t.getString("baseImage").also { BaseImage.validateName(it) },
+            entry(
+                t,
                 script = file(t.getJSONObject("script"), allowHttp).also {
                     require(it.size <= MAX_SCRIPT) { "Template script too large" }
                 },
@@ -111,6 +102,24 @@ object TemplateCatalog {
         }
         require(entries.map { it.id }.toSet().size == entries.size) { "A template is listed twice" }
         return entries
+    }
+
+    /** A template's description from [t], checked: the catalog's and a template file's. */
+    fun entry(t: JSONObject, script: RemoteFile, image: RemoteFile?): CatalogEntry {
+        val id = t.getString("id")
+        Templates.validateId(id)
+        require(Templates.builtIn.none { it.id == id }) { "\"$id\" is the name of a built-in template" }
+        val version = t.getString("version")
+        require(VERSION.matches(version)) { "Invalid template version" }
+        return CatalogEntry(
+            id = id,
+            version = version,
+            name = t.getString("name").take(80),
+            description = t.optString("description").take(500),
+            baseImage = t.getString("baseImage").also { BaseImage.validateName(it) },
+            script = script,
+            image = image,
+        )
     }
 
     private fun file(f: JSONObject, allowHttp: Boolean): RemoteFile {

@@ -10,6 +10,10 @@ one. This writes, into OUT:
                           SHA-256 and size
     catalog.json.sig      its signature: ECDSA P-256 over SHA-256, DER
     <id>-<version>.sh     each template's script
+    <id>-<version>.virtola-template
+                          the template as one file (a zip of template.json
+                          and provision.sh), to load on a phone by hand
+                          (Templates page, "Load from a file")
 
 Upload all of OUT to where BASE_URL points; the app reads the catalog from
 the GitHub release "templates" (TemplateCatalog.URL), so that is:
@@ -31,6 +35,7 @@ import re
 import shutil
 import subprocess
 import sys
+import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
@@ -82,6 +87,10 @@ def build(templates_dir, out, base_url, key):
         size = os.path.getsize(script)
         if size > 1 << 20:
             raise SystemExit("%s: provision.sh is larger than 1 MB" % folder)
+        with zipfile.ZipFile(os.path.join(out, "%s-%s.virtola-template" % (t["id"], t["version"])), "w",
+                             zipfile.ZIP_DEFLATED) as z:
+            z.write(os.path.join(folder, "template.json"), "template.json")
+            z.write(os.path.join(folder, "provision.sh"), "provision.sh")
         entries.append({
             "id": t["id"],
             "version": t["version"],

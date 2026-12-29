@@ -4,7 +4,9 @@ A template is what a machine is set up from: an image from
 linuxcontainers.org (`baseImage`, e.g. `debian/trixie`) and a provisioning
 script run in it as root. Linux Mint comes with the app
 (`android/app/src/main/assets/provision.sh`); others are downloaded from the
-template catalog first, on the app's Templates page.
+template catalog first, on the app's Templates page, or loaded from a
+template file. A new machine is set up from the template chosen when it is
+created; that cannot be changed afterwards.
 
 ## On the phone
 
@@ -45,6 +47,17 @@ The signing key is `~/.config/virtola/template-signing.pem` (override with
 `--key`). It is not in the repository; keep a copy somewhere safe. Losing it
 means a new key built into a new app version, and older apps can no longer
 read new catalogs.
+
+## Template files
+
+`make-catalog.py` also writes `<id>-<version>.virtola-template` per template:
+a zip holding exactly `template.json` and `provision.sh`. On the Templates
+page, "Load from a file" reads one from the phone (any place the Android file
+picker reaches). The app checks it like a catalog entry (id, version,
+baseImage; script at most 1 MB), but it is not signed: the user is warned
+that nothing vouches for it before it is stored. It is stored like a
+downloaded template, marked `"source": "file"`, and replaces one with the same
+id.
 
 ## Trying templates before publishing
 

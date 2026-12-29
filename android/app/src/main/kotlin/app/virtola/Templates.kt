@@ -6,6 +6,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.util.zip.ZipInputStream
 
 /**
  * What a machine is set up from: a base image from linuxcontainers.org and a
@@ -24,13 +25,15 @@ data class MachineTemplate(
     /** Image on linuxcontainers.org as "<distribution>/<release>", e.g. "debian/trixie". */
     val baseImage: String,
     val builtIn: Boolean,
+    /** Where a downloaded one came from: "catalog" or "file" (loaded by the user). */
+    val source: String = if (builtIn) "app" else "catalog",
     private val openScript: (Context) -> InputStream,
 ) {
     fun script(context: Context): InputStream = openScript(context)
 
     fun toMap(): Map<String, Any> = mapOf(
         "id" to id, "version" to version, "name" to name, "description" to description,
-        "baseImage" to baseImage, "builtIn" to builtIn,
+        "baseImage" to baseImage, "builtIn" to builtIn, "source" to source,
     )
 }
 
@@ -107,6 +110,7 @@ object Templates {
                         description = info.optString("description"),
                         baseImage = info.getString("baseImage"),
                         builtIn = false,
+                        source = if (info.optString("source") == "file") "file" else "catalog",
                     ) { script.inputStream() }
                 }.getOrNull()
             }
@@ -167,20 +171,83 @@ object Templates {
      * Downloads (or updates to) the catalog's template [id]: its script,
      * checked against the signed checksum, replaces what was there. Blocks.
      */
-    fun download(context: Context, id: String): MachineTemplate {
+    fun download(context: Context, id: String, installer: MachineInstaller? = null): MachineTemplate {
         validateId(id)
         val entry = catalog(context, refresh = false).entries.firstOrNull { it.id == id }
             ?: throw IOException("The template list has no template \"$id\".")
         val script = TemplateCatalog.fetch(entry.script.url, TemplateCatalog.MAX_SCRIPT.toInt())
+        check(installer?.isInstallingWith(id) != true) { "A machine is being set up from this template." }
         if (script.size.toLong() != entry.script.size || TemplateCatalog.sha256(script) != entry.script.sha256) {
             throw IOException("The template's script does not match the template list; try again later.")
         }
-        install(root(context), entry, script)
+        install(root(context), entry, script, source = "catalog")
         return downloaded(context).first { it.id == id }
     }
 
+    // --- Template files ------------------------------------------------------
+    // A .virtola-template file is a zip of a template's folder: template.json
+    // (id, version, name, description, baseImage) and provision.sh, nothing
+    // else (tools/templates/make-catalog.py writes one per template). Not
+    // signed: the user vouches for it by loading it.
+
+    const val MAX_FILE = 4 shl 20
+    private const val MAX_INFO = 64 shl 10
+
+    /** The template in a .virtola-template file's [data], checked; throws if it is not one. */
+    fun readFile(data: ByteArray): Pair<CatalogEntry, ByteArray> {
+        require(data.size <= MAX_FILE) { "The file is too large for a template." }
+        var info: ByteArray? = null
+        var script: ByteArray? = null
+        ZipInputStream(data.inputStream()).use { zip ->
+            while (true) {
+                val e = zip.nextEntry ?: break
+                val limit = when (e.name) {
+                    INFO -> MAX_INFO
+                    SCRIPT -> TemplateCatalog.MAX_SCRIPT.toInt()
+                    else -> throw IOException("Not a Virtola template: it holds \"${e.name.take(60)}\".")
+                }
+                val bytes = readAtMost(zip, limit) ?: throw IOException("${e.name} is too large.")
+                if (e.name == INFO) {
+                    if (info != null) throw IOException("template.json is in the file twice.")
+                    info = bytes
+                } else {
+                    if (script != null) throw IOException("provision.sh is in the file twice.")
+                    script = bytes
+                }
+            }
+        }
+        val json = info ?: throw IOException("Not a Virtola template: template.json is missing.")
+        val sh = script ?: throw IOException("Not a Virtola template: provision.sh is missing.")
+        if (sh.isEmpty()) throw IOException("provision.sh is empty.")
+        val entry = TemplateCatalog.entry(
+            JSONObject(String(json, Charsets.UTF_8)),
+            script = RemoteFile("file:provision.sh", TemplateCatalog.sha256(sh), sh.size.toLong()),
+            image = null,
+        )
+        return entry to sh
+    }
+
+    private fun readAtMost(input: InputStream, limit: Int): ByteArray? {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(1 shl 14)
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) return out.toByteArray()
+            out.write(buf, 0, n)
+            if (out.size() > limit) return null
+        }
+    }
+
+    /** Stores the template from a file's [data] (see [readFile]), replacing one with its id. */
+    fun installFile(context: Context, data: ByteArray, installer: MachineInstaller): MachineTemplate {
+        val (entry, script) = readFile(data)
+        check(!installer.isInstallingWith(entry.id)) { "A machine is being set up from this template." }
+        install(root(context), entry, script, source = "file")
+        return downloaded(context).first { it.id == entry.id }
+    }
+
     /** Puts [entry] with its [script] into [root], replacing an older version as a whole. */
-    internal fun install(root: File, entry: CatalogEntry, script: ByteArray) {
+    internal fun install(root: File, entry: CatalogEntry, script: ByteArray, source: String = "catalog") {
         root.mkdirs()
         val staging = File(root, ".new-${entry.id}")
         staging.deleteRecursively()
@@ -191,6 +258,7 @@ object Templates {
                 .put("id", entry.id).put("version", entry.version).put("name", entry.name)
                 .put("description", entry.description).put("baseImage", entry.baseImage)
                 .put("scriptSha256", entry.script.sha256)
+                .put("source", source)
                 .toString(2),
         )
         val target = File(root, entry.id)

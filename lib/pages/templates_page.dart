@@ -77,12 +77,57 @@ class _TemplatesPageState extends State<TemplatesPage> {
     if (ok == true) await _run(t.id, () => _c.deleteTemplate(t.id));
   }
 
+  Future<void> _loadFile() async {
+    final (picked, error) = await _c.pickTemplateFile();
+    if (!mounted) return;
+    if (error != null) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Not loaded: $error')));
+      return;
+    }
+    if (picked == null) return;
+    final existing = _c.templates.where((t) => t.id == picked.id).firstOrNull;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Load ${picked.name}?'),
+        content: Text(
+          [
+            'Version ${picked.version}. ${picked.description}',
+            if (existing != null)
+              'It replaces ${existing.name} ${existing.version} on this phone.',
+            'This file does not come from Virtola\'s template list, so '
+                'nothing vouches for it: its setup script runs in every '
+                'machine set up from it, with full rights there. Load only '
+                'templates you trust.',
+          ].join('\n\n'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Load'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) await _run(picked.id, () => _c.loadTemplateFile(picked));
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
         title: const Text('Templates'),
         actions: [
+          IconButton(
+            tooltip: 'Load from a file',
+            onPressed: _loadFile,
+            icon: const Icon(Icons.file_open_outlined),
+          ),
           IconButton(
             tooltip: 'Check for templates',
             onPressed: _loading ? null : _load,
@@ -121,7 +166,11 @@ class _TemplatesPageState extends State<TemplatesPage> {
                     name: t.name,
                     description: t.description,
                     detail: [
-                      t.builtIn ? 'Comes with Virtola' : 'Version ${t.version}',
+                      t.builtIn
+                          ? 'Comes with Virtola'
+                          : t.fromFile
+                          ? 'Version ${t.version}, from a file'
+                          : 'Version ${t.version}',
                       _usage(_c.machinesFrom(t.id).length),
                     ].where((s) => s.isNotEmpty).join(' · '),
                     busy: _busy.contains(t.id),

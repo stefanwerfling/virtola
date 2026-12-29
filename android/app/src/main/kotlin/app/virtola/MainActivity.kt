@@ -90,7 +90,7 @@ class MainActivity : FlutterActivity() {
                     val id = call.argument<String>("id")!!
                     Thread {
                         val r = runCatching {
-                            if (call.method == "downloadTemplate") Templates.download(this, id)
+                            if (call.method == "downloadTemplate") Templates.download(this, id, installer)
                             else Templates.delete(this, id, installer)
                         }
                         main.post {
@@ -168,6 +168,37 @@ class MainActivity : FlutterActivity() {
                             .onSuccess { result.success(true) }
                             .onFailure { result.error("FAILED", it.message, null) }
                     }
+                }
+                // A template file: chosen and checked first, stored once confirmed.
+                "pickTemplateFile" -> {
+                    val intent = android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT)
+                        .addCategory(android.content.Intent.CATEGORY_OPENABLE)
+                        .setType("*/*")
+                    pickDocument(intent) { uri ->
+                        if (uri == null) return@pickDocument result.success(null)
+                        Thread {
+                            val r = runCatching {
+                                val (entry, _) = Templates.readFile(readDocument(uri, Templates.MAX_FILE))
+                                entry.toMap() + mapOf("uri" to uri.toString())
+                            }
+                            main.post {
+                                r.onSuccess { result.success(it) }
+                                    .onFailure { result.error("TEMPLATE_FAILED", it.message ?: it.javaClass.simpleName, null) }
+                            }
+                        }.apply { name = "template-file" }.start()
+                    }
+                }
+                "loadTemplateFile" -> {
+                    val uri = android.net.Uri.parse(call.argument<String>("uri")!!)
+                    Thread {
+                        val r = runCatching {
+                            Templates.installFile(this, readDocument(uri, Templates.MAX_FILE), installer)
+                        }
+                        main.post {
+                            r.onSuccess { result.success(null) }
+                                .onFailure { result.error("TEMPLATE_FAILED", it.message ?: it.javaClass.simpleName, null) }
+                        }
+                    }.apply { name = "template-file" }.start()
                 }
                 "pickImport" -> {
                     val intent = android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT)
@@ -421,6 +452,21 @@ class MainActivity : FlutterActivity() {
     }.start()
 
     private var pendingDocument: ((android.net.Uri?) -> Unit)? = null
+
+    /** A picked document's bytes, at most [max]. */
+    private fun readDocument(uri: android.net.Uri, max: Int): ByteArray {
+        val input = contentResolver.openInputStream(uri) ?: throw java.io.IOException("Cannot read the file")
+        input.use {
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(1 shl 16)
+            while (true) {
+                val n = it.read(buf)
+                if (n < 0) return out.toByteArray()
+                out.write(buf, 0, n)
+                if (out.size() > max) throw java.io.IOException("The file is too large for a template.")
+            }
+        }
+    }
 
     /** Lets the user choose a file to save to or open, with Android's picker. */
     @Suppress("DEPRECATION")

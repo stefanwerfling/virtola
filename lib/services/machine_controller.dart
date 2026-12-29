@@ -101,6 +101,20 @@ class MachineController extends ChangeNotifier {
     }
   }
 
+  /// Lets the user choose a template file: the template, or why it cannot
+  /// be loaded (null for both when they chose none).
+  Future<(PickedTemplate?, String?)> pickTemplateFile() async {
+    try {
+      return (await _host.pickTemplateFile(), null);
+    } on PlatformException catch (e) {
+      return (null, e.message ?? e.code);
+    }
+  }
+
+  /// Stores a picked template file; null when done, else why not.
+  Future<String?> loadTemplateFile(PickedTemplate t) =>
+      _templateCall(() => _host.loadTemplateFile(t.uri));
+
   /// Machines set up from template [id].
   List<Machine> machinesFrom(String id) =>
       _machines.where((m) => m.template == id).toList();

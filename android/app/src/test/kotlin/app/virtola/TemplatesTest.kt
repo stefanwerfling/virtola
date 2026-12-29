@@ -78,5 +78,58 @@ class TemplatesTest {
         Templates.install(root, entry("1"), "v1".toByteArray())
         assertEquals(listOf("debian-minimal"), Templates.downloadedIn(root).map { it.id })
     }
-}
 
+    private fun zip(vararg files: Pair<String, ByteArray>): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        java.util.zip.ZipOutputStream(out).use { z ->
+            for ((name, data) in files) {
+                z.putNextEntry(java.util.zip.ZipEntry(name))
+                z.write(data)
+                z.closeEntry()
+            }
+        }
+        return out.toByteArray()
+    }
+
+    private val info = """{"id": "my-desktop", "version": "3", "name": "My desktop",
+        "description": "Mine", "baseImage": "debian/trixie"}""".toByteArray()
+
+    @Test
+    fun readsATemplateFile() {
+        val (entry, script) = Templates.readFile(zip("template.json" to info, "provision.sh" to "echo hi\n".toByteArray()))
+        assertEquals("my-desktop", entry.id)
+        assertEquals("3", entry.version)
+        assertEquals("My desktop", entry.name)
+        assertEquals("echo hi\n", String(script))
+        assertEquals(TemplateCatalog.sha256(script), entry.script.sha256)
+    }
+
+    @Test
+    fun refusesWhatIsNoTemplateFile() {
+        val sh = "provision.sh" to "echo hi".toByteArray()
+        val bad = listOf(
+            zip(sh),
+            zip("template.json" to info),
+            zip("template.json" to info, sh, "../evil" to byteArrayOf(1)),
+            zip("template.json" to info, "provision.sh" to ByteArray(0)),
+            zip("template.json" to info.toString(Charsets.UTF_8).replace("my-desktop", "mint").toByteArray(), sh),
+            zip("template.json" to info.toString(Charsets.UTF_8).replace("debian/trixie", "../x").toByteArray(), sh),
+            zip("template.json" to info, "provision.sh" to ByteArray(TemplateCatalog.MAX_SCRIPT.toInt() + 1)),
+            "not a zip".toByteArray(),
+        )
+        // (A plain file reads as a zip without entries: template.json is missing.)
+        for ((i, data) in bad.withIndex()) {
+            assertTrue("file $i was accepted", runCatching { Templates.readFile(data) }.isFailure)
+        }
+    }
+
+    @Test
+    fun aLoadedFileIsMarkedAsSuch() {
+        val root = machineDir()
+        val (entry, script) = Templates.readFile(zip("template.json" to info, "provision.sh" to "x".toByteArray()))
+        Templates.install(root, entry, script, source = "file")
+        assertEquals("file", Templates.downloadedIn(root).single().source)
+        Templates.install(root, entry, script)
+        assertEquals("catalog", Templates.downloadedIn(root).single().source)
+    }
+}
