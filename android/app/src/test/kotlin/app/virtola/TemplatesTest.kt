@@ -50,4 +50,33 @@ class TemplatesTest {
         assertEquals(MachineInstaller.SETUP_VERSION, mint.version)
         assertEquals("debian/trixie", mint.baseImage)
     }
+
+    private fun entry(version: String) = CatalogEntry(
+        id = "debian-minimal", version = version, name = "Debian (XFCE)", description = "Lean",
+        baseImage = "debian/trixie", script = RemoteFile("https://example.org/s.sh", "b".repeat(64), 3), image = null,
+    )
+
+    @Test
+    fun storesADownloadedTemplateAndReplacesItsOlderVersion() {
+        val root = machineDir()
+        Templates.install(root, entry("1"), "v1".toByteArray())
+        Templates.install(root, entry("2"), "v2".toByteArray())
+        val t = Templates.downloadedIn(root).single()
+        assertEquals("debian-minimal", t.id)
+        assertEquals("2", t.version)
+        assertFalse(t.builtIn)
+        assertEquals(listOf("debian-minimal"), root.list()!!.toList())
+        assertEquals("v2", File(root, "debian-minimal/provision.sh").readText())
+    }
+
+    @Test
+    fun skipsBrokenFolders() {
+        val root = machineDir()
+        File(root, "half").mkdirs()
+        File(root, "half/template.json").writeText("{")
+        File(root, "Not-An-Id").mkdirs()
+        Templates.install(root, entry("1"), "v1".toByteArray())
+        assertEquals(listOf("debian-minimal"), Templates.downloadedIn(root).map { it.id })
+    }
 }
+

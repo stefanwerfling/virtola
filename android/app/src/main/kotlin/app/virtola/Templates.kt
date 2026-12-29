@@ -1,7 +1,10 @@
 package app.virtola
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
+import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 
 /**
@@ -10,8 +13,8 @@ import java.io.InputStream
  *
  * [version] is the script's version: a machine set up with another one is
  * outdated, and setting it up again runs the template's current script.
- * The built-in template (Linux Mint) comes with the app; others will be
- * downloaded from a signed catalog.
+ * The built-in template (Linux Mint) comes with the app; others are
+ * downloaded from the signed catalog (TemplateCatalog).
  */
 data class MachineTemplate(
     val id: String,
@@ -37,6 +40,8 @@ object Templates {
 
     private val ID_PATTERN = Regex("[a-z0-9][a-z0-9-]{0,31}")
     private const val TEMPLATE_FILE = "template"
+    private const val INFO = "template.json"
+    private const val SCRIPT = "provision.sh"
 
     val builtIn = listOf(
         MachineTemplate(
@@ -51,10 +56,12 @@ object Templates {
 
     fun validateId(id: String) = require(ID_PATTERN.matches(id)) { "Invalid template id" }
 
-    /** All templates that machines can be set up from now. */
-    fun all(@Suppress("UNUSED_PARAMETER") context: Context): List<MachineTemplate> = builtIn
+    /** All templates that machines can be set up from now: built in, then downloaded. */
+    fun all(context: Context): List<MachineTemplate> = builtIn + downloaded(context)
 
     fun find(context: Context, id: String): MachineTemplate? = all(context).firstOrNull { it.id == id }
+
+    // --- Which template a machine has --------------------------------------
 
     /** The template machine [dir] was (or is being) set up from. */
     fun recorded(dir: File): String =
@@ -68,5 +75,149 @@ object Templates {
     fun record(dir: File, id: String) {
         validateId(id)
         File(dir, TEMPLATE_FILE).writeText(id + "\n")
+    }
+
+    // --- Downloaded templates ----------------------------------------------
+    // files/templates/<id>/ holds template.json (its catalog entry) and
+    // provision.sh; files/templates/catalog.json(.sig) the last catalog
+    // whose signature held, for when the phone is offline.
+
+    private fun root(context: Context) = File(context.filesDir, "templates")
+
+    private fun dirOf(context: Context, id: String): File {
+        validateId(id)
+        return File(root(context), id)
+    }
+
+    /** The downloaded templates, read from [root] (the app's own files). */
+    fun downloaded(context: Context): List<MachineTemplate> = downloadedIn(root(context))
+
+    internal fun downloadedIn(root: File): List<MachineTemplate> =
+        root.listFiles { f -> f.isDirectory && ID_PATTERN.matches(f.name) }.orEmpty()
+            .sortedBy { it.name }
+            .mapNotNull { dir ->
+                runCatching {
+                    val info = JSONObject(File(dir, INFO).readText())
+                    val script = File(dir, SCRIPT)
+                    check(script.isFile)
+                    MachineTemplate(
+                        id = dir.name,
+                        version = info.getString("version"),
+                        name = info.getString("name"),
+                        description = info.optString("description"),
+                        baseImage = info.getString("baseImage"),
+                        builtIn = false,
+                    ) { script.inputStream() }
+                }.getOrNull()
+            }
+
+    private fun isDebuggable(context: Context) =
+        (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+
+    /**
+     * Where the catalog comes from. Debug builds take another one from
+     * files/templates/catalog-url, to try templates before publishing them.
+     */
+    private fun catalogUrl(context: Context): String {
+        if (isDebuggable(context)) {
+            File(root(context), "catalog-url").takeIf { it.isFile }
+                ?.readText()?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+        }
+        return TemplateCatalog.URL
+    }
+
+    /** The catalog's entries and whether they came from the copy kept offline. */
+    data class Catalog(val entries: List<CatalogEntry>, val offline: Boolean, val error: String?)
+
+    /**
+     * The catalog, fetched now if [refresh] and the network allows, else the
+     * last one that was verified. Blocks; call off the main thread.
+     */
+    fun catalog(context: Context, refresh: Boolean = true): Catalog {
+        val dir = root(context).apply { mkdirs() }
+        val cached = File(dir, "catalog.json")
+        val cachedSig = File(dir, "catalog.json.sig")
+        val allowHttp = isDebuggable(context)
+        var error: String? = null
+        if (refresh) {
+            try {
+                val url = catalogUrl(context)
+                val data = TemplateCatalog.fetch(url, TemplateCatalog.MAX_CATALOG)
+                val sig = TemplateCatalog.fetch("$url.sig", 1024)
+                val entries = TemplateCatalog.verified(data, sig, allowHttp = allowHttp)
+                writeAtomically(cached, data)
+                writeAtomically(cachedSig, sig)
+                return Catalog(entries, offline = false, error = null)
+            } catch (e: Exception) {
+                error = e.message ?: e.javaClass.simpleName
+            }
+        }
+        if (cached.isFile && cachedSig.isFile) {
+            runCatching {
+                return Catalog(
+                    TemplateCatalog.verified(cached.readBytes(), cachedSig.readBytes(), allowHttp = allowHttp),
+                    offline = true, error = error,
+                )
+            }
+        }
+        return Catalog(emptyList(), offline = true, error = error ?: "The template list has not been loaded yet.")
+    }
+
+    /**
+     * Downloads (or updates to) the catalog's template [id]: its script,
+     * checked against the signed checksum, replaces what was there. Blocks.
+     */
+    fun download(context: Context, id: String): MachineTemplate {
+        validateId(id)
+        val entry = catalog(context, refresh = false).entries.firstOrNull { it.id == id }
+            ?: throw IOException("The template list has no template \"$id\".")
+        val script = TemplateCatalog.fetch(entry.script.url, TemplateCatalog.MAX_SCRIPT.toInt())
+        if (script.size.toLong() != entry.script.size || TemplateCatalog.sha256(script) != entry.script.sha256) {
+            throw IOException("The template's script does not match the template list; try again later.")
+        }
+        install(root(context), entry, script)
+        return downloaded(context).first { it.id == id }
+    }
+
+    /** Puts [entry] with its [script] into [root], replacing an older version as a whole. */
+    internal fun install(root: File, entry: CatalogEntry, script: ByteArray) {
+        root.mkdirs()
+        val staging = File(root, ".new-${entry.id}")
+        staging.deleteRecursively()
+        staging.mkdirs()
+        File(staging, SCRIPT).writeBytes(script)
+        File(staging, INFO).writeText(
+            JSONObject()
+                .put("id", entry.id).put("version", entry.version).put("name", entry.name)
+                .put("description", entry.description).put("baseImage", entry.baseImage)
+                .put("scriptSha256", entry.script.sha256)
+                .toString(2),
+        )
+        val target = File(root, entry.id)
+        val old = File(root, ".old-${entry.id}")
+        old.deleteRecursively()
+        if (target.exists() && !target.renameTo(old)) throw IOException("Cannot replace the template")
+        if (!staging.renameTo(target)) {
+            old.renameTo(target)
+            throw IOException("Cannot store the template")
+        }
+        old.deleteRecursively()
+    }
+
+    /**
+     * Removes the downloaded template [id]. Machines set up from it keep
+     * running; they cannot be set up again until it is downloaded again.
+     */
+    fun delete(context: Context, id: String, installer: MachineInstaller) {
+        validateId(id)
+        require(builtIn.none { it.id == id }) { "Built-in templates cannot be removed." }
+        check(!installer.isInstallingWith(id)) { "A machine is being set up from this template." }
+        dirOf(context, id).deleteRecursively()
+    }
+
+    private fun writeAtomically(file: File, data: ByteArray) {
+        val tmp = File(file.parentFile, file.name + ".tmp")
+        tmp.writeBytes(data)
+        if (!tmp.renameTo(file)) throw IOException("Cannot write ${file.name}")
     }
 }

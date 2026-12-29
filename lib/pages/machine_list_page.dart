@@ -7,6 +7,7 @@ import '../services/machine_controller.dart';
 import '../widgets/machine_widgets.dart';
 import 'machine_actions.dart';
 import 'machine_detail_page.dart';
+import 'templates_page.dart';
 
 class MachineListPage extends StatelessWidget {
   const MachineListPage({super.key, required this.controller});
@@ -38,7 +39,26 @@ class MachineListPage extends StatelessWidget {
           listenable: controller,
           builder: (context, _) {
             final machines = controller.machines;
+            void openTemplates() => Navigator.of(context).push(
+              MaterialPageRoute<void>(
+                builder: (_) => TemplatesPage(controller: controller),
+              ),
+            );
+            // Two labelled buttons do not fit a narrow phone's title bar.
+            final narrow = MediaQuery.sizeOf(context).width < 420;
             final actions = [
+              if (narrow)
+                IconButton(
+                  tooltip: 'Templates',
+                  onPressed: openTemplates,
+                  icon: const Icon(Icons.layers_outlined),
+                )
+              else
+                TextButton.icon(
+                  onPressed: openTemplates,
+                  icon: const Icon(Icons.layers_outlined),
+                  label: const Text('Templates'),
+                ),
               TextButton.icon(
                 onPressed: () => _actions.importMachine(context),
                 icon: const Icon(Icons.download_outlined),

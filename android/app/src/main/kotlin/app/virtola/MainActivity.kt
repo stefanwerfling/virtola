@@ -72,6 +72,33 @@ class MainActivity : FlutterActivity() {
                 "installedIds" -> result.success(installer.installedIds())
                 "outdatedIds" -> result.success(installer.outdatedIds())
                 "templates" -> result.success(Templates.all(this).map { it.toMap() })
+                // Network and files: off the main thread.
+                "templateCatalog" -> {
+                    val refresh = call.argument<Boolean>("refresh") ?: true
+                    Thread {
+                        val c = Templates.catalog(this, refresh)
+                        main.post {
+                            result.success(mapOf(
+                                "entries" to c.entries.map { it.toMap() },
+                                "offline" to c.offline,
+                                "error" to c.error,
+                            ))
+                        }
+                    }.apply { name = "template-catalog" }.start()
+                }
+                "downloadTemplate", "deleteTemplate" -> {
+                    val id = call.argument<String>("id")!!
+                    Thread {
+                        val r = runCatching {
+                            if (call.method == "downloadTemplate") Templates.download(this, id)
+                            else Templates.delete(this, id, installer)
+                        }
+                        main.post {
+                            r.onSuccess { result.success(null) }
+                                .onFailure { result.error("TEMPLATE_FAILED", it.message ?: it.javaClass.simpleName, null) }
+                        }
+                    }.apply { name = "template-$id" }.start()
+                }
                 "install" -> {
                     val id = call.argument<String>("id")!!
                     val template = call.argument<String>("template") ?: Templates.DEFAULT

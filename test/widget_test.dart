@@ -408,6 +408,78 @@ void main() {
     controller.dispose();
   });
 
+  testWidgets('Templates are downloaded, updated and removed', (tester) async {
+    tester.view.physicalSize = const Size(1000, 1600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    const debian = MachineTemplate(
+      id: 'debian-minimal',
+      version: '1',
+      name: 'Debian (XFCE)',
+      description: 'Lean',
+      baseImage: 'debian/trixie',
+      builtIn: false,
+    );
+    final host = _FakeHost()
+      ..catalog = const TemplateCatalog(
+        entries: [
+          CatalogTemplate(
+            id: 'debian-minimal',
+            version: '1',
+            name: 'Debian (XFCE)',
+            description: 'Lean',
+          ),
+        ],
+        offline: false,
+      );
+    host.onDownload = (id) =>
+        host.templateList = [MachineTemplate.mint, debian];
+    final repo = _MemoryRepository();
+    final controller = MachineController(repository: repo, host: host);
+    await controller.load();
+    await tester.pumpWidget(VirtolaApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Templates'));
+    await tester.pumpAndSettle();
+    expect(find.text('Linux Mint'), findsOneWidget);
+    expect(find.text('Comes with Virtola'), findsOneWidget);
+    expect(find.text('Available to download'), findsOneWidget);
+
+    await tester.tap(find.text('Download'));
+    await tester.pumpAndSettle();
+    expect(host.templateCalls, ['download debian-minimal']);
+    expect(find.text('Available to download'), findsNothing);
+    expect(find.text('Version 1'), findsOneWidget);
+    expect(find.textContaining('Update to'), findsNothing);
+
+    // A newer version in the catalog: offered as an update.
+    host.catalog = const TemplateCatalog(
+      entries: [
+        CatalogTemplate(
+          id: 'debian-minimal',
+          version: '2',
+          name: 'Debian (XFCE)',
+          description: 'Lean',
+        ),
+      ],
+      offline: false,
+    );
+    await tester.tap(find.byTooltip('Check for templates'));
+    await tester.pumpAndSettle();
+    expect(find.text('Update to 2'), findsOneWidget);
+
+    host.onDelete = (id) => host.templateList = [MachineTemplate.mint];
+    await tester.tap(find.byTooltip('Remove'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Remove'));
+    await tester.pumpAndSettle();
+    expect(host.templateCalls.last, 'delete debian-minimal');
+    expect(find.text('Available to download'), findsOneWidget);
+    controller.dispose();
+  });
+
   testWidgets('Usage over the limit is marked', (tester) async {
     tester.view.physicalSize = const Size(1600, 1000);
     tester.view.devicePixelRatio = 1;
@@ -578,6 +650,27 @@ class _FakeHost extends HostPlatform {
 
   @override
   Future<List<MachineTemplate>> templates() async => templateList;
+
+  TemplateCatalog catalog = TemplateCatalog.empty;
+  final templateCalls = <String>[];
+  void Function(String id)? onDownload;
+  void Function(String id)? onDelete;
+
+  @override
+  Future<TemplateCatalog> templateCatalog({bool refresh = true}) async =>
+      catalog;
+
+  @override
+  Future<void> downloadTemplate(String id) async {
+    templateCalls.add('download $id');
+    onDownload?.call(id);
+  }
+
+  @override
+  Future<void> deleteTemplate(String id) async {
+    templateCalls.add('delete $id');
+    onDelete?.call(id);
+  }
 
   bool limited = false;
   int developerOptionsCalls = 0;

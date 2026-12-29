@@ -37,6 +37,12 @@ class MachineInstaller(
 
     private val running = ConcurrentHashMap.newKeySet<String>()
 
+    /** The template each running setup uses (machine id to template id). */
+    private val usingTemplate = ConcurrentHashMap<String, String>()
+
+    /** Whether a machine is being set up from template [id] now. */
+    fun isInstallingWith(id: String) = usingTemplate.containsValue(id)
+
     fun machineDir(id: String) = File(context.filesDir, "machines/$id")
 
     /** The end of a machine's setup log (at most [maxBytes]), or null if there is none. */
@@ -101,11 +107,13 @@ class MachineInstaller(
         ContainerService.update(context)
         Thread {
             try {
+                usingTemplate[id] = template
                 installBlocking(id, locale, template)
                 emit(Progress(id, Phase.DONE, 1.0))
             } catch (e: Exception) {
                 emit(Progress(id, Phase.ERROR, null, e.message ?: e.javaClass.simpleName))
             } finally {
+                usingTemplate.remove(id)
                 running.remove(id)
                 ContainerService.update(context)
             }
@@ -144,6 +152,7 @@ class MachineInstaller(
         validateId(id)
         val dir = machineDir(id)
         val templateId = if (Templates.hasRecord(dir)) Templates.recorded(dir) else requested
+        usingTemplate[id] = templateId
         val template = Templates.find(context, templateId)
             ?: throw IOException("The template \"$templateId\" is not on this phone; download it first.")
         if (!isRootfsReady(id)) installRootfs(id, template)
@@ -465,9 +474,11 @@ data class BaseImage(val rootfsUrl: String, val sha256: String) {
         private const val SERVER = "https://images.linuxcontainers.org/images/"
         private val NAME = Regex("[a-z0-9.-]+/[a-z0-9.-]+")
 
+        fun validateName(name: String) = require(NAME.matches(name) && ".." !in name) { "Invalid base image" }
+
         /** The newest arm64 build of [name], "<distribution>/<release>". */
         fun resolveLatest(name: String): BaseImage {
-            require(NAME.matches(name) && ".." !in name) { "Invalid base image" }
+            validateName(name)
             val base = "$SERVER$name/arm64/default/"
             val builds = Regex("href=\"(\\d{8}_\\d{2}%3A\\d{2})/\"")
                 .findAll(fetch(base))

@@ -306,6 +306,36 @@ class HostPlatform {
     'template': machine.template,
   });
 
+  /// The template catalog, fetched now unless [refresh] is false (then the
+  /// copy kept on the phone).
+  Future<TemplateCatalog> templateCatalog({bool refresh = true}) async {
+    try {
+      final m = await _channel.invokeMapMethod<String, Object?>(
+        'templateCatalog',
+        {'refresh': refresh},
+      );
+      if (m == null) return TemplateCatalog.empty;
+      return TemplateCatalog(
+        entries: [
+          for (final e in (m['entries'] as List? ?? const []))
+            CatalogTemplate.fromMap((e as Map).cast<String, Object?>()),
+        ],
+        offline: m['offline'] as bool? ?? true,
+        error: m['error'] as String?,
+      );
+    } on MissingPluginException {
+      return TemplateCatalog.empty;
+    }
+  }
+
+  /// Downloads (or updates) template [id] from the catalog.
+  Future<void> downloadTemplate(String id) =>
+      _channel.invokeMethod('downloadTemplate', {'id': id});
+
+  /// Removes the downloaded template [id].
+  Future<void> deleteTemplate(String id) =>
+      _channel.invokeMethod('deleteTemplate', {'id': id});
+
   /// The templates machines can be set up from on this phone.
   Future<List<MachineTemplate>> templates() async {
     try {

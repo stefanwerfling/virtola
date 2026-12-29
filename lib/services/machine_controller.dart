@@ -71,6 +71,40 @@ class MachineController extends ChangeNotifier {
   /// The templates new machines can be set up from.
   List<MachineTemplate> get templates => List.unmodifiable(_templates);
 
+  /// Reads the templates on the phone again, e.g. after a download.
+  Future<void> reloadTemplates() async {
+    _templates = await _host.templates();
+    _outdated = await _host.outdatedIds();
+    _installed = await _host.installedIds();
+    notifyListeners();
+  }
+
+  Future<TemplateCatalog> templateCatalog({bool refresh = true}) =>
+      _host.templateCatalog(refresh: refresh);
+
+  /// Downloads or updates template [id]; null when done, else why not.
+  Future<String?> downloadTemplate(String id) =>
+      _templateCall(() => _host.downloadTemplate(id));
+
+  /// Removes the downloaded template [id]; null when done, else why not.
+  Future<String?> deleteTemplate(String id) =>
+      _templateCall(() => _host.deleteTemplate(id));
+
+  Future<String?> _templateCall(Future<void> Function() call) async {
+    try {
+      await call();
+      return null;
+    } on PlatformException catch (e) {
+      return e.message ?? e.code;
+    } finally {
+      await reloadTemplates();
+    }
+  }
+
+  /// Machines set up from template [id].
+  List<Machine> machinesFrom(String id) =>
+      _machines.where((m) => m.template == id).toList();
+
   /// The template [m] is set up from, or null if it is not on this phone.
   MachineTemplate? templateOf(Machine m) =>
       _templates.where((t) => t.id == m.template).firstOrNull;
