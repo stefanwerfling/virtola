@@ -46,6 +46,7 @@ its own release; keep both at the same release (`MESA=` in
 | `wsi-wait-gpu.patch` | +29 | Kernels before 6.0 cannot attach a render fence to a dma-buf, and Turnip on KGSL has no other implicit sync: the X server could read a frame the GPU was still drawing. WSI now waits for the GPU (in the present thread) | not reported; 26.1 still waits only on the software path |
 | `gmem-store.patch` | +17 | Debian's Zink drops depth between the parts of a split render pass, which left stale tiles in Firefox; what a render pass drew in GMEM is now stored | not reported |
 | `ubwc-flag-hint.patch` | +6 | `TP_UBWC_FLAG_HINT` is a GPU-wide register that Android's own driver also writes; Turnip cleared it on the a740, so after another GPU client ran, copies of UBWC images read zeros (WebGL `readPixels`, about every 30 s). It is now set as Android's driver 0676.79 on the S23 does; also adds the `break` after it that main already has | report drafted: `docs/upstream/mesa-turnip-a740-ubwc-flag-hint.md` |
+| `ir3-shared-limit.patch` | +25 | A compute shader declaring more shared memory than the GPU has (48 KiB on the a740's 32 KiB; apps past `maxComputeSharedMemorySize`, e.g. emulators translating another GPU's shaders) made ir3 call `exit(1)` from `ir3_get_reg_independent_max_waves()`, ending the whole app. The compile now fails and `vkCreateComputePipelines` returns `VK_ERROR_UNKNOWN` | report drafted: `docs/upstream/mesa-ir3-shared-memory-exit.md` |
 
 ### Zink and Kopper (`native/mesa`, on 26.1.6)
 

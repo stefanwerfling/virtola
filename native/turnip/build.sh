@@ -4,9 +4,9 @@
 # does. Debian's Turnip only knows the Linux kernel's msm driver, which
 # phones do not have. With Mesa's Zink (already in Debian) on top, OpenGL in
 # the machine runs on the GPU directly instead of through the virgl server.
-# Six changes to Mesa, wsi-sw-damage.patch, bo-reuse.patch,
-# kgsl-display.patch, wsi-wait-gpu.patch, gmem-store.patch and
-# ubwc-flag-hint.patch: see there and below.
+# Seven changes to Mesa, wsi-sw-damage.patch, bo-reuse.patch,
+# kgsl-display.patch, wsi-wait-gpu.patch, gmem-store.patch,
+# ubwc-flag-hint.patch and ir3-shared-limit.patch: see there and below.
 #
 # Installs into the guest files the app copies into every machine:
 #   usr/local/lib/virtola/libvulkan_virtola_turnip.so
@@ -182,6 +182,11 @@ patch -d "$SRC" -p1 < "$OLDPWD/gmem-store.patch"
 # it, as the right value depends on the phone's driver (GpuProbe tests it).
 # Also adds Mesa main's missing break after it.
 patch -d "$SRC" -p1 < "$OLDPWD/ubwc-flag-hint.patch"
+# A compute shader with more shared memory than the GPU has (past what the
+# device reports) made the compiler end the whole process with exit(1);
+# pipeline creation now fails with VK_ERROR_UNKNOWN instead. Switch
+# emulators hit this with games written for a GPU with more of it.
+patch -d "$SRC" -p1 < "$OLDPWD/ir3-shared-limit.patch"
 
 FLAGS="'--target=aarch64-linux-gnu', '--sysroot=$SYSROOT'"
 cat > debian-arm64.ini <<INI

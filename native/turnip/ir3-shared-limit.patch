@@ -1,0 +1,43 @@
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -5558,6 +5558,21 @@
+    ctx->so->pvtmem_size = ctx->s->scratch_size;
+    ctx->so->shared_size = ctx->s->info.shared_size;
+ 
++   /* Virtola: more shared memory than a workgroup can have (an app past
++    * maxComputeSharedMemorySize): no workgroup could ever start, and
++    * ir3_get_reg_independent_max_waves() would end the process. Fail the
++    * compile instead, so that pipeline creation returns an error.
++    */
++   if (mesa_shader_stage_is_compute(ctx->so->type) &&
++       ctx->so->shared_size > ctx->compiler->info->cs_shared_mem_size) {
++      mesa_loge("Compute shader (%s) uses %u bytes of shared memory, more "
++                "than the %u a workgroup can have.",
++                ctx->so->name, ctx->so->shared_size,
++                ctx->compiler->info->cs_shared_mem_size);
++      ctx->error = true;
++      return;
++   }
++
+    /* NOTE: need to do something more clever when we support >1 fxn */
+    nir_foreach_reg_decl (decl, fxn) {
+       ir3_declare_array(ctx, decl);
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -3154,6 +3154,16 @@
+    shader->variant =
+       ir3_shader_create_variant(ir3_shader, ir3_key, executable_info);
+ 
++   if (!shader->variant) {
++      /* Virtola: the compiler refused the shader (e.g. more shared memory
++       * than the device offers); report it rather than crash on the missing
++       * variant.
++       */
++      ir3_shader_destroy(ir3_shader);
++      vk_pipeline_cache_object_unref(&dev->vk, &shader->base);
++      return vk_errorf(dev, VK_ERROR_UNKNOWN, "shader compilation failed");
++   }
++
+    if (ir3_exceeds_safe_constlen(shader->variant)) {
+       struct ir3_shader_key safe_constlen_key = *ir3_key;
+       safe_constlen_key.safe_constlen = true;
