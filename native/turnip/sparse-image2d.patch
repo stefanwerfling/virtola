@@ -1,0 +1,18 @@
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -429,8 +429,14 @@
+    features->shaderInt16 = true;
+    features->sparseBinding = pdevice->has_sparse;
+    features->sparseResidencyBuffer = pdevice->has_sparse_prr;
++   /* Virtola: VIRTOLA_TU_SPARSE_IMAGE2D=1 offers it without A750's
++    * ubwc_all_formats_compatible too (a740): a sparse resident image has no
++    * UBWC anyway (ubwc_possible()). An emulator backs the parts of huge
++    * texture arrays a game uses with it; without, the phone's RAM ran out.
++    */
+    features->sparseResidencyImage2D = pdevice->has_sparse_prr &&
+-      pdevice->info->props.ubwc_all_formats_compatible;
++      (pdevice->info->props.ubwc_all_formats_compatible ||
++       debug_get_bool_option("VIRTOLA_TU_SPARSE_IMAGE2D", false));
+    features->sparseResidency2Samples = features->sparseResidencyImage2D;
+    features->sparseResidency4Samples = features->sparseResidencyImage2D;
+    features->sparseResidency8Samples = features->sparseResidencyImage2D;

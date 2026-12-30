@@ -4,9 +4,10 @@
 # does. Debian's Turnip only knows the Linux kernel's msm driver, which
 # phones do not have. With Mesa's Zink (already in Debian) on top, OpenGL in
 # the machine runs on the GPU directly instead of through the virgl server.
-# Seven changes to Mesa, wsi-sw-damage.patch, bo-reuse.patch,
+# Eight changes to Mesa, wsi-sw-damage.patch, bo-reuse.patch,
 # kgsl-display.patch, wsi-wait-gpu.patch, gmem-store.patch,
-# ubwc-flag-hint.patch and ir3-shared-limit.patch: see there and below.
+# ubwc-flag-hint.patch, ir3-shared-limit.patch and sparse-image2d.patch: see
+# there and below.
 #
 # Installs into the guest files the app copies into every machine:
 #   usr/local/lib/virtola/libvulkan_virtola_turnip.so
@@ -187,6 +188,10 @@ patch -d "$SRC" -p1 < "$OLDPWD/ubwc-flag-hint.patch"
 # pipeline creation now fails with VK_ERROR_UNKNOWN instead. Switch
 # emulators hit this with games written for a GPU with more of it.
 patch -d "$SRC" -p1 < "$OLDPWD/ir3-shared-limit.patch"
+# Sparse residency for 2D images only came with A750's UBWC flag, which a
+# sparse resident image does not use; VIRTOLA_TU_SPARSE_IMAGE2D=1 offers it
+# on the a740 too (Switch emulators back huge texture arrays with it).
+patch -d "$SRC" -p1 < "$OLDPWD/sparse-image2d.patch"
 
 FLAGS="'--target=aarch64-linux-gnu', '--sysroot=$SYSROOT'"
 cat > debian-arm64.ini <<INI
