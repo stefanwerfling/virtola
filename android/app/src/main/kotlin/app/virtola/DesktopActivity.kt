@@ -1185,9 +1185,16 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback {
         // The phone's volume keys change the volume the machine plays at.
         if (e.keyCode in VOLUME_KEYS) return super.dispatchKeyEvent(e)
         if (shielded) return true
+        // Game controllers go to the machine as controllers (GamepadBridge).
+        if (GamepadBridge.key(e)) return true
         val client = x ?: return true
         keys.forward(client, e)
         return true
+    }
+
+    override fun dispatchGenericMotionEvent(e: MotionEvent): Boolean {
+        if (!shielded && GamepadBridge.motion(e)) return true
+        return super.dispatchGenericMotionEvent(e)
     }
 
     /**

@@ -293,9 +293,15 @@ class ExternalScreen(
         if (e.keyCode == KeyEvent.KEYCODE_BACK && e.isFromSource(InputDevice.SOURCE_MOUSE)) return true
         // Back does not close the desktop here; it is a key of the machine's.
         if (e.keyCode in DesktopActivity.VOLUME_KEYS) return super.dispatchKeyEvent(e)
+        if (GamepadBridge.key(e)) return true
         val client = x ?: return true
         keys.forward(client, e)
         return true
+    }
+
+    override fun dispatchGenericMotionEvent(e: MotionEvent): Boolean {
+        if (GamepadBridge.motion(e)) return true
+        return super.dispatchGenericMotionEvent(e)
     }
 
     /** On the UI thread, in order with the input events and before the connection closes. */

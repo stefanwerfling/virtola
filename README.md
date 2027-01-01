@@ -27,6 +27,8 @@ run at close to native speed.
   elsewhere, or if Turnip does not work, OpenGL through virglrenderer
 - Sound and microphone, the phone's cameras as `/dev/video0` and `/dev/video1`,
   USB devices and serial ports shared from Android
+- Game controllers paired with the phone as Xbox 360 pads at
+  `/dev/input/event100` and up (not yet tried with a real controller)
 - The phone's shared storage in the machine at `/mnt/android` (can be turned off)
 - Files and links shared from other apps arrive in the machine
 - Lock a machine with fingerprint, face or the screen lock; encrypt its home

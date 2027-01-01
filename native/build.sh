@@ -3,6 +3,7 @@
 # installs them into the guest files the app copies into every machine:
 #   libvirtola-camera.so  the phone's cameras as /dev/video0 and /dev/video1
 #   libvirtola-usb.so     USB devices shared from Android, for libusb
+#   libvirtola-gamepad.so the phone's game controllers as /dev/input/event1NN
 #   libvirtola-gl.so      works around Mesa bugs with the phone's GPU
 #   va/virtola_drv_video.so  a VA-API driver decoding video on the phone's
 #                         hardware through the app (VideoBridge.kt)
@@ -68,6 +69,7 @@ build() { # <path under $OUT> <source>...
 
 build libvirtola-camera.so camera/virtola-camera.c
 build libvirtola-usb.so usb/virtola-usb.c
+build libvirtola-gamepad.so gamepad/virtola-gamepad.c
 build libvirtola-gl.so gl/virtola-gl.c
 # libva looks for <name>_drv_video.so (LIBVA_DRIVER_NAME, LIBVA_DRIVERS_PATH
 # in GpuBridge.kt).
