@@ -8,6 +8,7 @@ import '../widgets/machine_widgets.dart';
 import 'machine_actions.dart';
 import 'machine_detail_page.dart';
 import 'templates_page.dart';
+import 'wii_remote_dialog.dart';
 
 class MachineListPage extends StatelessWidget {
   const MachineListPage({super.key, required this.controller});
@@ -59,6 +60,11 @@ class MachineListPage extends StatelessWidget {
                   icon: const Icon(Icons.layers_outlined),
                   label: const Text('Templates'),
                 ),
+              IconButton(
+                tooltip: 'Pair a Wii Remote',
+                onPressed: () => pairWiiRemote(context, controller),
+                icon: const Icon(Icons.sports_esports_outlined),
+              ),
               TextButton.icon(
                 onPressed: () => _actions.importMachine(context),
                 icon: const Icon(Icons.download_outlined),

@@ -151,6 +151,9 @@ class MachineController extends ChangeNotifier {
   /// Current or last failed install of [m], or null if none.
   InstallProgress? installProgressOf(Machine m) => _install[m.id];
 
+  Future<WiiPairing> pairWiiRemote() => _host.pairWiiRemote();
+  Future<void> cancelWiiRemotePairing() => _host.cancelWiiRemotePairing();
+
   Future<bool> batteryOptimized() => _host.batteryOptimized();
   Future<bool> requestBatteryExemption() => _host.requestBatteryExemption();
 

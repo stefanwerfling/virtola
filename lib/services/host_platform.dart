@@ -124,6 +124,26 @@ class StatusEvent {
   final DesktopSession? session;
 }
 
+/// How pairing a Wii Remote ended (WiiRemotePairing.kt).
+enum WiiPairingOutcome {
+  paired,
+  notFound,
+  failed,
+  cancelled,
+  noBluetooth,
+  bluetoothOff,
+  permission,
+}
+
+class WiiPairing {
+  const WiiPairing(this.outcome, {this.name});
+
+  final WiiPairingOutcome outcome;
+
+  /// The remote's Bluetooth name, once found.
+  final String? name;
+}
+
 /// Bridge to the native Android side (MainActivity.kt).
 class HostPlatform {
   static const _channel = MethodChannel('app.virtola/host');
@@ -361,6 +381,21 @@ class HostPlatform {
       return const [MachineTemplate.mint];
     }
   }
+
+  /// Searches for a Wii Remote made discoverable with 1 and 2 and pairs it
+  /// with the phone, answering its PIN request (which Android's dialog
+  /// cannot). Ends when it is paired, or after about a minute.
+  Future<WiiPairing> pairWiiRemote() async {
+    final m = await _channel.invokeMapMethod<String, Object?>('pairWiiRemote');
+    return WiiPairing(
+      WiiPairingOutcome.values.byName(m?['outcome'] as String? ?? 'failed'),
+      name: m?['name'] as String?,
+    );
+  }
+
+  /// Stops [pairWiiRemote]; it then ends as cancelled.
+  Future<void> cancelWiiRemotePairing() =>
+      _channel.invokeMethod('cancelWiiRemotePairing');
 
   /// Removes all files of the machine.
   Future<void> deleteFiles(Machine machine) =>

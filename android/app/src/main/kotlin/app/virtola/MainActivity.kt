@@ -37,6 +37,16 @@ class MainActivity : FlutterActivity() {
         MethodChannel(messenger, CHANNEL).setMethodCallHandler { call, result ->
             when (call.method) {
                 "hostInfo" -> result.success(hostInfo())
+                "pairWiiRemote" -> withBluetooth { allowed ->
+                    if (!allowed) return@withBluetooth result.success(mapOf("outcome" to "permission"))
+                    WiiRemotePairing.start(this) { outcome, name ->
+                        result.success(mapOf("outcome" to outcome.key, "name" to name))
+                    }
+                }
+                "cancelWiiRemotePairing" -> {
+                    WiiRemotePairing.cancel()
+                    result.success(null)
+                }
                 "childProcessesLimited" -> result.success(childProcessesLimited())
                 "storageAccess" -> result.success(hasStorageAccess())
                 "requestStorageAccess" -> {
@@ -495,8 +505,27 @@ class MainActivity : FlutterActivity() {
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == BLUETOOTH_REQUEST) {
+            val done = pendingBluetooth
+            pendingBluetooth = null
+            done?.invoke(hasBluetooth())
+        }
         // A notification posted before the grant stays hidden; post it again.
         ContainerService.update(this)
+    }
+
+    private var pendingBluetooth: ((Boolean) -> Unit)? = null
+
+    private fun hasBluetooth() = BluetoothBridge.permissions.all {
+        checkSelfPermission(it) == android.content.pm.PackageManager.PERMISSION_GRANTED
+    }
+
+    /** Runs [then] with whether Virtola may search for and pair Bluetooth devices, asking first. */
+    private fun withBluetooth(then: (Boolean) -> Unit) {
+        if (hasBluetooth()) return then(true)
+        pendingBluetooth?.invoke(false)
+        pendingBluetooth = then
+        requestPermissions(BluetoothBridge.permissions, BLUETOOTH_REQUEST)
     }
 
     /** The service notification (with "Stop all") needs this on Android 13+. */
@@ -568,6 +597,7 @@ class MainActivity : FlutterActivity() {
         private const val SELFTEST_TAG = "VirtolaSelfTest"
         private const val STORAGE_REQUEST = 2
         private const val REQUEST_DOCUMENT = 3
+        private const val BLUETOOTH_REQUEST = 4
         private const val PHANTOM_FLAG_PROPERTY =
             "persist.sys.fflag.override.settings_enable_monitor_phantom_procs"
     }
