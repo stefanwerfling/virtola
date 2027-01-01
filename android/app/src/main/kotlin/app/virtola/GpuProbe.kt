@@ -56,7 +56,7 @@ object GpuProbe {
         }
         val answer = parse(run.output)
         val json = answer
-            ?: JSONObject().put("ok", false).put("step", "the probe ended without an answer (exit ${run.exitCode})")
+            ?: JSONObject().put("ok", false).put("step", "the probe ended without an answer (${run.outcome})")
                 .put("output", run.output.takeLast(500))
         json.put("probe_ms", System.currentTimeMillis() - started)
         Log.i(TAG, "GPU probe: $json")

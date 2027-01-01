@@ -181,8 +181,8 @@ class MachineInstaller(
                     emit(Progress(id, Phase.EXTRACTING, read / total))
                 }
             }
-            if (result.exitCode != 0) {
-                throw IOException("Extracting failed (${result.exitCode}): ${result.output.takeLast(500)}")
+            if (!result.ok) {
+                throw IOException("Extracting failed (${result.outcome}): ${result.output.takeLast(500)}")
             }
         } finally {
             archive.delete()
@@ -249,9 +249,9 @@ class MachineInstaller(
                 }
             }
         }
-        if (result.exitCode != 0) {
+        if (!result.ok) {
             val tail = result.output.lines().filter { it.isNotBlank() }.takeLast(3).joinToString(" | ")
-            throw IOException("Desktop setup failed at \"$step\" (exit ${result.exitCode}): $tail")
+            throw IOException("Desktop setup failed at \"$step\" (${result.outcome}): $tail")
         }
     }
 

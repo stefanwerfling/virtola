@@ -158,7 +158,7 @@ object MachineArchive {
             }
         }
         failure?.let { throw IOException(it.message ?: "Cannot read the file", it) }
-        if (result.exitCode != 0) throw IOException("Unpacking failed (${result.exitCode}): ${result.output.takeLast(300)}")
+        if (!result.ok) throw IOException("Unpacking failed (${result.outcome}): ${result.output.takeLast(300)}")
         val configFile = File(machineDir, CONFIG)
         // Checked without following links, though the stream check already
         // allows nothing else here: a link could lend another machine's files.

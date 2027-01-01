@@ -561,7 +561,7 @@ class MainActivity : FlutterActivity() {
 
     private fun runSelfTest(id: String, command: String) = Thread {
         val r = ContainerRuntime(applicationContext).exec(id, command)
-        Log.i(SELFTEST_TAG, "machine=$id exit=${r.exitCode}")
+        Log.i(SELFTEST_TAG, "machine=$id exit=${r.exitCode} timed_out=${r.timedOut}")
         r.output.lines().takeLast(200).forEach { Log.i(SELFTEST_TAG, it) }
         Log.i(SELFTEST_TAG, "done")
     }.start()

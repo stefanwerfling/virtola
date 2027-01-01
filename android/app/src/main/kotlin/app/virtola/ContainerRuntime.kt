@@ -11,7 +11,17 @@ import java.util.concurrent.TimeUnit
  */
 class ContainerRuntime(private val context: Context) {
 
-    data class Result(val exitCode: Int, val output: String)
+    /**
+     * How a command ended. [timedOut] means it ran past its time and was
+     * killed; [exitCode] is then whatever the kill left, not the command's.
+     */
+    data class Result(val exitCode: Int, val output: String, val timedOut: Boolean = false) {
+        /** Finished in time and succeeded. */
+        val ok get() = !timedOut && exitCode == 0
+
+        /** For error messages: "exit code 2" or "timed out". */
+        val outcome get() = if (timedOut) "timed out" else "exit code $exitCode"
+    }
 
     private val libDir = File(context.applicationInfo.nativeLibraryDir)
     private val proot = File(libDir, "libproot.so")
@@ -158,35 +168,69 @@ class ContainerRuntime(private val context: Context) {
         timeoutMinutes: Long,
         stdin: ((java.io.OutputStream) -> Unit)? = null,
         onLine: (String) -> Unit = {},
-    ): Result {
-        val process = processBuilder(cmd)
-            .start()
-        // Only the tail is kept: provisioning prints many megabytes.
-        val output = ArrayDeque<String>()
-        val reader = Thread {
-            process.inputStream.bufferedReader().useLines { lines ->
-                lines.forEach {
-                    synchronized(output) {
-                        output.addLast(it)
-                        if (output.size > MAX_OUTPUT_LINES) output.removeFirst()
-                    }
-                    onLine(it)
-                }
-            }
-        }.apply { start() }
-        val writer = Thread {
-            runCatching { process.outputStream.use { out -> stdin?.invoke(out) } }
-        }.apply { start() }
-        if (!process.waitFor(timeoutMinutes, TimeUnit.MINUTES)) {
-            process.destroyForcibly()
-        }
-        writer.join(5000)
-        reader.join(5000)
-        val code = runCatching { process.exitValue() }.getOrDefault(-1)
-        return Result(code, synchronized(output) { output.joinToString("\n") })
-    }
+    ): Result = runProcess(processBuilder(cmd), TimeUnit.MINUTES.toMillis(timeoutMinutes), stdin, onLine)
 
     companion object {
         private const val MAX_OUTPUT_LINES = 500
+
+        /**
+         * How long the output may still flow once the process is gone. Its
+         * pipe normally closes with it (--kill-on-exit ends the guest
+         * processes too), but a stray one could keep it open forever.
+         */
+        private const val OUTPUT_GRACE_MS = 5000L
+
+        /**
+         * Runs [builder]'s process to its end, or kills it after [timeoutMillis].
+         * Returns only when the process and both stream threads are finished,
+         * so nothing of it is left behind.
+         */
+        internal fun runProcess(
+            builder: ProcessBuilder,
+            timeoutMillis: Long,
+            stdin: ((java.io.OutputStream) -> Unit)? = null,
+            onLine: (String) -> Unit = {},
+        ): Result {
+            val process = builder.start()
+            // Only the tail is kept: provisioning prints many megabytes.
+            val output = ArrayDeque<String>()
+            val reader = Thread {
+                // Closing the stream below ends the read with an exception; an
+                // uncaught one would take the whole app down.
+                runCatching {
+                    process.inputStream.bufferedReader().useLines { lines ->
+                        lines.forEach {
+                            synchronized(output) {
+                                output.addLast(it)
+                                if (output.size > MAX_OUTPUT_LINES) output.removeFirst()
+                            }
+                            onLine(it)
+                        }
+                    }
+                }
+            }.apply { start() }
+            val writer = Thread {
+                runCatching { process.outputStream.use { out -> stdin?.invoke(out) } }
+            }.apply { start() }
+
+            val timedOut = !process.waitFor(timeoutMillis, TimeUnit.MILLISECONDS)
+            if (timedOut) {
+                process.destroyForcibly()
+                // SIGKILL cannot be caught, so this returns; without it
+                // exitValue() could throw because the process is still dying.
+                process.waitFor()
+            }
+            // Nobody reads stdin any more: a write still pending fails now,
+            // so the writer ends even if it was blocked on a full pipe.
+            runCatching { process.outputStream.close() }
+            writer.join()
+            reader.join(OUTPUT_GRACE_MS)
+            if (reader.isAlive) {
+                // Android wakes a read blocked on a stream that is closed.
+                runCatching { process.inputStream.close() }
+                reader.join()
+            }
+            return Result(process.exitValue(), synchronized(output) { output.joinToString("\n") }, timedOut)
+        }
     }
 }
