@@ -113,9 +113,9 @@ class Ownership(unittest.TestCase):
         self.assertEqual(in_child(try_it), "EPERM")
 
     def test_keep_caps(self):
-        # Android refuses PR_SET_KEEPCAPS to apps, proot emulates it
-        # (keep-caps.patch); man-db's trigger drops to its user
-        # with setpriv, which needs it.
+        # Android refuses PR_SET_KEEPCAPS to apps, proot emulates it (our
+        # change "fake_id0: emulate prctl(PR_SET_KEEPCAPS)"); man-db's
+        # trigger drops to its user with setpriv, which needs it.
         import ctypes
         libc = ctypes.CDLL(None, use_errno=True)
         PR_GET_KEEPCAPS, PR_SET_KEEPCAPS = 7, 8
