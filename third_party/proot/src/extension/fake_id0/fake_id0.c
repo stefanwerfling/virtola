@@ -57,6 +57,7 @@
 #include "extension/fake_id0/socket.h"
 #include "extension/fake_id0/stat.h"
 #include "extension/fake_id0/proc_status.h"
+#include "syscall/stat.h"
 #ifdef USERLAND
 #include "extension/fake_id0/open.h"
 #include "extension/fake_id0/unlink.h"
@@ -320,6 +321,14 @@ typedef struct {
 } ModifiedNode;
 
 /* List of syscalls handled by this extensions.  */
+/* The exit stage of these stat(2) syscalls is asked for at their enter
+ * stage, unless PRoot answers them right there, see syscall/stat.c.  */
+#ifdef USERLAND
+#define STAT_FILTER FILTER_SYSEXIT
+#else
+#define STAT_FILTER 0
+#endif
+
 static FilteredSysnum filtered_sysnums[] = {
 #ifdef USERLAND
 	{ PR_access,		FILTER_SYSEXIT },
@@ -352,9 +361,9 @@ static FilteredSysnum filtered_sysnums[] = {
 	{ PR_fchown,		FILTER_SYSEXIT },
 	{ PR_fchown32,		FILTER_SYSEXIT },
 	{ PR_fchownat,		FILTER_SYSEXIT },
-	{ PR_fstat,		FILTER_SYSEXIT },
+	{ PR_fstat,		STAT_FILTER },
 	{ PR_fstat64,		FILTER_SYSEXIT },
-	{ PR_fstatat64,		FILTER_SYSEXIT },
+	{ PR_fstatat64,		STAT_FILTER },
 	{ PR_getegid,		0 },
 	{ PR_getegid32,		0 },
 	{ PR_geteuid,		0 },
@@ -376,7 +385,7 @@ static FilteredSysnum filtered_sysnums[] = {
 	{ PR_lstat64,		FILTER_SYSEXIT },
 	{ PR_mknod,		FILTER_SYSEXIT },
 	{ PR_mknodat,		FILTER_SYSEXIT },
-	{ PR_newfstatat,	FILTER_SYSEXIT },
+	{ PR_newfstatat,	STAT_FILTER },
 	{ PR_oldlstat,		FILTER_SYSEXIT },
 	{ PR_oldstat,		FILTER_SYSEXIT },
 	{ PR_prctl,		0 },
@@ -913,6 +922,12 @@ static int handle_sysenter_end(Tracee *tracee, Config *config)
 		return 0;
 
 #ifndef USERLAND
+	/* See STAT_FILTER.  */
+	case PR_fstat:
+	case PR_fstatat64:
+	case PR_newfstatat:
+		return request_sysexit(tracee);
+
 	case PR_fchownat: 
 		uid_sysarg = SYSARG_3;
 		gid_sysarg = SYSARG_4;
@@ -1721,6 +1736,19 @@ int fake_id0_callback(Extension *extension, ExtensionEvent event, intptr_t data1
 		Config *config = talloc_get_type_abort(extension->config, Config);
 
 		return fake_id0_handle_statx_syscall(tracee, config, data1);
+	}
+
+	case STAT_SYSCALL: {
+#ifdef USERLAND
+		/* The meta files are not looked at there.  */
+		return -1;
+#else
+		Config *config = talloc_get_type_abort(extension->config, Config);
+		struct stat_syscall_state *state = (struct stat_syscall_state *) data1;
+
+		override_stat_buf_owner(config, &state->stat_buf);
+		return 0;
+#endif
 	}
 
 	case TRANSLATED_PATH: {

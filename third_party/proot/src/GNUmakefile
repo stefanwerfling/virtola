@@ -48,6 +48,7 @@ OBJECTS += \
 	syscall/sysnum.o	\
 	syscall/socket.o	\
 	syscall/heap.o		\
+	syscall/stat.o		\
 	syscall/rlimit.o	\
 	syscall/pipe_shadow.o	\
 	syscall/netlink_fds.o	\

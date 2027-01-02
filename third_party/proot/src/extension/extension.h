@@ -161,6 +161,15 @@ typedef enum {
 	 * */
 	STATX_SYSCALL,
 
+	/* PRoot makes a newfstatat(2), fstatat64(2) or fstat(2) of the
+	 * tracee at its enter stage, and there will be no exit stage, see
+	 * syscall/stat.c: data1 is a "struct stat_syscall_state *",
+	 * defined in syscall/stat.h, with what the host reported.  An
+	 * extension adjusts it as it does at the exit stage of these
+	 * syscalls, or returns -1 when it can't, and the kernel makes the
+	 * call then.  */
+	STAT_SYSCALL,
+
 	/* The tracee has read the content of "/proc/<PID>/fd/<FD>" and
 	 * PRoot is about to report it: "(struct readlink_proc_fd_state *)
 	 * data1" -- defined in syscall/syscall.h -- tells which descriptor

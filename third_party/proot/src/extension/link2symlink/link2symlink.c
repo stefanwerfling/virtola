@@ -20,6 +20,7 @@
 #include "tracee/mem.h"
 #include "tracee/statx.h"
 #include "syscall/syscall.h"
+#include "syscall/stat.h"
 #include "syscall/sysnum.h"
 #include "syscall/chain.h"
 #include "path/path.h"
@@ -2246,6 +2247,131 @@ static void handle_rmdir_exit(Tracee *tracee, Reg sysarg)
 }
 
 /**
+ * If @original, whose lstat(2) is @statl, is a faked hard link or the
+ * final file of some, put in @finalStat what stat(2) reports for a
+ * real hard link -- the final file, with the number of links -- and
+ * return 1, otherwise return 0.
+ */
+static int stat_faked_link(const char original[PATH_MAX], const struct stat *statl,
+			   struct stat *finalStat)
+{
+	char intermediate[PATH_MAX];
+	char final[PATH_MAX];
+	const char *name;
+	int link_count;
+
+	name = strrchr(original, '/');
+	if (name == NULL)
+		name = original;
+	else
+		name++;
+
+	if (strncmp(name, PREFIX, strlen(PREFIX)) == 0) {
+		if (S_ISLNK(statl->st_mode)) {
+			strcpy(intermediate,original);
+			goto intermediate_proc;
+		} else {
+			/* Not every file named like this is one of
+			 * this extension: the tracee can make some,
+			 * by extracting an archive that contains them
+			 * for instance.  Only a final file has an
+			 * intermediate that points to it.  */
+			if (!is_final_file(original))
+				return 0;
+
+			strcpy(final,original);
+			*finalStat = *statl;
+			goto final_proc_stat;
+		}
+	}
+
+	if (!S_ISLNK(statl->st_mode))
+		return 0;
+
+	/* From here on, a faked hard link that can't be followed
+	 * down to its file -- whose backing files were removed
+	 * along with the directory of its first name, typically --
+	 * is left as the kernel reported it, that is, as the
+	 * dangling symbolic link it is.  Failing this syscall made it
+	 * impossible to lstat(2), hence to list or to remove with
+	 * most tools.  */
+	if (read_chain_link(original, intermediate) < 0)
+		return 0;
+
+	name = strrchr(intermediate, '/');
+	if (name == NULL)
+		name = intermediate;
+	else
+		name++;
+
+	if (strncmp(name, PREFIX, strlen(PREFIX)) != 0)
+		return 0;
+
+	intermediate_proc:
+	if (read_intermediate(intermediate, final) < 0)
+		return 0;
+
+	if (lstat(final, finalStat) < 0)
+		return 0;
+
+	final_proc_stat:
+	link_count = get_link_count(final);
+	if (link_count < 0)
+		return 0;
+
+	finalStat->st_nlink = link_count;
+	return 1;
+}
+
+/**
+ * What handle_sysexit_end() does for the stat(2) family, for a call
+ * PRoot made at the enter stage, see syscall/stat.c.  The path that
+ * was looked up is @state->host_path, a translated one: any symbolic
+ * link on the way was followed already, the last one too unless
+ * AT_SYMLINK_NOFOLLOW was given.  So the file is never a symbolic
+ * link that was to be followed, and @state->stat_buf is its lstat(2).
+ */
+static void link2symlink_handle_stat(Tracee *tracee, struct stat_syscall_state *state)
+{
+	char original[PATH_MAX];
+	struct stat statl;
+	struct stat finalStat;
+
+	/* Fake hard links are never directories (nor is anything that
+	 * PRoot can't name).  */
+	if (S_ISDIR(state->stat_buf.st_mode))
+		return;
+
+	if (state->fd < 0) {
+		if (stat_faked_link(state->host_path, &state->stat_buf, &finalStat) == 0)
+			return;
+	}
+	else {
+		/* The descriptor of a final file: a real one, with only
+		 * the one name the kernel knows.  */
+		if (state->stat_buf.st_nlink != 1)
+			return;
+
+		if (readlink_proc_pid_fd(tracee->pid, state->fd, original) < 0)
+			return;
+		if (strlen(original) > strlen(DELETED_SUFFIX) &&
+				strcmp(original + strlen(original) - strlen(DELETED_SUFFIX), DELETED_SUFFIX) == 0)
+			original[strlen(original) - strlen(DELETED_SUFFIX)] = '\0';
+
+		if (lstat(original, &statl) < 0)
+			return;
+		if (stat_faked_link(original, &statl, &finalStat) == 0)
+			return;
+	}
+
+	/* The owner is fake_id0's business, whichever of both
+	 * extensions comes first.  */
+	finalStat.st_uid = state->stat_buf.st_uid;
+	finalStat.st_gid = state->stat_buf.st_gid;
+	state->stat_buf = finalStat;
+}
+
+/**
  * sizeof(struct stat) cut to contain only fields that are at same addresses
  * regardless of whenever tracee is 32-bit or 64-bit.
  *
@@ -2298,11 +2424,7 @@ static int handle_sysexit_end(Extension *extension)
 		struct stat statl = {};
 		ssize_t size;
 		char original[PATH_MAX];
-		char intermediate[PATH_MAX];
-		char final[PATH_MAX];
-		char * name;
 		struct stat finalStat;
-		int link_count;
 
 		/* Override only if it succeed.  */
 		result = peek_reg(tracee, CURRENT, SYSARG_RESULT);
@@ -2339,69 +2461,12 @@ static int handle_sysexit_end(Extension *extension)
 				return -ENAMETOOLONG;
 		}
 
-		name = strrchr(original, '/');
-		if (name == NULL)
-			name = original;
-		else
-			name++;
-
 		/* Check if it is a link */
-		status = lstat(original, &statl);
-
-		if (strncmp(name, PREFIX, strlen(PREFIX)) == 0) {
-			if (S_ISLNK(statl.st_mode)) {
-				strcpy(intermediate,original);
-				goto intermediate_proc;
-			} else {
-				/* Not every file named like this is one of
-				 * this extension: the tracee can make some,
-				 * by extracting an archive that contains them
-				 * for instance.  Only a final file has an
-				 * intermediate that points to it.  */
-				if (status < 0 || !is_final_file(original))
-					return 0;
-
-				strcpy(final,original);
-				finalStat = statl;
-				goto final_proc_stat;
-			}
-		}
-
-		if (!S_ISLNK(statl.st_mode))
+		if (lstat(original, &statl) < 0)
 			return 0;
 
-		/* From here on, a faked hard link that can't be followed
-		 * down to its file -- whose backing files were removed
-		 * along with the directory of its first name, typically --
-		 * is left as the kernel reported it, that is, as the
-		 * dangling symbolic link it is.  Failing this syscall made it
-		 * impossible to lstat(2), hence to list or to remove with
-		 * most tools.  */
-		if (read_chain_link(original, intermediate) < 0)
+		if (stat_faked_link(original, &statl, &finalStat) == 0)
 			return 0;
-
-		name = strrchr(intermediate, '/');
-		if (name == NULL)
-			name = intermediate;
-		else
-			name++;
-
-		if (strncmp(name, PREFIX, strlen(PREFIX)) != 0)
-			return 0;
-
-		intermediate_proc:
-		if (read_intermediate(intermediate, final) < 0)
-			return 0;
-
-		if (lstat(final, &finalStat) < 0)
-			return 0;
-
-		final_proc_stat:
-		link_count = get_link_count(final);
-		if (link_count < 0)
-			return 0;
-
-		finalStat.st_nlink = link_count;
 
 		/* Get the address of the 'stat' structure.  */
 		if (sysnum == PR_fstatat64 || sysnum == PR_newfstatat)
@@ -2742,6 +2807,10 @@ static int handle_linkat_from_proc_fd(Tracee *tracee) {
  * Handler for this @extension.  It is triggered each time an @event
  * occurred.  See ExtensionEvent for the meaning of @data1 and @data2.
  */
+/* The exit stage of these stat(2) syscalls is asked for at their enter
+ * stage, unless PRoot answers them right there, see syscall/stat.c.  */
+#define STAT_FILTER 0
+
 int link2symlink_callback(Extension *extension, ExtensionEvent event,
 			intptr_t data1, intptr_t data2 UNUSED)
 {
@@ -2755,12 +2824,12 @@ int link2symlink_callback(Extension *extension, ExtensionEvent event,
 			{ PR_linkat,		FILTER_SYSEXIT },
 			{ PR_unlink,		FILTER_SYSEXIT },
 			{ PR_unlinkat,		FILTER_SYSEXIT },
-			{ PR_fstat,		FILTER_SYSEXIT },
+			{ PR_fstat,		STAT_FILTER },
 			{ PR_fstat64,		FILTER_SYSEXIT },
-			{ PR_fstatat64,		FILTER_SYSEXIT },
+			{ PR_fstatat64,		STAT_FILTER },
 			{ PR_lstat,		FILTER_SYSEXIT },
 			{ PR_lstat64,		FILTER_SYSEXIT },
-			{ PR_newfstatat,	FILTER_SYSEXIT },
+			{ PR_newfstatat,	STAT_FILTER },
 			{ PR_stat,		FILTER_SYSEXIT },
 			{ PR_stat64,		FILTER_SYSEXIT },
 			{ PR_rename,		FILTER_SYSEXIT },
@@ -2798,6 +2867,14 @@ int link2symlink_callback(Extension *extension, ExtensionEvent event,
 			return 0;
 
 		switch (get_sysnum(tracee, ORIGINAL)) {
+		/* See STAT_FILTER.  */
+		case PR_fstat:
+		case PR_fstatat64:
+		case PR_newfstatat:
+			tracee->sysexit_pending = true;
+			tracee->restart_how = PTRACE_SYSCALL;
+			break;
+
 		case PR_rename:
 			/*int rename(const char *oldpath, const char *newpath);
 			 *If newpath is a psuedo hard link decrement the link count
@@ -2979,6 +3056,10 @@ int link2symlink_callback(Extension *extension, ExtensionEvent event,
 
 	case STATX_SYSCALL:
 		link2symlink_handle_statx((struct statx_syscall_state *) data1);
+		return 0;
+
+	case STAT_SYSCALL:
+		link2symlink_handle_stat(TRACEE(extension), (struct stat_syscall_state *) data1);
 		return 0;
 
 	case READLINK_PROC_FD:

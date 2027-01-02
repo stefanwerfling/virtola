@@ -267,6 +267,11 @@ typedef struct tracee {
 	 * the sysenter stage by translate_syscall().  */
 	bool voided_syscall_cancelled;
 
+	/* True when the next push of the registers changes the syscall
+	 * number only, not the register the tracee passed it in, see
+	 * answer_stat_at_enter().  */
+	bool keep_sysnum_register;
+
 	/* True when an outer-seccomp SIGSYS was preceded by a synthesized
 	 * sysexit (translate_syscall) that may have poked SYSARG_RESULT.  On
 	 * ARM/ARM64 SYSARG_RESULT aliases SYSARG_1, so the blocked syscall's

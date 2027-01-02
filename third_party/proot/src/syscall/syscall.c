@@ -28,6 +28,7 @@
 #include "syscall/syscall.h"
 #include "syscall/chain.h"
 #include "syscall/socket.h"
+#include "syscall/stat.h"
 #include "syscall/sysnum.h"
 #include "extension/extension.h"
 #include "tracee/tracee.h"
@@ -179,8 +180,24 @@ void translate_syscall(Tracee *tracee)
 		 * requested by the tracee, it is not a syscall
 		 * chained by PRoot.  */
 		if (tracee->chain.syscalls == NULL) {
+			/* Whether the exit stage is to come only if this
+			 * stage asks for it: the event loop handles this
+			 * syscall right at its seccomp stop.  */
+			const bool exit_stage_optional = tracee->seccomp == ENABLED
+				&& tracee->restart_how == PTRACE_CONT;
+
 			save_current_regs(tracee, ORIGINAL);
 			status = translate_syscall_enter(tracee);
+
+			/* Spare the exit stage of a stat(2), see
+			 * syscall/stat.c.  */
+			if (   exit_stage_optional
+			    && kernel_cancels_voided_syscall()
+			    && answer_stat_at_enter(tracee, status)) {
+				tracee->sysexit_pending = false;
+				tracee->restart_how = PTRACE_CONT;
+			}
+
 			save_current_regs(tracee, MODIFIED);
 		}
 		else {

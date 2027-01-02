@@ -72,6 +72,19 @@ void override_stat_owner(Tracee *tracee, const Config *config, word_t address)
 		poke_uint32(tracee, address + gid_offset, config->fsgid);
 }
 
+/**
+ * Report the files the current user owns as owned by the user @config
+ * pretends to be in @buf, as override_stat_owner() does in the memory
+ * of a tracee.
+ */
+void override_stat_buf_owner(const Config *config, struct stat *buf)
+{
+	if (buf->st_uid == get_host_uid())
+		buf->st_uid = config->fsuid;
+	if (buf->st_gid == get_host_gid())
+		buf->st_gid = config->fsgid;
+}
+
 #ifndef USERLAND
 int handle_stat_exit_end(Tracee *tracee, Config *config, Reg stat_sysarg) {
 	word_t result;

@@ -3775,6 +3775,11 @@ int translate_syscall_enter(Tracee *tracee)
 			SYSARG_2,
 			(peek_reg(tracee, CURRENT, SYSARG_3) & AT_SYMLINK_NOFOLLOW) ? SYMLINK : REGULAR
 		);
+
+		/* For handle_statx_syscall(), unless it is answered
+		 * right now, see syscall/stat.c.  */
+		tracee->sysexit_pending = true;
+		tracee->restart_how = PTRACE_SYSCALL;
 		break;
 
 	case PR_prctl:

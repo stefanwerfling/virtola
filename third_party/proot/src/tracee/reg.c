@@ -307,7 +307,13 @@ int fetch_regs(Tracee *tracee)
 
 int push_specific_regs(Tracee *tracee, bool including_sysnum)
 {
+	bool keep_sysnum_register = tracee->keep_sysnum_register;
 	int status;
+
+	tracee->keep_sysnum_register = false;
+#if !defined(ARCH_ARM64)
+	(void) keep_sysnum_register;
+#endif
 
 	if (tracee->_regs_were_changed
 			|| (tracee->restore_original_regs && tracee->restore_original_regs_after_seccomp_event)) {
@@ -360,11 +366,21 @@ int push_specific_regs(Tracee *tracee, bool including_sysnum)
 			}
 		}
 
-		/* Update other registers.  */
+		/* Update other registers.  The syscall number is not one
+		 * of them, the kernel keeps it apart: x8 is only where the
+		 * tracee passed it.  The tracee gets that one back when
+		 * there will be no exit stage to restore it, and the
+		 * kernel cancels the syscall (see answer_stat_at_enter()):
+		 * code may count on x8 being left as is, as Linux does.  */
+		if (keep_sysnum_register && including_sysnum)
+			REG(tracee, CURRENT, SYSARG_NUM) = REG(tracee, ORIGINAL, SYSARG_NUM);
+
 		regs.iov_base = &tracee->_regs[CURRENT];
 		regs.iov_len  = sizeof(tracee->_regs[CURRENT]);
 
 		status = ptrace(PTRACE_SETREGSET, tracee->pid, NT_PRSTATUS, &regs);
+
+		REG(tracee, CURRENT, SYSARG_NUM) = current_sysnum;
 #else
 #    if defined(ARCH_ARM_EABI)
 		/* On ARM, a special ptrace request is required to
