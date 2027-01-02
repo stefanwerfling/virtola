@@ -250,7 +250,7 @@ object Templates {
     internal fun install(root: File, entry: CatalogEntry, script: ByteArray, source: String = "catalog") {
         root.mkdirs()
         val staging = File(root, ".new-${entry.id}")
-        staging.deleteRecursively()
+        MachineInstaller.deleteTree(staging.toPath())
         staging.mkdirs()
         File(staging, SCRIPT).writeBytes(script)
         File(staging, INFO).writeText(
@@ -263,13 +263,13 @@ object Templates {
         )
         val target = File(root, entry.id)
         val old = File(root, ".old-${entry.id}")
-        old.deleteRecursively()
+        MachineInstaller.deleteTree(old.toPath())
         if (target.exists() && !target.renameTo(old)) throw IOException("Cannot replace the template")
         if (!staging.renameTo(target)) {
             old.renameTo(target)
             throw IOException("Cannot store the template")
         }
-        old.deleteRecursively()
+        MachineInstaller.deleteTree(old.toPath())
     }
 
     /**
@@ -280,7 +280,7 @@ object Templates {
         validateId(id)
         require(builtIn.none { it.id == id }) { "Built-in templates cannot be removed." }
         check(!installer.isInstallingWith(id)) { "A machine is being set up from this template." }
-        dirOf(context, id).deleteRecursively()
+        MachineInstaller.deleteTree(dirOf(context, id).toPath())
     }
 
     private fun writeAtomically(file: File, data: ByteArray) {

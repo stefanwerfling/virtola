@@ -303,8 +303,9 @@ object SystemInfo {
             android.system.Os.symlink(target, file.path)
         }
 
+        /** Machines can write here: symlinks are removed, never followed. */
         fun remove(path: String) {
-            File(root, path).deleteRecursively()
+            MachineInstaller.deleteTreeUnder(root, path)
         }
     }
 }

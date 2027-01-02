@@ -431,7 +431,30 @@ class MachineInstaller(
 
         fun validateId(id: String) = require(ID_PATTERN.matches(id)) { "Invalid machine id" }
 
-        /** Recursive delete that removes symlinks themselves instead of following them. */
+        /**
+         * [deleteTree] of [path] under [base], for folders a machine can
+         * write to: if a folder on the way is a symlink (which a machine
+         * may have put there, pointing anywhere, even at the phone's
+         * storage), nothing is deleted, as the path would lead out of
+         * [base].
+         */
+        fun deleteTreeUnder(base: File, path: String) {
+            var at = base.toPath()
+            val parts = path.split('/').filter { it.isNotEmpty() }
+            require(parts.isNotEmpty() && parts.none { it == "." || it == ".." }) { "Invalid path: $path" }
+            for (part in parts.dropLast(1)) {
+                at = at.resolve(part)
+                if (Files.isSymbolicLink(at)) return
+                if (!Files.isDirectory(at, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return
+            }
+            deleteTree(base.toPath().resolve(parts.joinToString("/")))
+        }
+
+        /**
+         * Recursive delete that removes symlinks themselves instead of
+         * following them. Use this, never File.deleteRecursively, which
+         * follows symlinks to folders and deletes what they point at.
+         */
         fun deleteTree(root: Path) {
             if (!Files.exists(root, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return
             Files.walkFileTree(root, object : SimpleFileVisitor<Path>() {
