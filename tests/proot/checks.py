@@ -1,14 +1,16 @@
-"""Checks the ownership changes to our proot (git log third_party/proot).
+"""Checks the ownership and other changes to our proot (git log third_party/proot).
 
 Runs as fake root inside the proot that tests/proot/run.sh builds for the
 host. argv[1] is a writable directory that belongs to the host user.
 """
+import errno
 import os
 import shutil
 import socket
 import struct
 import subprocess
 import sys
+import threading
 import unittest
 
 SO_PEERGROUPS = 59  # Linux, not in Python's socket module
@@ -170,6 +172,49 @@ class Ownership(unittest.TestCase):
         srv.close()
         self.assertEqual(sorted(struct.unpack(f"{len(raw) // 4}I", raw)), [27, 1000])
         self.assertEqual(struct.unpack("3i", cred)[1:], (1000, 1000))
+
+
+class Clone3(unittest.TestCase):
+    """proot refuses clone3(2) (our change "syscall: refuse clone3(2) with ENOSYS"):
+    some vendor kernels' clone3 ignores its arguments and forks."""
+
+    def test_refused(self):
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.syscall.restype = ctypes.c_long
+        # A real clone3 fails with EFAULT on NULL; if it forked anyway,
+        # the child ends here.
+        r = libc.syscall(ctypes.c_long(435), None, ctypes.c_size_t(88))
+        if r == 0:
+            os._exit(0)
+        self.assertEqual((r, ctypes.get_errno()), (-1, errno.ENOSYS))
+
+    def test_threads_still_share_the_process(self):
+        # The C library falls back to clone(2); a thread must still be
+        # one: same process, and it sees a descriptor opened after it
+        # started.
+        started, opened = threading.Event(), threading.Event()
+        seen = {}
+        fd = []
+
+        def worker():
+            started.set()
+            opened.wait(10)
+            seen["pid"] = os.getpid()
+            try:
+                os.fstat(fd[0])
+                seen["fd"] = True
+            except OSError:
+                seen["fd"] = False
+
+        t = threading.Thread(target=worker)
+        t.start()
+        started.wait(10)
+        fd.append(os.open("/dev/null", os.O_RDONLY))
+        opened.set()
+        t.join(10)
+        os.close(fd[0])
+        self.assertEqual(seen, {"pid": os.getpid(), "fd": True})
 
 
 if __name__ == "__main__":
