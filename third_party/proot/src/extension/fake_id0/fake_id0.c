@@ -1052,9 +1052,23 @@ static int handle_sysenter_end(Tracee *tracee, Config *config)
 	 * case each, see handle_sysexit_end() and the functions it
 	 * calls.  */
 	case PR_prctl:
-		if (peek_reg(tracee, ORIGINAL, SYSARG_1) == PR_SET_KEEPCAPS)
-			return request_sysexit(tracee);
-		return 0;
+		/* Android locks the keep-capabilities flag of app
+		 * processes (SECBIT_KEEP_CAPS_LOCKED): the kernel refuses
+		 * to set it, and setpriv(1) gave up.  Only the fake
+		 * capabilities depend on it, so it is emulated.  */
+		switch (peek_reg(tracee, ORIGINAL, SYSARG_1)) {
+		case PR_SET_KEEPCAPS: {
+			word_t arg = peek_reg(tracee, ORIGINAL, SYSARG_2);
+			if (arg > 1)
+				return 0;  /* EINVAL from the kernel.  */
+			config->keep_caps = (arg != 0);
+			return answer_at_enter(tracee, 0);
+		}
+		case PR_GET_KEEPCAPS:
+			return answer_at_enter(tracee, config->keep_caps ? 1 : 0);
+		default:
+			return 0;
+		}
 
 	case PR_socket:
 		if (is_audit_socket(tracee))
@@ -1197,22 +1211,6 @@ static int handle_sysexit_end(Tracee *tracee, Config *config)
 	case PR_setfsgid:
 	case PR_setfsgid32:
 		SETFSXID(g);
-
-	case PR_prctl: {
-		/* Mirror the tracee's PR_SET_KEEPCAPS state.  The real prctl
-		 * runs on the kernel; we only observe successful calls so the
-		 * fake_id0 cap model stays in sync with what the kernel does
-		 * for the tracee (PR_GET_KEEPCAPS is satisfied by the kernel
-		 * directly and needs no intercept).  The enter stage asks
-		 * for this exit stage only for PR_SET_KEEPCAPS. */
-		int op = (int) peek_reg(tracee, ORIGINAL, SYSARG_1);
-		int result = (int) peek_reg(tracee, CURRENT, SYSARG_RESULT);
-		if (result == 0 && op == PR_SET_KEEPCAPS) {
-			word_t arg = peek_reg(tracee, ORIGINAL, SYSARG_2);
-			config->keep_caps = (arg != 0);
-		}
-		return 0;
-	}
 
 	/* Already answered at the enter stage, their exit stage is
 	 * reached only when it is needed anyway, eg. ARM's avoider is

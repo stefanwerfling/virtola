@@ -152,6 +152,7 @@ static const uint32_t traced_ioctls[] = {
 static const uint32_t traced_prctls[] = {
 	PR_SET_DUMPABLE,
 	PR_SET_KEEPCAPS,
+	PR_GET_KEEPCAPS,
 	PR_SET_SECCOMP,
 	PR_SET_NO_NEW_PRIVS,
 	PR_GET_NO_NEW_PRIVS,
