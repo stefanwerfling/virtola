@@ -17,6 +17,12 @@ typedef struct {
 
 	mode_t umask;
 
+	/* The supplementary groups the process pretends to have, set with
+	 * setgroups(2), if has_groups; until then, those of the host.  */
+	bool has_groups;
+	size_t ngroups;
+	gid_t *groups;
+
 	/* Whether the process effectively holds CAP_SETUID/CAP_SETGID under
 	 * proot's fake-root model.  Initialized to true when proot was
 	 * launched as fake root (uid == 0).  Cleared when a setuid-family

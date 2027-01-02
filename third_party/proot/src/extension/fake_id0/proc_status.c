@@ -102,6 +102,14 @@ void fake_proc_status(Tracee *tracee, char path[PATH_MAX])
 		else if (strncmp(line, "Gid:", 4) == 0)
 			fprintf(fake, "Gid:\t%u\t%u\t%u\t%u\n", config->rgid,
 				config->egid, config->sgid, config->fsgid);
+		else if (strncmp(line, "Groups:", 7) == 0 && config->has_groups) {
+			size_t i;
+
+			fputs("Groups:", fake);
+			for (i = 0; i < config->ngroups; i++)
+				fprintf(fake, "%s%u", i == 0 ? "\t" : " ", config->groups[i]);
+			fputs(i == 0 ? "\t\n" : " \n", fake);
+		}
 		else
 			fputs(line, fake);
 	}

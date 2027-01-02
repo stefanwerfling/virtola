@@ -36,6 +36,7 @@
 #include <linux/auxvec.h>/* AT_,  */
 #include <sys/socket.h>  /* cmsghdr, */
 #include <linux/net.h>   /* SYS_SOCKET, SYS_GETSOCKOPT, */
+#include <linux/limits.h>/* NGROUPS_MAX, */
 
 #include "extension/extension.h"
 #include "syscall/syscall.h"
@@ -634,6 +635,79 @@ static int request_sysexit(Tracee *tracee)
 	return 0;
 }
 
+#ifndef USERLAND
+/**
+ * Emulate setgroups(2) for @tracee, with the arguments in its @version
+ * registers.  The host's groups are the app's Android ones, which the
+ * machine knows nothing about; a process that calls setgroups(2) as
+ * root, as su, runuser and every daemon that drops to its user do
+ * through initgroups(3), gets the groups it asked for instead.  This
+ * returns 0 or -errno.
+ */
+static int emulate_setgroups(Tracee *tracee, Config *config, RegVersion version)
+{
+	word_t size = peek_reg(tracee, version, SYSARG_1);
+	word_t list = peek_reg(tracee, version, SYSARG_2);
+	gid_t *groups = NULL;
+
+	/* setgroups(2) needs CAP_SETGID.  */
+	if (config->euid != 0 && !config->caps_active)
+		return -EPERM;
+	if (size > NGROUPS_MAX)
+		return -EINVAL;
+
+	if (size != 0) {
+		groups = talloc_array(config, gid_t, size);
+		if (groups == NULL)
+			return -ENOMEM;
+		if (read_data(tracee, groups, list, size * sizeof(gid_t)) < 0) {
+			TALLOC_FREE(groups);
+			return -EFAULT;
+		}
+	}
+
+	TALLOC_FREE(config->groups);
+	config->groups = groups;
+	config->ngroups = size;
+	config->has_groups = true;
+	return 0;
+}
+
+/**
+ * Emulate setgroups(2) and getgroups(2) for @tracee, whose syscall
+ * @sysnum was voided at the enter stage when it is to be emulated.
+ * Android's seccomp filter usually stops setgroups(2) before that, see
+ * the SIGSYS_OCC event.
+ */
+static int handle_groups_exit_end(Tracee *tracee, Config *config, Sysnum sysnum)
+{
+	word_t size = peek_reg(tracee, ORIGINAL, SYSARG_1);
+	word_t list = peek_reg(tracee, ORIGINAL, SYSARG_2);
+
+	if (sysnum == PR_getgroups) {
+		/* The host's groups, see handle_sysenter_end().  */
+		if (!config->has_groups)
+			return 0;
+
+		if ((int) size < 0 || (size != 0 && size < config->ngroups)) {
+			poke_reg(tracee, SYSARG_RESULT, (word_t) -EINVAL);
+			return 0;
+		}
+		if (size != 0 && config->ngroups != 0
+		    && write_data(tracee, list, config->groups,
+				  config->ngroups * sizeof(gid_t)) < 0) {
+			poke_reg(tracee, SYSARG_RESULT, (word_t) -EFAULT);
+			return 0;
+		}
+		poke_reg(tracee, SYSARG_RESULT, config->ngroups);
+		return 0;
+	}
+
+	poke_reg(tracee, SYSARG_RESULT, (word_t) emulate_setgroups(tracee, config, ORIGINAL));
+	return 0;
+}
+#endif
+
 static int handle_getresuid_exit_end(Tracee *tracee, Config *config, Sysnum sysnum) {
 	POKE_MEM_ID(sysnum, SYSARG_1, ruid);
 	POKE_MEM_ID(sysnum, SYSARG_2, euid);
@@ -977,9 +1051,24 @@ static int handle_sysenter_end(Tracee *tracee, Config *config)
 			return request_sysexit(tracee);
 		return 0;
 
+#ifndef USERLAND
+	/* Emulated at the exit stage, see handle_groups_exit_end().  */
 	case PR_setgroups:
-	case PR_setgroups32:
+		if (!is_32on64_mode(tracee))
+			set_sysnum(tracee, PR_void);
+		return 0;
+
 	case PR_getgroups:
+		if (!is_32on64_mode(tracee) && config->has_groups)
+			set_sysnum(tracee, PR_void);
+		return 0;
+#endif
+
+#ifdef USERLAND
+	case PR_setgroups:
+	case PR_getgroups:
+#endif
+	case PR_setgroups32:
 	case PR_getgroups32:
 		/* TODO */
 #ifdef USERLAND
@@ -1156,10 +1245,19 @@ static int handle_sysexit_end(Tracee *tracee, Config *config)
 		return 0;
 #endif
 
+#ifndef USERLAND
+	case PR_setgroups:
+	case PR_getgroups:
+		if (!is_32on64_mode(tracee))
+			return handle_groups_exit_end(tracee, config, sysnum);
+		if (sysnum == PR_getgroups)
+			return 0;
+		return handle_perm_err_exit_end(tracee, config, false);
+#endif
+
 	case PR_setdomainname:
 	case PR_sethostname:
 #ifndef USERLAND
-	case PR_setgroups:
 	case PR_setgroups32:
 #endif
 	case PR_mknod:
@@ -1434,6 +1532,9 @@ int fake_id0_callback(Extension *extension, ExtensionEvent event, intptr_t data1
 		config->fsgid = gid;
 		config->caps_active = (uid == 0);
 		config->keep_caps = false;
+		config->has_groups = false;
+		config->ngroups = 0;
+		config->groups = NULL;
 			/* Set the umask to the typical linux value. */
 			config->umask = 022;
 #ifdef USERLAND
@@ -1466,6 +1567,16 @@ int fake_id0_callback(Extension *extension, ExtensionEvent event, intptr_t data1
 			return -1;
 
 		memcpy(extension->config, parent->config, sizeof(Config));
+
+		/* The groups too, not the parent's array.  */
+		if (((Config *) parent->config)->groups != NULL) {
+			Config *config = extension->config;
+
+			config->groups = talloc_memdup(config, config->groups,
+						       config->ngroups * sizeof(gid_t));
+			if (config->groups == NULL)
+				return -1;
+		}
 #ifdef USERLAND
 		/* This one belongs to the parent's current syscall.  */
 		((Config *) extension->config)->pending_path = NULL;
@@ -1577,6 +1688,18 @@ int fake_id0_callback(Extension *extension, ExtensionEvent event, intptr_t data1
 			if (status < 0)
 				return status;
 			break;
+
+#ifndef USERLAND
+		/* Otherwise PRoot pretends it succeeded and changes
+		 * nothing.  */
+		case PR_setgroups:
+			if (is_32on64_mode(tracee))
+				return 0;
+			status = emulate_setgroups(tracee, config, CURRENT);
+			if (status < 0)
+				return status;
+			break;
+#endif
 
 		default:
 			return 0;
