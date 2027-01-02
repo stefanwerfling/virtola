@@ -13,6 +13,8 @@
 #   instead of two (PROOT_NO_STAT_AT_ENTER=1 turns it off).
 # - tracee: a short poll for the next stop instead of sleeping in
 #   waitpid(2) (PROOT_SPIN_US, 0 turns it off).
+# - syscall: clone3(2) refused with ENOSYS, the C library falls back to
+#   clone(2) (from DroidNative's fork).
 #
 # Installs into the app's native libraries (Android only runs app files from
 # there, named lib*.so):

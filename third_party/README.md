@@ -37,6 +37,9 @@ of ours that says why it was made; `git log third_party/proot` lists them:
 - fake_id0: stat(2) and the like are made when the syscall enters, one stop
   instead of two.
 - tracee: a short poll for the next stop instead of sleeping in waitpid(2).
+- syscall: clone3(2) is refused with ENOSYS, so the C library uses clone(2);
+  some vendor kernels' clone3 ignores its arguments. Taken from
+  [DroidNative's fork](https://github.com/DroidNative/proot) (c9c696310c37).
 
 `talloc/` is unchanged; `talloc/replace.h` is ours. It stands in for Samba's
 `lib/replace` and the `config.h` its build writes, so that `talloc.c` builds
