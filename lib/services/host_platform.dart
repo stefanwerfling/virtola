@@ -133,15 +133,22 @@ enum WiiPairingOutcome {
   noBluetooth,
   bluetoothOff,
   permission,
+
+  /// A Wii Remote is paired already; see [WiiPairing.connected].
+  alreadyPaired,
 }
 
 class WiiPairing {
-  const WiiPairing(this.outcome, {this.name});
+  const WiiPairing(this.outcome, {this.name, this.connected});
 
   final WiiPairingOutcome outcome;
 
   /// The remote's Bluetooth name, once found.
   final String? name;
+
+  /// For [WiiPairingOutcome.alreadyPaired]: whether it is connected now
+  /// (null if Android does not tell).
+  final bool? connected;
 }
 
 /// Bridge to the native Android side (MainActivity.kt).
@@ -384,12 +391,17 @@ class HostPlatform {
 
   /// Searches for a Wii Remote made discoverable with 1 and 2 and pairs it
   /// with the phone, answering its PIN request (which Android's dialog
-  /// cannot). Ends when it is paired, or after about a minute.
-  Future<WiiPairing> pairWiiRemote() async {
-    final m = await _channel.invokeMapMethod<String, Object?>('pairWiiRemote');
+  /// cannot). Ends when it is paired, or after about a minute. If one is
+  /// paired already it ends at once with [WiiPairingOutcome.alreadyPaired],
+  /// unless [another] asks to pair one more.
+  Future<WiiPairing> pairWiiRemote({bool another = false}) async {
+    final m = await _channel.invokeMapMethod<String, Object?>('pairWiiRemote', {
+      'another': another,
+    });
     return WiiPairing(
       WiiPairingOutcome.values.byName(m?['outcome'] as String? ?? 'failed'),
       name: m?['name'] as String?,
+      connected: m?['connected'] as bool?,
     );
   }
 

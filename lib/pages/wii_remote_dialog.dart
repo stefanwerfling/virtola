@@ -32,11 +32,15 @@ class _WiiRemoteDialogState extends State<_WiiRemoteDialog> {
     _pair();
   }
 
-  Future<void> _pair() async {
+  /// Set once the user asked to pair another remote; "Try again" keeps it.
+  bool _another = false;
+
+  Future<void> _pair({bool? another}) async {
+    _another = another ?? _another;
     setState(() => _result = null);
     WiiPairing result;
     try {
-      result = await widget.controller.pairWiiRemote();
+      result = await widget.controller.pairWiiRemote(another: _another);
     } on Exception {
       result = const WiiPairing(WiiPairingOutcome.failed);
     }
@@ -66,19 +70,33 @@ class _WiiRemoteDialogState extends State<_WiiRemoteDialog> {
       'Bluetooth is off. Turn it on and try again.',
     WiiPairingOutcome.permission =>
       'Virtola needs the "Nearby devices" permission to pair a Wii Remote.',
+    WiiPairingOutcome.alreadyPaired => switch (r.connected) {
+      true =>
+        '${r.name ?? 'A Wii Remote'} is paired and connected. Programs in a '
+            'machine see it as a game controller while its desktop is shown.',
+      false =>
+        '${r.name ?? 'A Wii Remote'} is paired already. Press 1 and 2 to '
+            'connect it.',
+      null =>
+        '${r.name ?? 'A Wii Remote'} is paired already. If it is not '
+            'connected, press 1 and 2 to connect it.',
+    },
   };
 
   @override
   Widget build(BuildContext context) {
     final result = _result;
     final searching = result == null;
+    final paired =
+        result?.outcome == WiiPairingOutcome.paired ||
+        result?.outcome == WiiPairingOutcome.alreadyPaired;
     final retry =
         result != null &&
-        result.outcome != WiiPairingOutcome.paired &&
+        !paired &&
         result.outcome != WiiPairingOutcome.noBluetooth;
     return AlertDialog(
       icon: Icon(
-        result?.outcome == WiiPairingOutcome.paired
+        paired
             ? Icons.check_circle_outline_rounded
             : Icons.sports_esports_outlined,
       ),
@@ -106,6 +124,11 @@ class _WiiRemoteDialogState extends State<_WiiRemoteDialog> {
         else ...[
           if (retry)
             TextButton(onPressed: _pair, child: const Text('Try again')),
+          if (result.outcome == WiiPairingOutcome.alreadyPaired)
+            TextButton(
+              onPressed: () => _pair(another: true),
+              child: const Text('Pair another'),
+            ),
           TextButton(
             onPressed: () => Navigator.of(context).pop(),
             child: const Text('Close'),

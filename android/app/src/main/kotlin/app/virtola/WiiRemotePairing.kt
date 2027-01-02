@@ -31,6 +31,11 @@ import android.util.Log
  * [GamepadBridge] lends to machines. A remote paired this way does not wake
  * the phone by itself: press 1 and 2 (or any button) to connect it again.
  *
+ * A remote that is already bonded is not searched for: while connected it
+ * is not discoverable, so the search could only time out. The session then
+ * ends with [Outcome.ALREADY_PAIRED] and says whether it is connected, unless
+ * the user asks to pair another one.
+ *
  * One [Session] at a time, on the main thread.
  */
 object WiiRemotePairing {
@@ -52,8 +57,11 @@ object WiiRemotePairing {
     /** What a session ends with; [key] as the app's UI names it (WiiPairingOutcome). */
     enum class Outcome(val key: String) {
         PAIRED("paired"), NOT_FOUND("notFound"), FAILED("failed"), CANCELLED("cancelled"),
-        NO_BLUETOOTH("noBluetooth"), BLUETOOTH_OFF("bluetoothOff"),
+        NO_BLUETOOTH("noBluetooth"), BLUETOOTH_OFF("bluetoothOff"), ALREADY_PAIRED("alreadyPaired"),
     }
+
+    /** How a session ended: the remote's name, and for [Outcome.ALREADY_PAIRED] whether it is connected (null: unknown). */
+    data class Result(val outcome: Outcome, val name: String? = null, val connected: Boolean? = null)
 
     /** The PIN a Wii Remote made discoverable with 1 and 2 expects: its address, bytes reversed. */
     fun pinFor(address: String): ByteArray {
@@ -67,10 +75,13 @@ object WiiRemotePairing {
 
     private var current: Session? = null
 
-    /** Starts pairing; [done] gets the outcome and the remote's name. A running session is cancelled. */
-    fun start(context: Context, done: (Outcome, String?) -> Unit) {
+    /**
+     * Starts pairing; [done] gets how it ended. With [another], bonded remotes
+     * are ignored and a new one is searched for. A running session is cancelled.
+     */
+    fun start(context: Context, another: Boolean = false, done: (Result) -> Unit) {
         current?.finish(Outcome.CANCELLED)
-        current = Session(context.applicationContext, done).also { it.start() }
+        current = Session(context.applicationContext, another, done).also { it.start() }
     }
 
     fun cancel() {
@@ -80,7 +91,8 @@ object WiiRemotePairing {
     @SuppressLint("MissingPermission") // MainActivity asks before starting.
     class Session internal constructor(
         private val context: Context,
-        private val done: (Outcome, String?) -> Unit,
+        private val another: Boolean,
+        private val done: (Result) -> Unit,
     ) {
         private val main = Handler(Looper.getMainLooper())
         private val adapter: BluetoothAdapter? =
@@ -88,16 +100,34 @@ object WiiRemotePairing {
         private var remote: BluetoothDevice? = null
         private var receiver: BroadcastReceiver? = null
         private var finished = false
+        private var connected: Boolean? = null
         private val timeout = Runnable { finish(if (remote == null) Outcome.NOT_FOUND else Outcome.FAILED) }
 
         internal fun start() {
             val adapter = adapter ?: return finish(Outcome.NO_BLUETOOTH)
             if (!adapter.isEnabled) return finish(Outcome.BLUETOOTH_OFF)
+            if (!another) {
+                val bonded = adapter.bondedDevices.orEmpty()
+                    .filter { isWiiRemote(it.name, it.bluetoothClass?.deviceClass) }
+                if (bonded.isNotEmpty()) {
+                    // A connected one first: that is the one the user is holding.
+                    val states = bonded.associateWith { isConnected(it) }
+                    remote = bonded.firstOrNull { states[it] == true } ?: bonded.first()
+                    connected = states[remote]
+                    Log.i(TAG, "Already paired: ${remote?.address}, connected: $connected")
+                    return finish(Outcome.ALREADY_PAIRED)
+                }
+            }
             receiver = register()
             if (!adapter.startDiscovery()) return finish(Outcome.FAILED)
             main.postDelayed(timeout, SEARCH_MS)
             Log.i(TAG, "Searching for a Wii Remote")
         }
+
+        /** BluetoothDevice.isConnected() is not public API; null where it cannot be called. */
+        private fun isConnected(device: BluetoothDevice): Boolean? = runCatching {
+            BluetoothDevice::class.java.getMethod("isConnected").invoke(device) as Boolean
+        }.onFailure { Log.w(TAG, "isConnected unavailable", it) }.getOrNull()
 
         private fun found(device: BluetoothDevice, name: String?, deviceClass: Int?) {
             if (remote != null || !isWiiRemote(name, deviceClass)) return
@@ -143,7 +173,7 @@ object WiiRemotePairing {
             if (current === this) current = null
             val name = remote?.let { runCatching { it.name }.getOrNull() }
             Log.i(TAG, "Done: $outcome")
-            done(outcome, name)
+            done(Result(outcome, name, connected))
         }
 
         private fun register(): BroadcastReceiver {

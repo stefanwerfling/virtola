@@ -39,8 +39,11 @@ class MainActivity : FlutterActivity() {
                 "hostInfo" -> result.success(hostInfo())
                 "pairWiiRemote" -> withBluetooth { allowed ->
                     if (!allowed) return@withBluetooth result.success(mapOf("outcome" to "permission"))
-                    WiiRemotePairing.start(this) { outcome, name ->
-                        result.success(mapOf("outcome" to outcome.key, "name" to name))
+                    val another = call.argument<Boolean>("another") ?: false
+                    WiiRemotePairing.start(this, another) { r ->
+                        result.success(
+                            mapOf("outcome" to r.outcome.key, "name" to r.name, "connected" to r.connected),
+                        )
                     }
                 }
                 "cancelWiiRemotePairing" -> {
