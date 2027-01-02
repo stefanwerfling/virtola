@@ -55,6 +55,7 @@
 #include "extension/fake_id0/sendmsg.h"
 #include "extension/fake_id0/socket.h"
 #include "extension/fake_id0/stat.h"
+#include "extension/fake_id0/proc_status.h"
 #ifdef USERLAND
 #include "extension/fake_id0/open.h"
 #include "extension/fake_id0/unlink.h"
@@ -1597,6 +1598,15 @@ int fake_id0_callback(Extension *extension, ExtensionEvent event, intptr_t data1
 		Config *config = talloc_get_type_abort(extension->config, Config);
 
 		return fake_id0_handle_statx_syscall(tracee, config, data1);
+	}
+
+	case TRANSLATED_PATH: {
+		Tracee *tracee = TRACEE(extension);
+		word_t sysnum = get_sysnum(tracee, ORIGINAL);
+
+		if (sysnum == PR_open || sysnum == PR_openat)
+			fake_proc_status(tracee, (char *) data1);
+		return 0;
 	}
 
 	default:
