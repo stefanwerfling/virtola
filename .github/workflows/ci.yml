@@ -71,12 +71,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install dbus, PyGObject, a C compiler, libtalloc, lavapipe and BlueZ's clients
+      - name: Install dbus, PyGObject, a C compiler, lavapipe and BlueZ's clients
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             dbus-daemon python3-gi gir1.2-glib-2.0 gir1.2-gdkpixbuf-2.0 gcc \
-            make patch unzip curl libtalloc2 libvulkan-dev mesa-vulkan-drivers \
+            make libvulkan-dev mesa-vulkan-drivers \
             bluez blueman pulseaudio pulseaudio-module-bluetooth
       # Each step keeps its output in a log; if one fails, the last step turns
       # the log into annotations, which GitHub's API shows without admin rights.
@@ -94,7 +94,7 @@ jobs:
         env:
           # The GPU probe's test must run here, not be skipped.
           VIRTOLA_REQUIRE_LAVAPIPE: "1"
-      - name: proot built for the host, ownership patches
+      - name: proot built for the host from our fork
         run: |
           set -o pipefail
           tests/proot/run.sh 2>&1 | tee "$RUNNER_TEMP/proot.log"

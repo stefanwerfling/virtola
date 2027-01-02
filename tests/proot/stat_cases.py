@@ -1,8 +1,8 @@
 """What the stat(2) family reports in proot, for tests/proot/run.sh.
 
-proot makes these calls itself at their enter stage (native/proot/
-stat-at-enter.patch); with PROOT_NO_STAT_AT_ENTER set it leaves them to the
-kernel as before. run.sh runs "dump" both ways and compares the output, which
+proot makes these calls itself at their enter stage (our change "fake_id0:
+make stat(2) calls at the syscall entry"); with PROOT_NO_STAT_AT_ENTER set it
+leaves them to the kernel as before. run.sh runs "dump" both ways and compares the output, which
 must be the same.
 
     stat_cases.py setup DIR       makes the files to look at in DIR

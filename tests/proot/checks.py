@@ -1,4 +1,4 @@
-"""Checks the ownership changes to proot (native/proot/*.patch).
+"""Checks the ownership changes to our proot (git log third_party/proot).
 
 Runs as fake root inside the proot that tests/proot/run.sh builds for the
 host. argv[1] is a writable directory that belongs to the host user.

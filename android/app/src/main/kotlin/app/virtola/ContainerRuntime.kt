@@ -154,7 +154,6 @@ class ContainerRuntime(private val context: Context) {
         return mapOf(
             "PROOT_LOADER" to loader.path,
             "PROOT_TMP_DIR" to tmpDir.path,
-            "LD_LIBRARY_PATH" to libDir.path,
         )
     }
 

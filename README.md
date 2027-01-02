@@ -181,5 +181,6 @@ public issue.
 
 ## License
 
-[MIT](LICENSE). The bundled proot, talloc and libandroid-shmem binaries have
-their own licenses, listed in [third_party/proot](third_party/proot).
+[MIT](LICENSE). proot and talloc, whose sources are in
+[third_party](third_party), have their own licenses, listed in
+[third_party/README.md](third_party/README.md).
