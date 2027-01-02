@@ -1369,9 +1369,12 @@ static int handle_sysexit_start(Tracee *tracee, Config *config) {
 	if (status < 0)
 		return 0; /* Not fatal.  */
 
+	/* The filesystem ids follow the effective ones, as Linux
+	 * does on execve(2).  */
 	if ((mode.st_mode & S_ISUID) != 0) {
 		config->euid = 0;
 		config->suid = 0;
+		config->fsuid = 0;
 		/* Setuid-root binary gives the process fake CAP_SETUID. */
 		config->caps_active = true;
 	}
@@ -1379,6 +1382,7 @@ static int handle_sysexit_start(Tracee *tracee, Config *config) {
 	if ((mode.st_mode & S_ISGID) != 0) {
 		config->egid = 0;
 		config->sgid = 0;
+		config->fsgid = 0;
 	}
 
 	return 0;

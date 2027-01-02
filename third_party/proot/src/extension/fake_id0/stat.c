@@ -18,6 +18,11 @@
  * Report the files the current user owns as owned by the user @config
  * pretends to be, in the 'stat' structure at @address in the memory
  * of @tracee.  Errors are not fatal here.
+ *
+ * That user is the one files are accessed as (fsuid, which follows
+ * euid), so that a root daemon that switches its euid to a user to
+ * check what the user handed it, as aptkit does with terminals and
+ * sockets, sees that user as the owner.
  */
 void override_stat_owner(Tracee *tracee, const Config *config, word_t address)
 {
@@ -54,17 +59,17 @@ void override_stat_owner(Tracee *tracee, const Config *config, word_t address)
 
 	if (   override_uid && override_gid
 	    && gid_offset == uid_offset + (off_t) sizeof(uint32_t)) {
-		ids[0] = config->suid;
-		ids[1] = config->sgid;
+		ids[0] = config->fsuid;
+		ids[1] = config->fsgid;
 		(void) write_data(tracee, address + uid_offset, ids, sizeof(ids));
 		return;
 	}
 
 	if (override_uid)
-		poke_uint32(tracee, address + uid_offset, config->suid);
+		poke_uint32(tracee, address + uid_offset, config->fsuid);
 
 	if (override_gid)
-		poke_uint32(tracee, address + gid_offset, config->sgid);
+		poke_uint32(tracee, address + gid_offset, config->fsgid);
 }
 
 #ifndef USERLAND
@@ -206,13 +211,13 @@ int fake_id0_handle_statx_syscall(Tracee *tracee, Config *config, uintptr_t stat
 #endif
 	if (state->statx_buf.stx_mask & STATX_UID) {
 		if (state->statx_buf.stx_uid == get_host_uid()) {
-			state->statx_buf.stx_uid = config->suid;
+			state->statx_buf.stx_uid = config->fsuid;
 			state->updated_stats = true;
 		}
 	}
 	if (state->statx_buf.stx_mask & STATX_GID) {
 		if (state->statx_buf.stx_gid == get_host_gid()) {
-			state->statx_buf.stx_gid = config->sgid;
+			state->statx_buf.stx_gid = config->fsgid;
 			state->updated_stats = true;
 		}
 	}
