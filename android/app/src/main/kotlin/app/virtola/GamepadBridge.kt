@@ -37,6 +37,10 @@ import kotlin.math.roundToInt
  * A Wii Remote alone is held sideways (its D-pad steers, 2 and 1 are the
  * right-hand buttons); its Nunchuk or Classic Controller, separate devices in
  * Linux, join its slot. Its motion sensors and pointer are left out.
+ *
+ * Controllers that Android does not see are read by Virtola itself and take
+ * a slot as an [External] one: Wii Remotes on a DolphinBar ([DolphinBar]).
+ * Their input reaches machines whatever is on screen.
  */
 object GamepadBridge : MachineServiceType {
     override val id = "gamepad"
@@ -51,29 +55,36 @@ object GamepadBridge : MachineServiceType {
     private const val MAX_SLOTS = 8
 
     // Linux input event types and codes (linux/input-event-codes.h).
-    private const val EV_SYN = 0
-    private const val EV_KEY = 1
-    private const val EV_ABS = 3
-    private const val SYN_REPORT = 0
-    private const val BTN_SOUTH = 0x130
-    private const val BTN_EAST = 0x131
-    private const val BTN_NORTH = 0x133
-    private const val BTN_WEST = 0x134
-    private const val BTN_TL = 0x136
-    private const val BTN_TR = 0x137
-    private const val BTN_SELECT = 0x13a
-    private const val BTN_START = 0x13b
-    private const val BTN_MODE = 0x13c
-    private const val BTN_THUMBL = 0x13d
-    private const val BTN_THUMBR = 0x13e
-    private const val ABS_X = 0x00
-    private const val ABS_Y = 0x01
-    private const val ABS_Z = 0x02
-    private const val ABS_RX = 0x03
-    private const val ABS_RY = 0x04
-    private const val ABS_RZ = 0x05
-    private const val ABS_HAT0X = 0x10
-    private const val ABS_HAT0Y = 0x11
+    internal const val EV_SYN = 0
+    internal const val EV_KEY = 1
+    internal const val EV_ABS = 3
+    internal const val SYN_REPORT = 0
+    internal const val BTN_SOUTH = 0x130
+    internal const val BTN_EAST = 0x131
+    internal const val BTN_NORTH = 0x133
+    internal const val BTN_WEST = 0x134
+    internal const val BTN_TL = 0x136
+    internal const val BTN_TR = 0x137
+    internal const val BTN_SELECT = 0x13a
+    internal const val BTN_START = 0x13b
+    internal const val BTN_MODE = 0x13c
+    internal const val BTN_THUMBL = 0x13d
+    internal const val BTN_THUMBR = 0x13e
+    internal const val ABS_X = 0x00
+    internal const val ABS_Y = 0x01
+    internal const val ABS_Z = 0x02
+    internal const val ABS_RX = 0x03
+    internal const val ABS_RY = 0x04
+    internal const val ABS_RZ = 0x05
+    internal const val ABS_HAT0X = 0x10
+    internal const val ABS_HAT0Y = 0x11
+
+    /** Every key and axis of the pad, for controllers whose whole state is sent at once ([External]). */
+    internal val PAD_KEYS = intArrayOf(
+        BTN_SOUTH, BTN_EAST, BTN_NORTH, BTN_WEST, BTN_TL, BTN_TR,
+        BTN_SELECT, BTN_START, BTN_MODE, BTN_THUMBL, BTN_THUMBR,
+    )
+    internal val PAD_AXES = intArrayOf(ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_HAT0X, ABS_HAT0Y)
 
     private const val STICK_MAX = 32767
     private const val TRIGGER_MAX = 255
@@ -125,7 +136,7 @@ object GamepadBridge : MachineServiceType {
     private const val WII_REMOTE = "Nintendo Wii Remote"
 
     /** One controller, possibly of several Android devices (a Wii Remote and its extension). */
-    private class Slot(val index: Int) {
+    private class Slot(val index: Int, val external: Boolean = false) {
         val devices = mutableSetOf<Int>()
         var wii = false
         var extension = false
@@ -161,11 +172,14 @@ object GamepadBridge : MachineServiceType {
         override fun started() {
             server = serve(File(machine.rootfs, SOCKET))
             val app = machine.context.applicationContext
-            synchronized(lock) {
+            val first = synchronized(lock) {
                 machines[machine.id] = Machine(machine.id, dir)
-                if (listener == null) register(app)
+                (listener == null).also { if (it) register(app) }
             }
-            Handler(Looper.getMainLooper()).post { scan(app) }
+            Handler(Looper.getMainLooper()).post {
+                scan(app)
+                if (first) DolphinBar.start(app)
+            }
             machine.report.part(id).change {
                 backend = "evdev"
                 fallback = null
@@ -175,8 +189,13 @@ object GamepadBridge : MachineServiceType {
 
         override fun close() {
             server?.close()
-            synchronized(lock) {
+            val last = synchronized(lock) {
                 machines.remove(machine.id)
+                machines.isEmpty()
+            }
+            // Outside the lock: DolphinBar's threads give their slots back.
+            if (last) DolphinBar.stop(machine.context.applicationContext)
+            synchronized(lock) {
                 if (machines.isEmpty()) {
                     val im = machine.context.applicationContext.getSystemService(InputManager::class.java)
                     listener?.let { im.unregisterInputDeviceListener(it) }
@@ -222,7 +241,7 @@ object GamepadBridge : MachineServiceType {
             .filter { isController(it) }
         synchronized(lock) {
             val ids = present.map { d -> d.id }.toSet()
-            for (slot in slots.filterNotNull()) {
+            for (slot in slots.filterNotNull().filter { !it.external }) {
                 slot.devices.retainAll(ids)
                 if (slot.devices.isEmpty()) {
                     drop(slot)
@@ -253,13 +272,50 @@ object GamepadBridge : MachineServiceType {
                 }
                 Log.i(TAG, "Controller $free: $name (${device.descriptor.take(8)})")
             }
-            // Placeholders for SDL's scan and inotify watch, in every machine.
-            for (m in machines.values) {
-                for (i in 0 until MAX_SLOTS) {
-                    val file = File(m.dir, "event${FIRST_EVENT + i}")
-                    if (slots[i] != null) { if (!file.exists()) file.createNewFile() } else file.delete()
-                }
+            placeholders()
+        }
+    }
+
+    /** Placeholders for SDL's scan and inotify watch, in every machine. Under [lock]. */
+    private fun placeholders() {
+        for (m in machines.values) {
+            for (i in 0 until MAX_SLOTS) {
+                val file = File(m.dir, "event${FIRST_EVENT + i}")
+                if (slots[i] != null) { if (!file.exists()) file.createNewFile() } else file.delete()
             }
+        }
+    }
+
+    /** A slot held by a controller Virtola reads itself; [index] is its player number from 0. */
+    class External internal constructor(val index: Int, internal val slot: Any)
+
+    /** Takes a free slot for [name], or null if there is none (or no machine runs). */
+    fun attach(name: String): External? = synchronized(lock) {
+        if (machines.isEmpty()) return null
+        val free = slots.indexOfFirst { it == null }
+        if (free < 0) return null
+        val slot = Slot(free, external = true)
+        slots[free] = slot
+        placeholders()
+        Log.i(TAG, "Controller $free: $name")
+        External(free, slot)
+    }
+
+    /** The controller's whole state ([PAD_KEYS] and [PAD_AXES]); only changes reach programs. */
+    fun update(controller: External, events: List<IntArray>) {
+        synchronized(lock) {
+            val slot = slots[controller.index]?.takeIf { it === controller.slot } ?: return
+            send(slot, events)
+        }
+    }
+
+    fun detach(controller: External) {
+        synchronized(lock) {
+            val slot = slots[controller.index]?.takeIf { it === controller.slot } ?: return
+            drop(slot)
+            slots[controller.index] = null
+            placeholders()
+            Log.i(TAG, "Controller ${controller.index} gone")
         }
     }
 
