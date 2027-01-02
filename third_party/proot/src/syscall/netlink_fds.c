@@ -534,3 +534,23 @@ void forget_netlink_fd(Tracee *tracee, int fd)
 	if (index >= 0)
 		remove_entry(table, (size_t) index);
 }
+
+/**
+ * The socket known as descriptor @from of @tracee is now descriptor
+ * @to, see move_socket_fd().
+ */
+void move_netlink_fd(Tracee *tracee, int from, int to)
+{
+	NetlinkFds *table = tracee->netlink_fds;
+	ssize_t index;
+
+	if (find_entry(table, from) < 0)
+		return;
+
+	/* What PRoot knew about descriptor @to was closed meanwhile.  */
+	forget_netlink_fd(tracee, to);
+
+	index = find_entry(table, from);
+	if (index >= 0)
+		table->entries[index].fd = to;
+}

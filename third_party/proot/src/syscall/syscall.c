@@ -27,6 +27,8 @@
 
 #include "syscall/syscall.h"
 #include "syscall/chain.h"
+#include "syscall/socket.h"
+#include "syscall/sysnum.h"
 #include "extension/extension.h"
 #include "tracee/tracee.h"
 #include "tracee/reg.h"
@@ -272,8 +274,15 @@ void translate_syscall(Tracee *tracee)
 		else if (tracee->chain.sysnum_workaround_state == SYSNUM_WORKAROUND_PROCESS_FAULTY_CALL) {
 			tracee->chain.sysnum_workaround_state = SYSNUM_WORKAROUND_PROCESS_REPLACED_CALL;
 		}
-		else
+		else {
+			/* The copy of a socket's descriptor, see
+			 * move_socket_fd().  */
+			if (tracee->moving_socket_fd != 0
+			    && get_sysnum(tracee, CURRENT) == PR_fcntl)
+				finish_socket_fd_move(tracee);
+
 			(void) notify_extensions(tracee, SYSCALL_CHAINED_EXIT, 0, 0);
+		}
 
 		/* Reset the tracee's status. */
 		tracee->status = 0;

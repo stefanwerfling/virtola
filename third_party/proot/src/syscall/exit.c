@@ -141,6 +141,16 @@ void translate_syscall_exit(Tracee *tracee)
 
 	case PR_accept:
 	case PR_accept4:
+		/* A connection to a socket that moved moves the same
+		 * way, see socket_fd_base().  */
+		if ((int) syscall_result >= 0
+		    && (int) peek_reg(tracee, ORIGINAL, SYSARG_1) >= SOCKET_FD_BASE)
+			move_socket_fd(tracee, (int) syscall_result,
+				       syscall_number == PR_accept4
+				       ? peek_reg(tracee, ORIGINAL, SYSARG_4) : 0,
+				       (int) peek_reg(tracee, ORIGINAL, SYSARG_1) >= SOCKET_RECV_FD_BASE
+				       ? SOCKET_RECV_FD_BASE : SOCKET_FD_BASE);
+
 		/* Nothing special to do if no sockaddr was specified.  */
 		if (peek_reg(tracee, ORIGINAL, SYSARG_2) == 0)
 			goto end;
@@ -905,6 +915,14 @@ void translate_syscall_exit(Tracee *tracee)
 		/* Record the fd we substituted for an AF_NETLINK request,
 		 * or the NETLINK_ROUTE socket the host granted as is.  */
 		record_netlink_socket(tracee, (int) syscall_result);
+
+		/* See case PR_socket in enter.c.  */
+		if (tracee->pending_socket_move != 0) {
+			move_socket_fd(tracee, (int) syscall_result,
+				       peek_reg(tracee, ORIGINAL, SYSARG_2),
+				       tracee->pending_socket_move);
+			tracee->pending_socket_move = 0;
+		}
 		goto end;
 
 	case PR_bind:

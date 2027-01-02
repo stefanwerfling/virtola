@@ -40,6 +40,9 @@
 #include <talloc.h>      /* talloc_*, */
 
 #include "syscall/socket.h"
+#include "syscall/chain.h"
+#include "syscall/netlink_fds.h"
+#include "syscall/sysnum.h"
 #include "tracee/tracee.h"
 #include "tracee/mem.h"
 #include "tracee/abi.h"
@@ -1405,4 +1408,90 @@ int push_socketcall_args(Tracee *tracee, const word_t *args, size_t nb_args)
 
 	poke_reg(tracee, SYSARG_2, address);
 	return 0;
+}
+
+/**
+ * Tell where the descriptor of a socket(@domain, @type, ...) has to
+ * move: SOCKET_FD_BASE or above, SOCKET_RECV_FD_BASE or above, or
+ * nowhere (0).  The seccomp filter stops a tracee for sendmsg(2),
+ * recvmsg(2) and the like only on these descriptors: each stop costs
+ * tens of microseconds, and programs that talk to themselves through
+ * socketpair(2) -- browsers, for one -- send thousands of messages per
+ * second, X clients read every reply and event with recvmsg(2)
+ * (libxcb).
+ *
+ * TCP sockets stay where they are: a connected stream ignores the
+ * address of sendto(2) and reports none to recvfrom(2), and connect(2)
+ * is handled on its own.  Unix domain stream sockets need PRoot for
+ * the credentials sent on them (fake_id0), but not for what they
+ * receive: only the address of their peer, a host path, isn't
+ * translated anymore.  All other sockets need it both ways: netlink
+ * sockets for their emulation, datagram sockets for their addresses
+ * (Unix domain) or the port_switch extension (Internet).
+ *
+ * The connections accept(2) returns on a socket that moved move the
+ * same way: servers send credentials on them (PulseAudio), which the
+ * kernel refuses unless fake_id0 puts in the real user.  Descriptors
+ * made otherwise -- socketpair(2), received with SCM_RIGHTS, dup(2) to
+ * a lower number -- stay where they are.  */
+int socket_fd_base(word_t domain, word_t type)
+{
+	const int base_type = (int) (type & 0xf);
+
+	if ((domain == AF_INET || domain == AF_INET6) && base_type == SOCK_STREAM)
+		return 0;
+	if (domain == AF_UNIX && base_type == SOCK_STREAM)
+		return SOCKET_FD_BASE;
+	return SOCKET_RECV_FD_BASE;
+}
+
+/**
+ * Exit stage of the socket(2) or accept4(2) of @tracee that returned
+ * @fd, made with @type (its SOCK_CLOEXEC flag): chain the fcntl(2)
+ * that copies @fd to @base or above, see finish_socket_fd_move() for
+ * the rest.  The kernel picks the lowest free number there, so the
+ * threads of a tracee can't take the same one.
+ */
+void move_socket_fd(Tracee *tracee, int fd, word_t type, int base)
+{
+	int status;
+
+	if (fd < 0 || fd >= base)
+		return;
+
+	status = register_chained_syscall(tracee, PR_fcntl, fd,
+					  (type & SOCK_CLOEXEC) != 0 ? F_DUPFD_CLOEXEC : F_DUPFD,
+					  base, 0, 0, 0);
+	if (status < 0)
+		return;
+
+	tracee->moving_socket_fd = fd + 1;
+}
+
+/**
+ * Exit stage of the fcntl(2) chained by move_socket_fd(): close the
+ * original descriptor and return the copy instead.  If the copy
+ * failed -- the tracee lowered its RLIMIT_NOFILE below the base, or
+ * has no descriptors left there -- the socket stays where it is,
+ * and the messages on it aren't translated.
+ */
+void finish_socket_fd_move(Tracee *tracee)
+{
+	const int from = tracee->moving_socket_fd - 1;
+	const int to = (int) peek_reg(tracee, CURRENT, SYSARG_RESULT);
+
+	tracee->moving_socket_fd = 0;
+
+	if (to < 0) {
+		VERBOSE(tracee, 1, "socket: can't move fd %d up: %s",
+			from, strerror(-to));
+		force_chain_final_result(tracee, (word_t) from);
+		return;
+	}
+
+	move_netlink_fd(tracee, from, to);
+
+	/* Otherwise the original stays open as well.  */
+	(void) register_chained_syscall(tracee, PR_close, from, 0, 0, 0, 0, 0);
+	force_chain_final_result(tracee, (word_t) to);
 }

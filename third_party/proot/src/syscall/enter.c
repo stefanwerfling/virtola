@@ -2892,6 +2892,16 @@ int translate_syscall_enter(Tracee *tracee)
 	case PR_socket: {
 		word_t type = peek_reg(tracee, CURRENT, SYSARG_2);
 
+		/* The messages on most sockets need PRoot: their
+		 * descriptor moves where the seccomp filter looks for
+		 * them, at the exit stage.  */
+		tracee->pending_socket_move =
+			socket_fd_base(peek_reg(tracee, CURRENT, SYSARG_1), type);
+		if (tracee->pending_socket_move != 0) {
+			tracee->sysexit_pending = true;
+			tracee->restart_how = PTRACE_SYSCALL;
+		}
+
 		/* Only NETLINK_ROUTE sockets need the exit stage, which
 		 * substitute_netlink_socket() asks for.  kompat filters
 		 * socket(2) with FILTER_SYSEXIT when it needs its exit

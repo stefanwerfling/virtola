@@ -153,6 +153,14 @@ typedef struct tracee {
 	bool pending_real_netlink_socket;
 	bool pending_netlink_connect;
 
+	/* Where the descriptor of a socket(2) moves, from its enter
+	 * stage to its exit stage (0 otherwise); then the descriptor
+	 * being moved, plus one, until the fcntl(2) chained to copy it
+	 * returns (0 otherwise).  See move_socket_fd() in
+	 * syscall/socket.c.  */
+	int pending_socket_move;
+	int moving_socket_fd;
+
 	/* The bind(2) of a socket whose host path is too long for
 	 * sun_path, from its enter stage to its exit stage, see
 	 * syscall/socket.c.  */

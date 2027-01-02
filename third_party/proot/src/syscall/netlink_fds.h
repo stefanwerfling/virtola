@@ -94,6 +94,7 @@ extern NetlinkSocket *netlink_socket(const Tracee *tracee, int fd);
 extern NetlinkSocket *get_netlink_socket(Tracee *tracee, int fd);
 extern NetlinkSocket *add_netlink_socket(Tracee *tracee, int fd, bool fake);
 extern void forget_netlink_fd(Tracee *tracee, int fd);
+extern void move_netlink_fd(Tracee *tracee, int from, int to);
 
 extern int open_netlink_peer(NetlinkSocket *netlink, struct sockaddr_un *address,
 			     socklen_t *length);

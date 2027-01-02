@@ -43,4 +43,20 @@ int translate_socketcall_send_enter(Tracee *tracee, word_t call, word_t *args_ad
 int peek_socketcall_args(const Tracee *tracee, word_t args_addr, word_t *args, size_t nb_args);
 int push_socketcall_args(Tracee *tracee, const word_t *args, size_t nb_args);
 
+/* The descriptors of the sockets whose messages PRoot may have to
+ * translate are moved to these numbers or above, so the seccomp filter
+ * lets the messages on all other sockets through without stopping the
+ * tracee, see syscall/seccomp.c: from SOCKET_FD_BASE up the messages
+ * sent, from SOCKET_RECV_FD_BASE up those received too.  Low enough
+ * for the 1024 descriptors select(2) and the usual RLIMIT_NOFILE allow
+ * to leave room for 256 sockets of each kind; more of the first kind
+ * take numbers of the second, a tracee with more files open than that
+ * only has the messages on its others stopped for too.  */
+#define SOCKET_FD_BASE 512
+#define SOCKET_RECV_FD_BASE 768
+
+int socket_fd_base(word_t domain, word_t type);
+void move_socket_fd(Tracee *tracee, int fd, word_t type, int base);
+void finish_socket_fd_move(Tracee *tracee);
+
 #endif /* SOCKET_H */

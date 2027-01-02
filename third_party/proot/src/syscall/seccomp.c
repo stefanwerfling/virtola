@@ -46,6 +46,7 @@
 #include "tracee/tracee.h"
 #include "syscall/syscall.h"
 #include "syscall/sysnum.h"
+#include "syscall/socket.h"
 #include "extension/extension.h"
 #include "cli/note.h"
 
@@ -175,9 +176,64 @@ static int add_trace_ioctl(struct sock_fprog *program, word_t syscall, int flag)
 	return add_statements(program, n, statements);
 }
 
+/* The lowest descriptor on which PRoot handles the syscall @sysnum if
+ * it sends or receives messages on a socket, otherwise 0.  See
+ * socket_fd_base().  */
+static int socket_message_fd_base(word_t sysnum)
+{
+	switch (sysnum) {
+	case PR_sendmsg:
+	case PR_sendmmsg:
+	case PR_sendto:
+		return SOCKET_FD_BASE;
+	case PR_recvmsg:
+	case PR_recvmmsg:
+	case PR_recvmmsg_time64:
+	case PR_recvfrom:
+		return SOCKET_RECV_FD_BASE;
+	default:
+		return 0;
+	}
+}
+
+#define LENGTH_TRACE_SOCKET_FD 5
+
+static int add_trace_socket_fd(struct sock_fprog *program, word_t syscall, int flag, int base)
+{
+	const size_t fd_offset = offsetof(struct seccomp_data, args[0]);
+
+	/* Sanity check.  */
+	if (syscall > UINT32_MAX || fd_offset > UINT32_MAX)
+		return -ERANGE;
+
+	struct sock_filter statements[LENGTH_TRACE_SOCKET_FD] = {
+		/* Not this syscall: skip this block.  */
+		BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, syscall, 0, LENGTH_TRACE_SOCKET_FD - 1),
+
+		/* Load the descriptor (its low 32 bits, an int for the
+		 * kernel).  Compared unsigned, a negative one is traced
+		 * too, as before.  */
+		BPF_STMT(BPF_LD + BPF_W + BPF_ABS, fd_offset),
+		BPF_JUMP(BPF_JMP + BPF_JGE + BPF_K, base, 1, 0),
+
+		/* The accumulator no longer holds the syscall number, so
+		 * this block decides either way.  */
+		BPF_STMT(BPF_RET + BPF_K, SECCOMP_RET_ALLOW),
+		BPF_STMT(BPF_RET + BPF_K, SECCOMP_RET_TRACE + flag),
+	};
+
+	DEBUG_FILTER("FILTER:     trace if syscall == %ld and fd >= %d\n", syscall, base);
+
+	return add_statements(program, LENGTH_TRACE_SOCKET_FD, statements);
+}
+
 static size_t trace_length(word_t sysnum)
 {
-	return sysnum == PR_ioctl ? LENGTH_TRACE_IOCTL : LENGTH_TRACE_SYSCALL;
+	if (sysnum == PR_ioctl)
+		return LENGTH_TRACE_IOCTL;
+	if (socket_message_fd_base(sysnum) != 0)
+		return LENGTH_TRACE_SOCKET_FD;
+	return LENGTH_TRACE_SYSCALL;
 }
 
 static int end_arch_section(struct sock_fprog *program, size_t nb_trace_statements)
@@ -344,9 +400,13 @@ static int set_seccomp_filters(const FilteredSysnum *sysnums)
 					continue;
 
 				/* Filter: trace if handled syscall */
-				status = sysnums[k].value == PR_ioctl
-					? add_trace_ioctl(&program, syscall, sysnums[k].flags)
-					: add_trace_syscall(&program, syscall, sysnums[k].flags);
+				if (sysnums[k].value == PR_ioctl)
+					status = add_trace_ioctl(&program, syscall, sysnums[k].flags);
+				else if (socket_message_fd_base(sysnums[k].value) != 0)
+					status = add_trace_socket_fd(&program, syscall, sysnums[k].flags,
+								     socket_message_fd_base(sysnums[k].value));
+				else
+					status = add_trace_syscall(&program, syscall, sysnums[k].flags);
 				if (status < 0)
 					goto end;
 			}
