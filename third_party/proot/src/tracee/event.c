@@ -35,6 +35,8 @@
 #include <stdlib.h>     /* atexit(3), getenv(3), */
 #include <talloc.h>     /* talloc_*, */
 #include <inttypes.h>   /* PRI*, */
+#include <time.h>       /* clock_gettime(2), */
+#include <limits.h>     /* LONG_MAX, */
 
 #include "tracee/event.h"
 #include "tracee/seccomp.h"
@@ -170,6 +172,55 @@ static void kill_all_tracees2(int signum, siginfo_t *siginfo UNUSED, void *ucont
 	 * the event loop.  */
 	if (signum != SIGQUIT)
 		_exit(EXIT_FAILURE);
+}
+
+/* How long to poll for the next stop before sleeping in waitpid(2),
+ * in microseconds (PROOT_SPIN_US, 0 to always sleep).  A tracee busy
+ * with system calls stops again within microseconds of its restart;
+ * when proot sleeps meanwhile, the kernel must wake it up, often on a
+ * CPU that has gone idle, and that costs more than the stop itself.
+ * proot only polls while stops come that close together: once a poll
+ * runs out, it sleeps until a stop comes within the time again.  */
+#define DEFAULT_SPIN_US 200
+static long spin_ns = -1;
+static bool spinning = true;
+
+static long elapsed_ns(const struct timespec *start)
+{
+	struct timespec now;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+		return LONG_MAX;
+	return (now.tv_sec - start->tv_sec) * 1000000000L + (now.tv_nsec - start->tv_nsec);
+}
+
+static pid_t wait_for_stop(int *tracee_status)
+{
+	struct timespec start;
+	pid_t pid;
+
+	if (spin_ns < 0) {
+		const char *value = getenv("PROOT_SPIN_US");
+		spin_ns = (value != NULL ? atol(value) : DEFAULT_SPIN_US) * 1000;
+		if (spin_ns < 0)
+			spin_ns = 0;
+	}
+
+	if (spin_ns == 0 || clock_gettime(CLOCK_MONOTONIC, &start) != 0)
+		return waitpid(-1, tracee_status, __WALL);
+
+	if (spinning) {
+		do {
+			pid = waitpid(-1, tracee_status, __WALL | WNOHANG);
+			if (pid != 0)
+				return pid;
+		} while (elapsed_ns(&start) < spin_ns);
+		spinning = false;
+	}
+
+	pid = waitpid(-1, tracee_status, __WALL);
+	spinning = elapsed_ns(&start) < spin_ns;
+	return pid;
 }
 
 /* Interrupt waitpid(2) so the event loop gets a chance to run its
@@ -404,7 +455,7 @@ int event_loop()
 		shadow_pipes_set_timer(shadow_pipes_held());
 
 		/* Wait for the next tracee's stop. */
-		pid = waitpid(-1, &tracee_status, __WALL);
+		pid = wait_for_stop(&tracee_status);
 		saved_errno = errno;
 		shadow_pipes_set_timer(false);
 		errno = saved_errno;
