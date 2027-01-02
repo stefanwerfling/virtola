@@ -221,11 +221,12 @@ class MainActivity : FlutterActivity() {
                         if (uri == null) return@pickDocument result.success(null)
                         Thread {
                             val r = runCatching {
-                                val config = MachineArchive.readConfig(this, uri)
+                                val preview = MachineArchive.readConfig(this, uri)
                                 val (name, size) = documentInfo(uri)
                                 mapOf(
                                     "uri" to uri.toString(),
-                                    "config" to config.toString(),
+                                    "config" to preview.config.toString(),
+                                    "configDigest" to preview.digest,
                                     "fileName" to name,
                                     "size" to size,
                                     "freeBytes" to StatFs(filesDir.absolutePath).availableBytes,
@@ -241,7 +242,7 @@ class MainActivity : FlutterActivity() {
                 "importMachine" -> {
                     val id = call.argument<String>("id")!!
                     val uri = android.net.Uri.parse(call.argument<String>("uri")!!)
-                    runCatching { installer.import(id, uri) }
+                    runCatching { installer.import(id, uri, call.argument<String>("configDigest")!!) }
                         .onSuccess { result.success(null) }
                         .onFailure { result.error("FAILED", it.message, null) }
                 }

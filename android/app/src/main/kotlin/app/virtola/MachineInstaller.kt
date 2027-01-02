@@ -375,9 +375,10 @@ class MachineInstaller(
 
     /**
      * Unpacks an exported machine as the new machine [id], in the background;
-     * progress arrives as install events.
+     * progress arrives as install events. [configDigest] is the one of the
+     * settings the import dialog showed (MachineArchive.Preview).
      */
-    fun import(id: String, source: android.net.Uri) {
+    fun import(id: String, source: android.net.Uri, configDigest: String) {
         validateId(id)
         check(!machineDir(id).exists()) { "The machine exists already." }
         check(running.add(id)) { "The machine is being set up." }
@@ -386,7 +387,7 @@ class MachineInstaller(
             try {
                 emit(Progress(id, Phase.EXTRACTING, 0.0))
                 val dir = machineDir(id)
-                val config = MachineArchive.import(context, source, dir, { write -> runtime.unpack(dir, write) }) {
+                val config = MachineArchive.import(context, source, configDigest, dir, { write -> runtime.unpack(dir, write) }) {
                     emit(Progress(id, Phase.EXTRACTING, it))
                 }
                 // Fingerprint unlocking stayed on the old phone.

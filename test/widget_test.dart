@@ -223,6 +223,7 @@ void main() {
         ..picked = PickedImport(
           uri: 'content://file',
           config: exported.toJson(),
+          configDigest: 'digest',
           fileName: 'Mint.virtola.tar.gz',
           sizeBytes: 3 << 30,
           freeBytes: 2 << 30,
@@ -249,7 +250,7 @@ void main() {
       final m = controller.machines.last;
       expect(m.id, isNot(exported.id));
       expect(m.name, 'Mint (imported)');
-      expect(host.importCalls, [(m.id, 'content://file')]);
+      expect(host.importCalls, [(m.id, 'content://file', 'digest')]);
       expect(controller.isInstalling(m), isTrue);
       // The installer does not set it up from scratch.
       expect(host.installCalls, [exported.id]);
@@ -853,14 +854,17 @@ class _FakeHost extends HostPlatform {
   Future<void> deleteFiles(Machine machine) async {}
 
   PickedImport? picked;
-  final importCalls = <(String, String)>[];
+  final importCalls = <(String, String, String)>[];
 
   @override
   Future<PickedImport?> pickImport() async => picked;
 
   @override
-  Future<void> importMachine(String id, String uri) async =>
-      importCalls.add((id, uri));
+  Future<void> importMachine(
+    String id,
+    String uri,
+    String configDigest,
+  ) async => importCalls.add((id, uri, configDigest));
 
   @override
   Stream<({String id, String state, double? fraction, String? message})>

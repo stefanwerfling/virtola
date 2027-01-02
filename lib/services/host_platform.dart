@@ -33,6 +33,7 @@ class PickedImport {
   const PickedImport({
     required this.uri,
     required this.config,
+    required this.configDigest,
     this.fileName,
     this.sizeBytes,
     this.freeBytes,
@@ -42,6 +43,10 @@ class PickedImport {
 
   /// The machine's settings as saved in the file.
   final Map<String, Object?> config;
+
+  /// Identifies the settings' bytes: the import goes ahead only if the file
+  /// still starts with exactly these.
+  final String configDigest;
 
   /// The file's name and size, where the file's app tells them.
   final String? fileName;
@@ -237,6 +242,7 @@ class HostPlatform {
       uri: m['uri'] as String,
       config: (jsonDecode(m['config'] as String) as Map)
           .cast<String, Object?>(),
+      configDigest: m['configDigest'] as String,
       fileName: m['fileName'] as String?,
       sizeBytes: (m['size'] as num?)?.toInt(),
       freeBytes: (m['freeBytes'] as num?)?.toInt(),
@@ -244,9 +250,13 @@ class HostPlatform {
   }
 
   /// Unpacks the exported machine in [uri] as machine [id]; progress comes
-  /// as install events.
-  Future<void> importMachine(String id, String uri) =>
-      _channel.invokeMethod('importMachine', {'id': id, 'uri': uri});
+  /// as install events. [configDigest] is the one [pickImport] returned.
+  Future<void> importMachine(String id, String uri, String configDigest) =>
+      _channel.invokeMethod('importMachine', {
+        'id': id,
+        'uri': uri,
+        'configDigest': configDigest,
+      });
 
   Future<void> changeHomePassword(
     String id, {

@@ -390,7 +390,11 @@ class MachineController extends ChangeNotifier {
         fraction: 0,
       );
       notifyListeners();
-      await _host.importMachine(machine.id, preview.file.uri);
+      await _host.importMachine(
+        machine.id,
+        preview.file.uri,
+        preview.file.configDigest,
+      );
       return null;
     } on PlatformException catch (e) {
       // Nothing was unpacked: drop the machine again.
